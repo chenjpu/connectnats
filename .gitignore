@@ -1,0 +1,17 @@
+# Binaries and build output
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Coverage and profiles
+coverage.txt
+coverage.html
+*.prof
+
+# Editors and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

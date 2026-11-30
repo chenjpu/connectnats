@@ -1,0 +1,388 @@
+# connectnats 开发清单
+
+| 项目 | 内容 |
+|---|---|
+| 状态 | Draft v0.1 |
+| 目标版本 | `v0.1.0`（实验性，bidi 标记 experimental） |
+| 依据 | [design.md](design.md)、[protocol.md](protocol.md)、[decisions.md](decisions.md) |
+| 用法 | 每个任务都有唯一 ID 与验收标准；PR 标题引用任务 ID（如 `M3-T2: client unary send/receive`） |
+
+---
+
+## 1. 交付目标
+
+`v0.1.0` 完成时，下面这些必须同时成立：
+
+1. `connectnats.NewTransport` + `connectnats.Mount` 可用，且不修改 connect-go 核心。
+2. 一元、服务端流、客户端流、双向流全部通过集成测试（进程内 nats-server）。
+3. 流语义与 `connecthttp` / `connectinprocess` 对齐：`io.EOF` 粘性、一元基数校验、header/trailer、错误 scrub、取消与 deadline。
+4. 多实例 queue group 负载均衡 + 单流粘性有测试覆盖。
+5. 窗口、保活、`DataLoss` 检测在故障注入测试中生效。
+6. `go vet`、`golangci-lint`、`go test -race`、`goleak` 全绿；核心 wire 包覆盖率 ≥ 85%。
+7. 文档：README、design、protocol、development-plan、decisions 与最终 API 一致（`go doc` 示例可编译）。
+
+明确不做（见 design.md §1.3）：JetStream、chunk、micro 发现、at-least-once。
+
+---
+
+## 2. 工程约定
+
+| 项 | 约定 |
+|---|---|
+| Go 版本 | `go 1.26`（与 connect-go、otelconnect-go 一致） |
+| 模块路径 | `connectrpc.com/connectnats` |
+| 依赖 | `connectrpc.com/connect/v2`、`github.com/nats-io/nats.go`；测试加 `github.com/nats-io/nats-server/v2`、`go.uber.org/goleak` |
+| 本地开发 | `go.mod` 里 `replace connectrpc.com/connect/v2 => ../connect-go`；发布前移除 |
+| 包布局 | 单包 `connectnats`，测试辅助放 `internal/natstest` |
+| 文件头 | 所有 `.go` 文件带 Apache 2.0 头（与 connect-go 一致） |
+| 错误 | 返回 `*connect.Error`，禁止裸 `errors.New` 穿透到调用方；内部错误用 `fmt.Errorf("...: %w")` 包装后再映射 |
+| 日志 | 库内不打印日志；可选 `WithLogger(*slog.Logger)`，仅记录协议异常与 panic 堆栈 |
+| goroutine | 每个流最多 1 个 reader + 1 个 handler goroutine；所有 goroutine 必须能被 `Close`/`Shutdown` 终止；测试用 `goleak.VerifyTestMain` |
+| 并发 | 每个流一把 `sync.Mutex` + `sync.Cond`（或 channel 通知）；不要用 `time.Sleep` 轮询 |
+| 命名 | 与 `connecthttp` 对齐：`NewTransport`、`Mount`、`Service`、`Option`、`WithXxx` |
+| 注释 | 导出的标识符必须有 doc comment，说明流语义与阻塞条件 |
+| 提交粒度 | 一个 PR 一个任务或一组强相关任务；diff 目标 ≤ 600 行 |
+
+---
+
+## 3. 里程碑总览
+
+| ID | 名称 | 目标 | 退出条件 |
+|---|---|---|---|
+| M0 | 工程基线 | 模块、依赖、CI、测试辅助 | `go build ./...` + `go test ./...` 在 CI 通过 |
+| M1 | Wire 层 | 帧编解码、subject 映射、status、序号/窗口纯逻辑 | 单元测试覆盖 §14 全部检查项 |
+| M2 | 服务端骨架 + 一元 | `Mount`、dispatch、`ServerStream`（unary）、panic 兜底 | 用裸 NATS 发布驱动的 unary 测试通过 |
+| M3 | 客户端 + 一元端到端 | `NewTransport`、`ClientStream`（unary）、后台 reader | unary 端到端测试通过（含错误、header、trailer） |
+| M4 | 服务端流 + 客户端流 | 多消息收发、`close-send`、基数校验 | 两种流型的集成测试通过（窗口先关闭） |
+| M5 | 双向流 | 半关闭、并发收发、终止顺序 | `PingService.CumSum` 全场景测试通过 |
+| M6 | 流控 / 保活 / 故障 | credit 窗口、ping、`DataLoss`、重连、慢消费者 | 故障注入测试全绿；无静默丢消息 |
+| M7 | 运维与安全 | `Shutdown`、并发上限、size 限制、subject 校验、可观测性 | 安全用例 + 优雅退出用例通过 |
+| M8 | 契约对齐与发布 | 契约测试、基准、文档、`v0.1.0` | 发布清单全部勾选 |
+
+依赖关系：M1 → M2 → M3 → M4 → M5；M6 依赖 M4/M5；M7 可与 M6 并行；M8 最后。
+
+---
+
+## 4. M0 工程基线
+
+| ID | 任务 | 产出 | 验收 |
+|---|---|---|---|
+| M0-T1 | 初始化模块与依赖 | `go.mod`、`go.sum` | `go mod tidy` 无差异；`replace` 指向 `../connect-go` |
+| M0-T2 | 目录与占位文件 | `connectnats.go`（`NewTransport` 返回 `not implemented` 的临时实现可先不加）、`internal/natstest/natstest.go` | `go build ./...` 通过 |
+| M0-T3 | 测试辅助：进程内 NATS | `internal/natstest` 提供 `RunServer(t)` 返回 `*nats.Conn` + `*server.Server`，随机端口，`t.Cleanup` 关闭 | 冒烟测试：连接、pub/sub、header 往返 |
+| M0-T4 | 测试辅助：辅助断言 | `internal/natstest/assert.go`：`RequireCode(t, err, connect.CodeXxx)`、`RequireEOF` | 被后续测试复用 |
+| M0-T5 | goreleaser / 许可证 / README 校验 | `.goreleaser.yaml`（可选）、`LICENSE` | `LICENSE` 与 connect-go 一致 |
+| M0-T6 | golangci-lint 配置 | `.golangci.yml` 与 connect-go 对齐（errcheck、govet、staticcheck、revive） | 本地 `golangci-lint run` 通过 |
+| M0-T7 | CI 工作流 | `.github/workflows/ci.yml`：`build`、`test -race`、`lint`、`vet` | PR 上全绿 |
+| M0-T8 | `goleak` 接入 | `TestMain` 校验无 goroutine 泄漏 | 骨架测试通过 |
+
+---
+
+## 5. M1 Wire 层（无 NATS 依赖，纯函数）
+
+> 这一层可以完全不依赖 `nats.Conn`，输入输出用 `map[string][]string` + `[]byte`，便于表驱动测试与 fuzz。
+
+| ID | 任务 | 产出 | 验收 |
+|---|---|---|---|
+| M1-T1 | 帧常量与类型 | `wire.go`：`frameOpen`…`framePing`、`parseFrame`、`writeFrame` | 未知帧名返回 `Internal`；缺 `Connect-Frame` 返回 `Internal` |
+| M1-T2 | header 读写原语 | `header.go`：`setInt`/`getInt`/`setBool`/`getBool`/`setList`/`getList`，canonicalize | 拒绝负数、溢出、前导零、`0/1` 之外的 bool；表驱动测试 |
+| M1-T3 | 用户元数据映射 | `metadata.go`：`Connect-Req/Res/Trailer-<Key>` ↔ `connect.Header` | 多值保序；`-Bin` 往返；CR/LF 拒绝；非法 key 丢弃 |
+| M1-T4 | canonicalize 冲突检测 | 同上 | 两个 key canonicalize 后相同 → `Internal` |
+| M1-T5 | subject 映射 | `subject.go`：`SubjectForProcedure`、`ServiceSubject`、`ValidateInbox` | 表驱动：合法/非法 procedure、通配符、空白、token 数、后缀 |
+| M1-T6 | 状态载荷编解码 | `status.go`：`marshalStatus(*connect.Error) ([]byte, error)`、`unmarshalStatus([]byte) error` | 成功省略 payload；未知 code → `Unknown`；未知字段忽略；details 往返；超限退化 |
+| M1-T7 | 序号/窗口计算 | `flow.go`：`windowState`（sent/consumed/recvTotal/lastCredited） | 纯逻辑单测：`sent-consumed<=w`、credit 触发阈值、`max` 合并幂等 |
+| M1-T8 | 帧头校验组合 | `wire.go`：`validateOpenHeaders` 按 protocol.md §11 顺序 | 每种失败码各一条用例 |
+| M1-T9 | Fuzz | `wire_fuzz_test.go`：`FuzzParseFrame`、`FuzzUnmarshalStatus` | 30s fuzz 无 panic、无 OOM（header 长度受限） |
+| M1-T10 | Benchmark 基线 | `wire_bench_test.go` | `go test -bench` 记录基线，作为 M8 回归对比 |
+
+**M1 完成标志**：protocol.md §14 的清单每一条都有对应测试用例。
+
+---
+
+## 6. M2 服务端骨架 + 一元
+
+| ID | 任务 | 产出 | 验收 |
+|---|---|---|---|
+| M2-T1 | `Option` 与共享配置 | `connectnats.go`：`options` 结构、`WithSubjectPrefix`、`WithInboxPrefix`、`WithQueueGroup`、`WithWindow`、`WithMaxConcurrentCalls` | 默认值有单测；非法值（空前缀、含通配符）在 `Mount`/`NewTransport` 返回错误 |
+| M2-T2 | `Mount` 与服务路由表 | `server.go`：遍历 `server.Specs()`，按 service 分组，`QueueSubscribe(serviceSubject, queueGroup, cb)` | 两个服务 → 两个订阅；同一服务多方法 → 一个订阅；订阅失败整体回滚 |
+| M2-T3 | `Service` 生命周期 | `server.go`：`Service`、活跃流注册表、`Shutdown(ctx)` 骨架（先只退订） | 退订后新 `open` 得到 503 → 客户端 `Unavailable`（M3 验证） |
+| M2-T4 | `open` 解析与派发 | `server_dispatch.go`：按 protocol.md §11 校验，未知方法走 `Server.Call` | 每种失败码用例；未知 procedure 命中 `SetUnknownHandler`；service 不匹配 → 静默丢弃（无 `end`、不占并发名额） |
+| M2-T5 | 并发信号量 | `server_dispatch.go` | 超限时立即发 `end` + `ResourceExhausted`，且不建订阅 |
+| M2-T6 | `reqInbox` 订阅 | `server_stream.go`：`ChanSubscribe`，容量 `window+controlSlack` | 订阅先于 `ready`；订阅失败 → `end`+`Unavailable` |
+| M2-T7 | `serverStream` 骨架（unary） | `server_stream.go`：`Receive`（预取消息 + 基数校验）、`SendHeaders`、`Send`、`finalize` | 0 条/2 条请求 → `Unimplemented`；`Send` 自动 flush header |
+| M2-T8 | panic 与 scrub | `server_stream.go` + `internal/status.go`：`recover`、`scrubHandlerError` 复刻 | panic → 客户端 `Internal` 且 message 不含 panic 文本？——见下方注 |
+| M2-T9 | 测试驱动：裸 NATS 发布 open | `server_test.go`：手写 open 帧 + 手动订阅 respInbox 断言 | 服务端可独立于客户端实现被测试 |
+
+> 注：connect 的 `scrubHandlerError` 对普通 error 返回 `Unknown` 且 **空 message**；对 panic 建议映射为 `Internal` 且 message 固定为 `"panic in server"`（不带原始 panic 值），原始值只进本地日志。这样既不泄露内部信息，也便于排障。
+
+---
+
+## 7. M3 客户端 + 一元端到端
+
+| ID | 任务 | 产出 | 验收 |
+|---|---|---|---|
+| M3-T1 | `NewTransport` + `Transport` | `transport.go`：持有 `*nats.Conn`、`options`、keepalive 循环引用（M6 填充） | `var _ connect.Transport = (*Transport)(nil)` |
+| M3-T2 | `NewClientStream` 骨架 | `client_stream.go`：生成两个 inbox、`ChanSubscribe(respInbox)`、构造 `CallInfo`（`Protocol="nats"`、`Spec`） | 订阅先于 open；订阅失败返回 `*connect.Error{Unavailable}` |
+| M3-T3 | open 发布 | `client_stream.go`：`publishOpen(hasMessage)`，`Reply=respInbox` | `ErrNoResponders`/503 → `Unavailable`（需要 `nats.RequestMsg` 或对 `Reply` 的 503 帧做专门处理；见 M3-T8） |
+| M3-T4 | 后台 reader | `client_stream.go`：`ready`/`headers`/`msg`/`credit`/`ping`/`end` 分发 | 未知帧 → `Internal`；序号缺口 → `DataLoss`；`end` 记录终止态 |
+| M3-T5 | `Receive`（unary 基数校验） | `client_stream.go` | 0 条 → `Unimplemented("unary stream has zero messages")`；2 条 → `multiple messages`；`end` 后返回 `io.EOF` |
+| M3-T6 | `SendHeaders` / `Send` / `CloseSend` 幂等 | `client_stream.go` | 重复调用返回 nil；`Send` 在 `end` 后返回 `io.EOF` |
+| M3-T7 | `Close` 与资源释放 | `client_stream.go` | 幂等；可并发于 `Receive`；退订两个 inbox；`goleak` 通过 |
+| M3-T8 | 503 / no-responders 映射 | `client_stream.go` | 无服务实例时 `Receive` → `Unavailable`；测试用未挂载的 subject 触发 |
+| M3-T9 | unary 端到端测试 | `client_test.go` | 成功、错误带 details、header 往返、trailer、0/2 条响应、deadline、取消 |
+| M3-T10 | `ClientInfo` 与 `TransportInfo` | `observability.go` | `ClientInfoForContext` 可用；字段在 `Receive` 后可见 |
+
+---
+
+## 8. M4 服务端流 + 客户端流
+
+| ID | 任务 | 产出 | 验收 |
+|---|---|---|---|
+| M4-T1 | 服务端多消息 `Send` | `server_stream.go` | 连续 N 条；`Send` 后 `CallInfo.SendStats` 正确 |
+| M4-T2 | 服务端 `SendHeaders` 语义 | `server_stream.go` | 只发一次；`Send` 自动 flush；`headers` 帧可单独发送 |
+| M4-T3 | 客户端 `Receive` 循环 | `client_stream.go` | N 条后 `io.EOF`；`ReceiveStats` 正确 |
+| M4-T4 | 客户端流的 `close-send` | `client_stream.go` + `server_stream.go` | 服务端 `Receive` 在 `close-send` 后返回 `io.EOF`（粘性） |
+| M4-T5 | 服务端 `Receive` 循环与预取 | `server_stream.go` | 预取消息只返回一次；`Half-Close=1` 时预取后直接 EOF |
+| M4-T6 | 服务端流提前错误 | `server_stream.go` | 发 N 条后返回 `NotFound`：客户端先收 N 条再收错误 |
+| M4-T7 | 客户端流提前结束 | `client_stream.go` | 服务端返回错误后，客户端 `Send` → `io.EOF`，`Receive` → 该错误 |
+| M4-T8 | 客户端流的响应基数校验 | `client_stream.go` | 0 条响应 → `Unimplemented`；2 条 → `Unimplemented` |
+| M4-T9 | 集成测试 | `stream_test.go` | 服务端流 N=1/1000；客户端流 N=1/1000；中途错误；中途取消 |
+
+> 本阶段 `WithWindow(0)`（不限）为主，channel 容量由 `WithReadBuffer` 固定（默认 1024）。credit 在 M6 打开，避免两个变量同时引入。
+
+---
+
+## 9. M5 双向流
+
+| ID | 任务 | 产出 | 验收 |
+|---|---|---|---|
+| M5-T1 | 客户端 `Send` 与 `Receive` 并发 | `client_stream.go` | 两个 goroutine 并发 10k 轮无死锁、无数据竞争（`-race`） |
+| M5-T2 | `CloseSend` 后继续接收 | `client_stream.go` | `CloseSend` 后仍处理 `msg`/`credit`/`ping`/`end` |
+| M5-T3 | 服务端 `Receive` EOF 后继续 `Send` | `server_stream.go` | `rx-closed` 状态 `Send` 仍可用 |
+| M5-T4 | `close-send` 后收到 `msg` | `server_stream.go` | 判 `Internal` 并 `finalize` 一次 |
+| M5-T5 | 终止顺序不变式 | `client_stream.go`、`server_stream.go` | 优雅终止先耗尽 pending；中止丢弃 pending（两条用例各一） |
+| M5-T6 | `finalize` 单次 | `server_stream.go` | reader 与 handler 竞争下 `end` 只发 1 条（用计数器断言） |
+| M5-T7 | `PingService.CumSum` 测试夹具 | `bidi_test.go` | 复用 `connect-go/internal/gen/...pingv1connect`；交错 echo 10k 次 |
+| M5-T8 | 服务端先发 / 客户端先发 | `bidi_test.go` | 两种顺序都能工作（`SendHeaders` 后直接 `Receive`） |
+| M5-T9 | 0/0 流 | `bidi_test.go` | 立即 `CloseSend` → 服务端 EOF → 客户端 EOF |
+| M5-T10 | 死锁文档与 `WithSendStallTimeout` 骨架 | `connectnats.go`（选项）、doc comment | 选项存在且默认 0；测试验证 ctx 超时路径 |
+
+---
+
+## 10. M6 流控 / 保活 / 故障语义
+
+| ID | 任务 | 产出 | 验收 |
+|---|---|---|---|
+| M6-T1 | 打开 credit（发送侧限流） | `flow.go`、两侧 stream | `sent-consumed<=peerWindow`；窗口 1 时可观察到逐条放行 |
+| M6-T2 | 接收侧 credit 上报 | 两侧 stream | 半窗口触发独立 `credit`；否则挂载到出站帧 |
+| M6-T3 | pending 上限与 `DataLoss` | 两侧 stream | 对端无视窗口 → 丢帧 → `DataLoss`，流终止且不泄漏 |
+| M6-T4 | `sub.Dropped()` 检测 | 两侧 reader | 注入慢消费者 → `DataLoss`（可用极小 channel 容量构造） |
+| M6-T5 | 共享 keepalive 循环 | `keepalive.go`：最小堆 + 单 ticker | 1000 条空闲流只占 1 个 goroutine；`WithKeepalive(0,0)` 关闭 |
+| M6-T6 | 保活超时判定 | 两侧 | 对端 goroutine 被冻结/杀进程 → 90s 内（测试用 200ms）判定并释放 |
+| M6-T7 | deadline 传递 | `client_stream.go`、`server_dispatch.go` | `Connect-Timeout-Ms` → 服务端 `context.WithTimeout`；handler 看到 `DeadlineExceeded` |
+| M6-T8 | 取消传播 | 两侧 | 客户端 `Close` → 服务端 ctx 取消；服务端取消 → 客户端错误 |
+| M6-T9 | 重连语义 | `reconnect_test.go` | 重启 nats-server → 流以 `DataLoss`/`Unavailable` 终止，不挂起 |
+| M6-T10 | 慢消费者组合测试 | `flow_test.go` | 慢客户端（每 10ms 收一条）+ 服务端发 1000 条 → 全部收到，无丢失 |
+| M6-T11 | 窗口调优基准 | `bench_test.go` | 窗口 1/16/64/0 的吞吐与内存对比，结论写入 design.md |
+
+---
+
+## 11. M7 运维与安全
+
+| ID | 任务 | 产出 | 验收 |
+|---|---|---|---|
+| M7-T1 | `Service.Shutdown` 完整实现 | `server.go` | 退订 → 活跃流 `end`+`Unavailable` → 取消 ctx → 等 `ctx`；期间不 panic、不泄漏 |
+| M7-T2 | 并发上限与拒绝语义 | `server.go` | 超限请求立即 `ResourceExhausted`，不建订阅 |
+| M7-T3 | size 限制 | `connectnats.go`、两侧 | `WithReadMaxBytes`/`WithSendMaxBytes` 生效；超限 `ResourceExhausted`；`max_payload` 预检 |
+| M7-T4 | header 总量限制 | 两侧 | `open` header 超限 → `ResourceExhausted` |
+| M7-T5 | subject 注入防护测试 | `security_test.go` | `>`、`*`、`$SYS.>`、错误前缀、token 数错误 → `Internal`，且服务端未建订阅（断言订阅数） |
+| M7-T6 | `ServerInfo` / `ClientInfo` 完整 | `observability.go` | 字段齐全；与 `connecthttp` 的用法一致 |
+| M7-T7 | 指标（可选） | `metrics.go` | 活跃流数、终止码分布、credit 等待次数；`WithMeterProvider` 或回调接口 |
+| M7-T8 | `WithLogger` | `connectnats.go` | 协议异常与 panic 有日志；日志字段含 `stream`、`procedure`、`subject` |
+| M7-T9 | 两个实例 + queue group | `cluster_test.go` | 1000 次 unary 分布在两个实例；单条 bidi 全程只落一个实例 |
+| M7-T10 | 优雅退出测试 | `shutdown_test.go` | `Shutdown` 期间的进行中调用返回 `Unavailable`，客户端重试成功 |
+
+---
+
+## 12. M8 契约对齐与发布
+
+| ID | 任务 | 产出 | 验收 |
+|---|---|---|---|
+| M8-T1 | 契约测试骨架 | `conformance_test.go`：同一组用例对 `connectinprocess` 与 `connectnats` 各跑一遍 | 两者结果一致（`io.EOF`、code、header/trailer） |
+| M8-T2 | 与 `connecthttp` 行为对比表 | 文档表格 | 差异项（bidi 前提、流控单位、Send 语义）明确列出 |
+| M8-T3 | 基准与回归 | `bench_test.go`、`benchstat` | unary QPS、单流吞吐、ping-pong 延迟有基线数字 |
+| M8-T4 | README 与文档定稿 | README、docs/* | 与最终 API 一致；示例可编译（`Example*` 测试） |
+| M8-T5 | `go doc` 示例 | `example_test.go` | `go test -run Example` 通过 |
+| M8-T6 | 移除 `replace` | `go.mod` | 用已发布 connect v2 版本编译通过 |
+| M8-T7 | 版本与 CHANGELOG | `CHANGELOG.md` | 记录 `v0.1.0` 已知限制（at-most-once、无 chunk、bidi experimental） |
+| M8-T8 | 发布检查 | 清单 | 见 §15 |
+
+---
+
+## 13. 测试矩阵
+
+### 13.1 一元的
+
+| ID | 用例 | 期望 |
+|---|---|---|
+| U1 | 正常调用 | 返回响应，`Receive` 第二次 EOF |
+| U2 | handler 返回带 details 的错误 | 客户端 `errors.As` 得到 `*connect.Error`，details 完整，`IsRemote()` 为真 |
+| U3 | request header / response header / trailer 往返 | 值、多值、`-Bin` 全部一致 |
+| U4 | 请求消息为空（零值 proto） | 正常 |
+| U5 | 无服务实例 | `Unavailable` |
+| U6 | 客户端 deadline 早于服务端处理 | `DeadlineExceeded` |
+| U7 | 客户端 ctx 取消 | `Canceled`，服务端 ctx 也被取消 |
+| U8 | handler panic | `Internal`，进程不崩 |
+| U9 | 服务端返回 0 条响应 | `Unimplemented("unary stream has zero messages")` |
+| U10 | 服务端返回 2 条响应 | `Unimplemented("unary stream has multiple messages")` |
+| U11 | 请求 0 条（`Half-Close=1` 且无消息） | 服务端 `Unimplemented` |
+| U12 | 请求 2 条 | 服务端 `Unimplemented` |
+| U13 | 未知 procedure | unknown handler 或 `Unimplemented` |
+| U14 | 两个实例 | 负载分散到两者 |
+
+### 13.2 服务端流
+
+| ID | 用例 | 期望 |
+|---|---|---|
+| SS1 | N=1 / N=1000 | 全部收到后 EOF |
+| SS2 | 中途返回错误 | 已发消息 + 错误 |
+| SS3 | 客户端 `Close` | 服务端 ctx 取消，无泄漏 |
+| SS4 | 慢客户端 | 服务端被 credit 阻塞，无丢失 |
+| SS5 | 客户端 deadline | 双方 `DeadlineExceeded` |
+| SS6 | 响应 header 在首条消息可见 | 是 |
+
+### 13.3 客户端流
+
+| ID | 用例 | 期望 |
+|---|---|---|
+| CS1 | N=1 / N=1000 | 正常 |
+| CS2 | 服务端提前返回错误 | 客户端 `Send` → EOF，`Receive` → 错误 |
+| CS3 | 0 条请求 + `close-send` | 服务端 EOF，返回正常响应 |
+| CS4 | 服务端 0 条响应 | `Unimplemented` |
+| CS5 | 未 `close-send` 就 `Receive` 响应 | 正常（服务端不等 EOF 也能发） |
+| CS6 | 客户端流中途取消 | 服务端 ctx 取消 |
+
+### 13.4 双向流
+
+| ID | 用例 | 期望 |
+|---|---|---|
+| B1 | 交错 echo ×10k | 全部往返，无死锁 |
+| B2 | 服务端先发 | 客户端 `SendHeaders` 后 `Receive` 成功 |
+| B3 | `CloseSend` 后服务端继续发 100 条 | 客户端全部收到，credit 持续有效 |
+| B4 | 服务端发 3 条后返回错误 | 客户端收 3 条再收错误 |
+| B5 | 双向各 1000 条并发 | 无死锁，计数一致 |
+| B6 | 0/0 | 双方 EOF |
+| B7 | 只发不收 + ctx 超时 | `DeadlineExceeded` |
+| B8 | `close-send` 后又发 `msg` | 服务端 `Internal` |
+| B9 | `end` 前已入队的消息 | 客户端全部收到再 EOF |
+| B10 | 中途 panic | `Internal` |
+
+### 13.5 故障与协议滥用
+
+| ID | 用例 | 期望 |
+|---|---|---|
+| F1 | 序号缺口 | `DataLoss` |
+| F2 | 慢消费者丢帧 | `DataLoss` |
+| F3 | 重连（重启 server） | `DataLoss` 或 `Unavailable`，不挂起 |
+| F4 | 保活超时 | 90s（测试 200ms）内释放 |
+| F5 | 未知帧名 | `Internal` |
+| F6 | 缺 `Connect-Frame` | `Internal` |
+| F7 | 错误 subject（`>`、`$SYS.>`） | `Internal`，未建订阅 |
+| F8 | 未知 codec | `Unimplemented` |
+| F9 | 消息超过 `max_payload` | `ResourceExhausted` |
+| F10 | `end` 负载非法 JSON | `Internal` |
+| F11 | `end` 未知 code（如 `code_99`） | `Unknown` |
+| F12 | 重复 `ready` | `Internal` |
+| F13 | header 含 CR/LF | `InvalidArgument` |
+| F14 | 服务端 `Shutdown` 期间调用 | `Unavailable` |
+| F15 | 并发超过上限 | `ResourceExhausted` |
+| F16 | 前缀重叠的两个服务同时挂载 | `open` 只被正确的服务处理一次，另一订阅静默丢弃 |
+
+### 13.6 基础设施测试
+
+| ID | 内容 |
+|---|---|
+| I1 | 1000 个并发空闲流：goroutine 数、内存、订阅数在预期内 |
+| I2 | `goleak`：每种流型正常结束/取消后无残留 goroutine |
+| I3 | `-race`：全部集成测试 |
+| I4 | fuzz：`FuzzParseFrame`、`FuzzUnmarshalStatus` 各 30s |
+
+---
+
+## 14. CI 门禁
+
+```yaml
+# 必需
+go build ./...
+go vet ./...
+golangci-lint run
+go test -race -count=1 ./...
+go test -run Example ./...        # 文档示例可编译
+```
+
+附加（可 nightly）：
+
+- `go test -race -run TestCluster -count=3 ./...`（抖动检测）
+- `go test -fuzz=FuzzParseFrame -fuzztime=30s`
+- `go test -bench=. -benchmem` + `benchstat` 对比 `main`
+
+合并前检查：
+
+- [ ] 新增导出标识符有 doc comment。
+- [ ] 新增行为有测试；修复 bug 有回归用例。
+- [ ] 无 `time.Sleep` 轮询（除测试内的同步点）。
+- [ ] 无未关闭的订阅/goroutine。
+- [ ] `protocol.md` 若变更，版本号与 changelog 同步。
+
+---
+
+## 15. 发布清单（v0.1.0）
+
+- [ ] 全部里程碑任务勾选。
+- [ ] 测试矩阵 U/SS/CS/B/F/I 全绿。
+- [ ] `go.mod` 移除 `replace`。
+- [ ] `README` 的状态标记从「设计阶段」改为「实验性实现」。
+- [ ] 文档中所有 `TODO` 已解决或转为 issue。
+- [ ] 已知限制写进 README 与 `CHANGELOG.md`：
+  - core NATS at-most-once；
+  - 单条消息 ≤ `max_payload`；
+  - bidi experimental；
+  - 不支持断点续传；
+  - `allow_responses` 默认 1 条，流式需调整权限。
+- [ ] 打 tag `v0.1.0`。
+
+---
+
+## 16. 建议排期（单人有经验开发者）
+
+| 里程碑 | 预估 | 说明 |
+|---|---|---|
+| M0 | 0.5 周 | 主要是 CI 与测试辅助 |
+| M1 | 1 周 | 纯逻辑，测试密度最高 |
+| M2 | 1 周 | dispatch 与 finalize 的并发细节最费时 |
+| M3 | 1 周 | 状态机与 503 处理 |
+| M4 | 1 周 | 复用 M3 的 reader |
+| M5 | 1 周 | 终止顺序与竞争是重点 |
+| M6 | 1.5 周 | 故障注入与保活调优 |
+| M7 | 1 周 | 安全与 Shutdown |
+| M8 | 0.5 周 | 契约、基准、文档 |
+| 合计 | ≈ 8.5 周 | 不含 review 往返与外部依赖等待 |
+
+若 bidi 需要延后，可把 M5 移到 `v0.2.0`：M6 的 credit 仍可在单向流上先落地，不影响后续加入 bidi。
+
+---
+
+## 17. 跟踪表
+
+| 里程碑 | 任务数 | 已完成 | 备注 |
+|---|---|---|---|
+| M0 | 8 | 0 | |
+| M1 | 10 | 0 | |
+| M2 | 9 | 0 | |
+| M3 | 10 | 0 | |
+| M4 | 9 | 0 | |
+| M5 | 10 | 0 | bidi experimental |
+| M6 | 11 | 0 | |
+| M7 | 10 | 0 | |
+| M8 | 8 | 0 | |
+| 合计 | 85 | 0 | |

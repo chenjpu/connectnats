@@ -1,0 +1,30 @@
+// Copyright 2026 The Connect Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package connectnats provides a NATS transport for connect-go v2.
+//
+// The package is in the design phase: there is no implementation yet. The
+// architecture is described in docs/design.md, the normative wire protocol in
+// docs/protocol.md, and the implementation plan in
+// docs/development-plan.md.
+//
+// In short, every RPC is a session made of two NATS subjects: one for
+// client-to-server frames and one for server-to-client frames. An open frame
+// is published on a per-procedure subject so that queue groups can balance
+// calls across service instances; after that, all frames stay on the two
+// per-RPC subjects, which keeps a stream pinned to the instance that accepted
+// it. Unary, server-streaming, client-streaming, and bidirectional-streaming
+// RPCs share the same framing, flow-control, deadline, and cancellation
+// machinery.
+package connectnats

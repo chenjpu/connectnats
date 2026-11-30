@@ -1,0 +1,133 @@
+# connectnats
+
+`connectnats` 是 [connect-go v2](https://connectrpc.com) 的 NATS 传输实现。它把每个 RPC 映射成一条由两个 NATS subject 组成的会话，使 connect 的生成代码、拦截器和 handler 可以直接跑在 NATS 之上，而不需要 `net/http`。
+
+> **状态：设计阶段（Draft v0.1）**
+> 仓库当前只有设计文档与项目骨架，没有实现代码。实现计划见 [docs/development-plan.md](docs/development-plan.md)。
+
+## 为什么
+
+connect-go v2 已经把 handler 与传输分离：
+
+- 客户端通过 `connect.Transport.NewClientStream` 获取 `connect.ClientStream`；
+- 服务端由传输层枚举 `connect.Server.Specs()` 安装路由，并在收到调用时执行 `connect.Server.Call`。
+
+这意味着第三方可以新增传输而不改生成代码。NATS 是云原生场景里常见的事件/消息总线，具备 subject 路由、queue group 负载均衡、请求/响应和集群能力，很适合用来承载 RPC。本项目要解决的是 NATS 与 connect 流语义之间的差距：没有半关闭、没有端到端流控、at-most-once、单条消息上限 1MB。
+
+## 设计要点
+
+- **每个 RPC 两个 subject**：`reqInbox`（C→S）与 `respInbox`（S→C），每个方向只有一个发布者，天然有序且流粘性稳定。
+- **open 走 procedure subject**：`<prefix>.<service>.<method>`，queue group 只在“选择实例”时生效。
+- **自建帧协议**：`open / ready / headers / msg / close-send / end / cancel / credit / ping`。
+- **显式 `ready` 握手**：服务端订阅好 `reqInbox` 后客户端才发后续数据，消除 NATS 的“无订阅即丢弃”竞态。
+- **双向 credit 窗口**：端到端背压；窗口被违反时由 NATS 的慢消费者检测兜底并暴露为 `DataLoss`。
+- **一元、服务端流、客户端流、双向流**共用同一套机制；bidi 在 v1 中提供，标记 experimental。
+- **诚实的语义**：core NATS 是 at-most-once，序号缺口会映射为 `DataLoss`，不做静默重试。
+
+完整设计见 [docs/design.md](docs/design.md)，线协议规范见 [docs/protocol.md](docs/protocol.md)。
+
+## 目标 API（草案）
+
+```go
+import (
+    "connectrpc.com/connect/v2"
+    "connectrpc.com/connectnats"
+    "github.com/nats-io/nats.go"
+)
+
+// 客户端
+conn, err := nats.Connect(nats.DefaultURL)
+transport := connectnats.NewTransport(conn)
+client := pingv1connect.NewPingServiceClient(connect.NewClient(transport))
+
+// 服务端
+server := connect.NewServer()
+pingv1connect.RegisterPingServiceHandler(server, pingServer{})
+service, err := connectnats.Mount(conn, server, connectnats.WithQueueGroup("ping"))
+defer service.Shutdown(ctx)
+```
+
+可用选项（草案）：
+
+```go
+WithSubjectPrefix("connect.rpc")
+WithInboxPrefix("_INBOX")
+WithQueueGroup("connect")
+WithCodecs(...)
+WithCompressors(...)
+WithSendCodec("proto")
+WithSendCompression("identity")
+WithCompressMinBytes(1024)
+WithReadMaxBytes(0)
+WithSendMaxBytes(0)
+WithWindow(16)
+WithKeepalive(30*time.Second, 90*time.Second)
+WithMaxConcurrentCalls(1024)
+WithSendStallTimeout(0) // 0 = 关闭
+```
+
+## 仓库结构
+
+```
+connectnats-go/
+├── doc.go
+├── go.mod
+├── README.md
+├── LICENSE
+└── docs/
+    ├── design.md             # 总体设计（含双向流）
+    ├── protocol.md           # 线协议规范（规范性）
+    ├── development-plan.md   # 里程碑与详细开发清单
+    └── decisions.md          # 设计决策记录
+```
+
+实现落地后预计新增：
+
+```
+connectnats.go        # NewTransport、Option、共享配置
+transport.go          # 客户端传输生命周期
+client_stream.go      # 客户端流（含 bidi）
+server.go             # Mount、Service、Shutdown
+server_stream.go      # 服务端流
+wire.go               # 帧编解码
+subject.go            # procedure ↔ subject 映射与校验
+status.go             # end 载荷
+credit.go             # credit 窗口
+keepalive.go          # 共享保活循环
+internal/natstest/    # 进程内 NATS 测试辅助
+```
+
+## 非目标（v1）
+
+- at-least-once、断点续传（JetStream 作为扩展）。
+- 超过 NATS `max_payload` 的单条消息（chunk 作为扩展）。
+- NATS micro 服务发现协议（可作为后续可选能力）。
+- 替代 NATS 自身的鉴权、TLS、账号体系。
+
+## 本地开发
+
+本仓库与 `connect-go` 是同级目录，设计阶段结束后在 `go.mod` 中加入：
+
+```
+require (
+    connectrpc.com/connect/v2 v2.x.y
+    github.com/nats-io/nats.go v1.56.0
+)
+
+replace connectrpc.com/connect/v2 => ../connect-go
+```
+
+发布前移除 `replace`。
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [docs/design.md](docs/design.md) | 总体架构、客户端/服务端、双向流、流控、错误、安全 |
+| [docs/protocol.md](docs/protocol.md) | subject、帧、header、状态载荷、序号与 credit 的规范 |
+| [docs/development-plan.md](docs/development-plan.md) | M0–M8 里程碑、任务 ID、验收标准、测试矩阵、CI 门禁 |
+| [docs/decisions.md](docs/decisions.md) | 关键取舍与备选方案 |
+
+## 许可证
+
+Apache License 2.0，见 [LICENSE](LICENSE)。
