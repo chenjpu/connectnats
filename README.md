@@ -131,12 +131,14 @@ connectnats-go/
 
 M0–M8 已落地。剩余或后续工作见 [docs/development-plan.md](docs/development-plan.md)。
 
-## 非目标（v1）
+## 已知限制与非目标（v1）
 
-- at-least-once、断点续传（JetStream 作为扩展）。
-- 超过 NATS `max_payload` 的单条消息（chunk 作为扩展）。
-- NATS micro 服务发现协议（可作为后续可选能力）。
-- 替代 NATS 自身的鉴权、TLS、账号体系。
+- **at-most-once**：core NATS 不重传，序号缺口报 `DataLoss`；需要可靠投递时用 JetStream 或应用层确认，不做断点续传。
+- **单条消息 ≤ `max_payload`**：超出映射为 `ResourceExhausted`，v1 不做分块（chunk）。
+- **bidi 为 experimental**：可端到端使用，但语义可能在 v1.0.0 前调整。
+- 不做传输层自动重试；是否重试由调用方按 `connect.Code` 与 `Spec.IdempotencyLevel` 决定。
+- 不实现 NATS micro 服务发现协议；不替代 NATS 自身的鉴权、TLS、账号体系。
+- 若账号 ACL 使用 `allow_responses`，默认每个请求只允许 1 个响应；服务端流/双向流需放宽 `max` 或直接授予 `publish: <inboxPrefix>.>`。
 
 ## 本地开发
 
