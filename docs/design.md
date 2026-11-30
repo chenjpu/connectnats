@@ -954,6 +954,20 @@ func WithMetrics(Metrics) Option
 - 不做跨版本线兼容测试（v1 尚未发布）。
 - 不承诺 at-least-once 场景下的“无丢失”测试；对应用 `DataLoss` 的检测与暴露。
 
+### 15.4 发布基线（M8-T3）
+
+`go test -run '^$' -bench 'BenchmarkUnary$|BenchmarkBidiPingPong$|BenchmarkServerStreamWindow' -count=3`，取三次最小值。进程内 NATS，Windows/amd64，i7-13700F；数字只用于回归对比，不是跨机器承诺。
+
+| 场景 | 耗时 | 吞吐 | 内存/次 | 分配/次 |
+|---|---:|---:|---:|---:|
+| 一元（单并发） | 196µs | ~5.1k QPS | 22.9KB | 263 |
+| bidi ping-pong（已开流） | 130µs | ~7.7k RTT/s | 3.55KB | 50 |
+| 服务端流 1000 条，window=16 | 13.1ms | 76k msgs/s | 2.13MB | 22.3k |
+| 服务端流 1000 条，window=64 | 7.09ms | 141k msgs/s | 2.01MB | 20.3k |
+| 服务端流 1000 条，window=0 | 3.93ms | 254k msgs/s | 1.98MB | 19.7k |
+
+一元调用的主要成本仍是每流的 inbox 屏障（订阅 + flush），bidi ping-pong 则只包含已开流的一次往返，因此两者相差约 60µs。
+
 ---
 
 ## 16. 风险
