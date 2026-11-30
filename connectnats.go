@@ -308,9 +308,10 @@ func WithMaxConcurrentCalls(limit int) Option {
 // before failing with CodeDeadlineExceeded. Zero, the default, waits until the
 // stream ends.
 //
-// Not wired up yet (docs/development-plan.md M6). Until it is, a Send that
-// waits for credit is bounded only by the call's context: when the deadline
-// passes, the blocked Send returns the context error.
+// Not wired up yet: the option is reserved and only its value is validated
+// (docs/development-plan.md M5-T10). A Send that waits for credit is bounded
+// only by the call's context: when the deadline passes, the blocked Send
+// returns the context error.
 func WithSendStallTimeout(timeout time.Duration) Option {
 	return optionFunc(func(settings *options) { settings.sendStallTimeout = timeout })
 }
