@@ -4,7 +4,7 @@
 
 > **状态：实现中（协议 Draft v0.2）**
 >
-> 已完成 M0（工程基线）、M1（wire 层：帧编解码、header 与元数据映射、subject 映射、end-stream message、压缩协商、序号/窗口/credit 的纯逻辑，含 fuzz 与基准）、M2（服务端骨架：`Mount`、按服务的 queue group 订阅、`open` 校验与派发、一元流的 `ServerStream`、并发信号量、panic 隔离、优雅退出）与 M3（客户端传输层：`Transport`/`NewClientStream`、后台 reader、`ready` 握手与出站排队、503 状态消息、`opening` 取消宽限期，一元 RPC 端到端可用）。服务端流、客户端流与双向流见 [docs/development-plan.md](docs/development-plan.md)。
+> 已完成 M0（工程基线）、M1（wire 层：帧编解码、header 与元数据映射、subject 映射、end-stream message、压缩协商、序号/窗口/credit 的纯逻辑，含 fuzz 与基准）、M2（服务端骨架：`Mount`、按服务的 queue group 订阅、`open` 校验与派发、一元流的 `ServerStream`、并发信号量、panic 隔离、优雅退出）、M3（客户端传输层：`Transport`/`NewClientStream`、后台 reader、`ready` 握手与出站排队、503 状态消息、`opening` 取消宽限期，一元 RPC 端到端可用）与 M4（服务端流与客户端流：多消息收发、`close-send`、两侧基数校验、提前错误、trailer 经 `end.metadata` 往返、N=1/1000 集成测试）。双向流（experimental）见 [docs/development-plan.md](docs/development-plan.md)。
 
 ## 为什么
 
@@ -92,6 +92,7 @@ connectnats-go/
 ├── errors.go           # 错误映射与 scrub
 ├── observability.go    # CallInfo 辅助：ServerInfo / ClientInfo
 ├── doc.go
+├── stream_test.go      # 服务端流 / 客户端流的集成测试
 ├── internal/natstest/  # 进程内 NATS 测试辅助
 └── docs/
     ├── design.md             # 总体设计（含双向流）
@@ -100,7 +101,7 @@ connectnats-go/
     └── decisions.md          # 设计决策记录
 ```
 
-尚未落地（计划在后续里程碑新增）：`keepalive.go`（共享保活循环，M6）、`stream_test.go`（流式集成测试，M4/M5）。
+尚未落地（计划在后续里程碑新增）：`keepalive.go`（共享保活循环，M6）。
 
 ## 非目标（v1）
 

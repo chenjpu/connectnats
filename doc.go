@@ -19,8 +19,10 @@
 // docs/protocol.md, and the implementation plan in
 // docs/development-plan.md. The wire layer (frame parsing, header handling,
 // subject mapping, end-stream messages, flow-control arithmetic), the server
-// transport, and the client transport are complete enough for unary calls
-// end to end; the streaming RPC types follow.
+// transport, and the client transport support unary, server-streaming, and
+// client-streaming calls end to end; bidirectional streaming is experimental.
+// Trailing metadata travels in the end frame, so no separate trailer frame
+// exists.
 //
 // In short, every RPC is a session made of two NATS subjects: one for
 // client-to-server frames and one for server-to-client frames. An open frame

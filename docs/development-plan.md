@@ -147,14 +147,14 @@
 | M4-T2 | 服务端 `SendHeaders` 语义 | `server_stream.go` | 只发一次；`Send` 自动 flush；`headers` 帧可单独发送 |
 | M4-T3 | 客户端 `Receive` 循环 | `client_stream.go` | N 条后 `io.EOF`；`ReceiveStats` 正确 |
 | M4-T4 | 客户端流的 `close-send` | `client_stream.go` + `server_stream.go` | 服务端 `Receive` 在 `close-send` 后返回 `io.EOF`（粘性） |
-| M4-T5 | 服务端 `Receive` 循环与预取 | `server_stream.go` | 预取消息只返回一次；reader 在 single-request RPC（注册表 `unary`/`server`，或未知方法由客户端声明）收到第 1 条即标记 rxEOF，不等 `close-send`；随后的 `close-send` 被忽略，再来的 `msg` 判 `Internal` |
+| M4-T5 | 服务端 `Receive` 循环与预取 | `server_stream.go` | 预取消息只返回一次；reader 在 single-request RPC（注册表 `unary`/`server`，或未知方法由客户端声明）收到第 1 条即标记 rxEOF，不等 `close-send`；随后的 `close-send` 被忽略，再来的 `msg` 按 connect 的基数校验判 `Unimplemented` |
 | M4-T6 | 服务端流提前错误 | `server_stream.go` | 发 N 条后返回 `NotFound`：客户端先收 N 条再收错误 |
 | M4-T7 | 客户端流提前结束 | `client_stream.go` | 服务端返回错误后，客户端 `Send` → `io.EOF`，`Receive` → 该错误 |
 | M4-T8 | 客户端流的响应基数校验 | `client_stream.go` | 0 条响应 → `Unimplemented`；2 条 → `Unimplemented` |
 | M4-T9 | trailer 往返 | 两侧 `end` 编解码 | `ResponseTrailer` 多值、`-Bin`、空值在 `Receive` 返回 `io.EOF` 之前可见；header 里不再出现 `Connect-Trailer-*` |
 | M4-T10 | 集成测试 | `stream_test.go` | 服务端流 N=1/1000；客户端流 N=1/1000；中途错误；中途取消 |
 
-> 本阶段 `WithWindow(0)`（不限）为主，channel 容量由 `WithReadBuffer` 固定（默认 1024）。credit 在 M6 打开，避免两个变量同时引入。
+> 本阶段以 `WithWindow(0)`（不限）为主，channel 容量由 `WithReadBuffer` 固定（默认 1024）；`window == 0` 时不发 credit（protocol.md §8.3）。有限的窗口路径已在 M3/M4 的 `WithWindow(2)` 小规模用例中跑通，M6 再补逐条放行、半窗口 credit 与 `DataLoss` 的完整验证。
 
 ---
 
@@ -397,9 +397,9 @@ go test -run Example ./...        # 文档示例可编译
 | M1 | 11 | 11 | wire 层含压缩协商与 end-stream message；基准已记录 |
 | M2 | 9 | 9 | Mount/dispatch/`serverStream`；一元成功、错误、trailer、提前终止、并发超限、panic 均有用例 |
 | M3 | 13 | 13 | `Transport`/`NewClientStream`、后台 reader、ready 握手与出站排队、503 状态消息、opening 取消宽限期、提前终止；一元端到端与 `ClientInfo` 均有用例 |
-| M4 | 10 | 0 | 含 trailer 经 `end.metadata` 往返 |
+| M4 | 10 | 10 | 服务端流 N=1/1000、客户端流 N=1/1000、`WithWindow(2)` 窗口路径、提前错误、双值/二进制/空值 trailer、中途取消 |
 | M5 | 10 | 0 | bidi experimental |
 | M6 | 11 | 0 | |
 | M7 | 11 | 0 | |
 | M8 | 8 | 0 | |
-| 合计 | 91 | 41 | |
+| 合计 | 91 | 51 | |
