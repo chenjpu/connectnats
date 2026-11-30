@@ -4,7 +4,7 @@
 
 > **状态：实现中（协议 Draft v0.2）**
 >
-> 已完成 M0（工程基线）、M1（wire 层：帧编解码、header 与元数据映射、subject 映射、end-stream message、压缩协商、序号/窗口/credit 的纯逻辑，含 fuzz 与基准）、M2（服务端骨架：`Mount`、按服务的 queue group 订阅、`open` 校验与派发、一元流的 `ServerStream`、并发信号量、panic 隔离、优雅退出）、M3（客户端传输层：`Transport`/`NewClientStream`、后台 reader、`ready` 握手与出站排队、503 状态消息、`opening` 取消宽限期，一元 RPC 端到端可用）、M4（服务端流与客户端流：多消息收发、`close-send`、两侧基数校验、提前错误、trailer 经 `end.metadata` 往返、N=1/1000 集成测试）与 M5（双向流，experimental：并发 `Send`/`Receive`、10k 交错 echo、`CloseSend` 后继续接收、服务端先发/客户端先发、0/0 流、终止顺序与 `finalize` 单次）。流控窗口的完整语义、保活与故障注入见 [docs/development-plan.md](docs/development-plan.md)。
+> 已完成 M0（工程基线）、M1（wire 层：帧编解码、header 与元数据映射、subject 映射、end-stream message、压缩协商、序号/窗口/credit 的纯逻辑，含 fuzz 与基准）、M2（服务端骨架：`Mount`、按服务的 queue group 订阅、`open` 校验与派发、一元流的 `ServerStream`、并发信号量、panic 隔离、优雅退出）、M3（客户端传输层：`Transport`/`NewClientStream`、后台 reader、`ready` 握手与出站排队、503 状态消息、`opening` 取消宽限期，一元 RPC 端到端可用）、M4（服务端流与客户端流：多消息收发、`close-send`、两侧基数校验、提前错误、trailer 经 `end.metadata` 往返、N=1/1000 集成测试）、M5（双向流，experimental：并发 `Send`/`Receive`、10k 交错 echo、`CloseSend` 后继续接收、服务端先发/客户端先发、0/0 流、终止顺序与 `finalize` 单次）与 M6（流控与故障语义：窗口/credit 双侧限流、超窗与慢消费者判 `DataLoss`、每 Transport/Service 至多一个 goroutine 的共享 keepalive 循环、双侧超时判定、deadline 发 `end`、`Close` 取消传播、NATS 重启后以 `Unavailable` 终止）。M7 起见 [docs/development-plan.md](docs/development-plan.md)。
 
 ## 为什么
 
@@ -89,11 +89,17 @@ connectnats-go/
 ├── status.go           # end-stream message（error + metadata）
 ├── compression.go      # 编码协商
 ├── flow.go             # 序号与窗口/credit 的纯逻辑
+├── keepalive.go        # 共享保活循环：最小堆 + 单 ticker，每 Transport/Service 一个
 ├── errors.go           # 错误映射与 scrub
 ├── observability.go    # CallInfo 辅助：ServerInfo / ClientInfo
 ├── doc.go
 ├── stream_test.go      # 服务端流 / 客户端流的集成测试
 ├── bidi_test.go        # 双向流集成测试（experimental）
+├── flow_test.go        # 窗口/credit、超窗、慢消费者、丢帧检测
+├── keepalive_test.go   # 共享保活循环与 activityClock 的单元测试
+├── keepalive_integration_test.go # 双侧保活超时
+├── deadline_test.go    # deadline 发 end 与 Close/取消传播
+├── reconnect_test.go   # NATS 重启后流以 Unavailable 终止
 ├── internal/natstest/  # 进程内 NATS 测试辅助
 └── docs/
     ├── design.md             # 总体设计（含双向流）
@@ -102,7 +108,7 @@ connectnats-go/
     └── decisions.md          # 设计决策记录
 ```
 
-尚未落地（计划在后续里程碑新增）：`keepalive.go`（共享保活循环，M6）。
+M6 已落地：`keepalive.go` 的共享保活循环、窗口/credit 双侧限流与故障语义。后续里程碑见 [docs/development-plan.md](docs/development-plan.md)（M7 运维与安全、M8 契约测试与发布）。
 
 ## 非目标（v1）
 

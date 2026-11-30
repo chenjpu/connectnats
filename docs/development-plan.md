@@ -401,7 +401,7 @@ go test -run Example ./...        # 文档示例可编译
 | M3 | 13 | 13 | `Transport`/`NewClientStream`、后台 reader、ready 握手与出站排队、503 状态消息、opening 取消宽限期、提前终止；一元端到端与 `ClientInfo` 均有用例 |
 | M4 | 10 | 10 | 服务端流 N=1/1000、客户端流 N=1/1000、`WithWindow(2)` 窗口路径、提前错误、双值/二进制/空值 trailer、中途取消 |
 | M5 | 10 | 10 | bidi experimental：10k 交错 echo、`CloseSend` 后继续收、服务端 `Receive` EOF 后继续发、`close-send` 后 `msg` 判 `Internal`、终止顺序、`finalize` 单次、双向首发、0/0 流、deadline 解除 Send 停滞；顺带修掉 credit 只在 `credit` 帧解析的死锁（ADR-026） |
-| M6 | 11 | 0 | |
+| M6 | 11 | 11 | 窗口/credit 双侧限流、超窗与慢消费者判 `DataLoss`、共享 keepalive 循环（每 Transport/Service 至多 1 个 goroutine）、双侧超时判定、deadline 发 `end`、`Close` 取消传播、NATS 重启后 `Unavailable`、窗口 1/16/64/0 基准（结论写入 design.md §8） |
 | M7 | 11 | 0 | |
 | M8 | 8 | 0 | |
-| 合计 | 91 | 61 | |
+| 合计 | 91 | 72 | |

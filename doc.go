@@ -33,6 +33,8 @@
 // per-RPC subjects, which keeps a stream pinned to the instance that accepted
 // it. Unary, server-streaming, client-streaming, and bidirectional-streaming
 // RPCs share the same framing, flow-control, deadline, and cancellation
-// machinery. Termination uses connect's own end-stream message shape, carrying
-// the error verdict and the response trailer in a single frame.
+// machinery. Keepalive is shared: one loop covers every stream of a Transport or
+// Service, so idle streams do not each own a timer goroutine. Termination uses
+// connect's own end-stream message shape, carrying the error verdict and the
+// response trailer in a single frame.
 package connectnats
