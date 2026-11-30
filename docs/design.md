@@ -620,13 +620,19 @@ handler 返回 → 发 `end` → 退订 `reqInbox`。客户端可能还有若干
 | 维度 | connecthttp | connectnats |
 |---|---|---|
 | bidi 前提 | HTTP/2 全双工 | 无额外前提，NATS 天然全双工 |
+| 连接与多路复用 | 每条 RPC 一条 HTTP 请求/流，共享底层连接 | 每 RPC 两个 subject，所有 RPC 共享一条 NATS 连接 |
 | 请求方向结束 | HTTP/2 END_STREAM（由 `CloseSend` 触发） | 显式 `close-send` 帧（同样由 `CloseSend` 触发） |
-| 流控 | HTTP/2 窗口 | 自建 credit 窗口（消息条数） |
-| 多路复用 | 每 RPC 一条 HTTP 流 | 每 RPC 两个 subject，共享连接 |
+| 流控 | HTTP/2 字节窗口（连接级 + 流级） | 自建 credit 窗口（v1 按消息条数） |
 | 背压单位 | 字节 | 消息条数（v1），字节窗口为扩展 |
-| 丢消息 | 连接错误 | 序号缺口 → `DataLoss` |
+| `Send` 返回时的保证 | 消息已写入请求体，受 HTTP/2 流控与缓冲影响，不等待对端读取 | 帧已交给 NATS（at-most-once），之前可能等待对端 credit，不等待对端读取 |
+| 丢消息 | 连接错误（流被重置等） | 序号缺口 → `DataLoss` |
 | 状态与 trailer | HTTP 状态 + trailer header / end-stream message | `end` 的 end-stream message（两者合一） |
-| 编码协商 | `Content-Type` + `Connect-Content-Encoding` | `open`/`ready` 上的同名 header |
+| 编码协商 | `Content-Type` + `Connect-Content-Encoding`，可逐消息变化 | `open`/`ready` 各方向定一次，帧级 `Connect-Compressed` 标记 |
+| Connect GET | 幂等调用可用 GET | 不支持，全部经 `open` 建立 |
+| 取消传播 | 取消请求 context，传输层重置流 | `cancel` 帧 + 本地 context 取消 |
+| 重试语义 | HTTP 层可按状态/连接错误重试 | 无传输层重试；由调用方按 `connect.Code` 决定 |
+
+两者的共同契约是 connect 的 `ClientStream`/`ServerStream` 语义：`Send` 成功不代表对端已处理，`Receive` 读到 `io.EOF` 才释放资源，失败统一以 `*connect.Error` 暴露。差异集中在背压与可靠性边界：connecthttp 的背压来自 HTTP/2 字节窗口，connectnats 的背压来自消息条数 credit；core NATS 不重传，因此传输层只检测序号缺口并报 `DataLoss`，不保证重放。
 
 ---
 
