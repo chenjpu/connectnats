@@ -1,0 +1,29 @@
+# Changelog
+
+本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
+
+## [Unreleased]
+
+## [v0.1.0] - 2026-11-30
+
+首个可用版本：基于 connect-go v2 的 NATS 传输。
+
+### 新增
+
+- `NewTransport`：把 `*nats.Conn` 包装成 connect-go v2 客户端传输，可直接交给 `connect.NewClient` 与生成代码。
+- `Mount`：把 `connect.Server` 挂到 NATS 连接上，按 procedure subject 路由；同一 queue group 的多实例分摊 `open`。
+- 一元、服务端流、客户端流与双向流（experimental）。
+- 显式 `ready` 握手、每 RPC 的 `reqInbox`/`respInbox`、单调序号与消息条数 credit 流控。
+- 压缩协商（`Connect-Content-Encoding`/`Connect-Accept-Encoding`），支持 `WithSendCompression` 与 `WithCompressMinBytes`。
+- 选项：subject/inbox 前缀、queue group、codec/compressor、单消息与 header 预算、窗口、保活、并发上限、发送停滞超时、日志与指标。
+- `ClientInfoForContext`/`ServerInfoForContext`：流 ID、subject、queue group 与脱敏后的 `ServerURL`。
+- 可选的 `WithLogger`（只记录协议异常、handler panic 与流建立失败）与 `WithMetrics`（流起止、终止错误、credit 等待）。
+- 与 `connectinprocess` 对跑的契约测试，以及 unary、bidi ping-pong、服务端流吞吐的发布基线。
+
+### 已知限制
+
+- **at-most-once**：core NATS 不重传。序号缺口会以 `connect.CodeDataLoss` 暴露；需要跨重连的可靠投递时请使用 JetStream 或应用层确认。
+- **单条消息上限**：消息与 `end` 载荷必须小于服务端 `max_payload`，超限映射为 `ResourceExhausted`。v1 不做分块（chunk）。
+- **bidi 为 experimental**：已可端到端使用，但语义可能在 v1.0.0 前调整。
+- **传输层不自动重试**：是否重试由调用方根据 `connect.Code` 与 `Spec.IdempotencyLevel` 决定。
+- **`allow_responses` 与权限**：本实现不依赖 NATS request/reply 的 `allow_responses`；但若账号 ACL 使用它，默认每个请求只允许 1 个响应，服务端流/双向流需要放宽 `max` 或直接授予 `publish: <inboxPrefix>.>`。
