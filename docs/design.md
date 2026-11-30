@@ -452,7 +452,7 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 
 1. 解析 `open`，校验 `Connect-Protocol-Version`、流类型、subject 前缀、service 归属（不一致则静默丢弃）；
 2. 查路由表取 `Spec`（未注册时用 open subject 对应的 `Spec` 占位，`StreamType` 取客户端声明值）；
-3. 用信号量限制并发（`WithMaxConcurrentCalls`）；超限直接回 `end` + `ResourceExhausted`；
+3. 用信号量限制并发（`WithMaxConcurrentCalls`）；超限直接回 `end` + `ResourceExhausted`。拒绝发生在 `ChanSubscribe` 之前：被拒调用不建任何 per-call 订阅，也不占并发槽；槽在流 `finalize` 后释放（流式调用按整个流计）；
 4. `ChanSubscribe(reqInbox, capacity=window+controlSlack)`；
 5. 起一个 goroutine：先发 `ready`（含 codec、响应编码、服务端窗口），再构造 `*connect.CallInfo{Spec: spec, Protocol: "nats", Codec: ..., RequestEncoding: ..., ResponseEncoding: ..., TransportInfo: &ServerInfo{...}}`，调 `server.Call(ctx, spec.Procedure, info, stream)`；
 6. handler 返回后走统一 `finalize(err)`：发 `end`、退订、取消 ctx、释放信号量、注销 keepalive。
