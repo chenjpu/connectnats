@@ -293,6 +293,10 @@ client                                          server
 type Transport struct {
     conn *nats.Conn
     opts *options
+
+    poolPrefix string              // <inboxPrefix>.<transportToken>.
+    poolSub    *nats.Subscription  // ChanSubscribe(poolPrefix + "*.resp")
+    routes     sync.Map            // streamToken → *clientStream
 }
 
 // conn 由调用方持有，Transport 不负责关闭它。
@@ -302,7 +306,16 @@ func (t *Transport) Close() error
 func (t *Transport) Shutdown(ctx context.Context) error
 ```
 
-> `connect.Transport` 只有 `NewClientStream` 一个方法，但 `Transport` 持有流级资源：响应 inbox 订阅、共享 keepalive 条目、并发槽位。`Close` 结束全部在飞调用（`Canceled`）并同步等待释放，`Shutdown` 额外受 ctx 约束；两者都不关闭调用方的 `*nats.Conn`（ADR-027）。关闭后 `NewClientStream` 直接返回 `Canceled`，不会建订阅。
+> `connect.Transport` 只有 `NewClientStream` 一个方法，但 `Transport` 持有流级资源：响应 inbox 池订阅、共享 keepalive 条目、并发槽位。`Close` 结束全部在飞调用（`Canceled`）并同步等待释放，`Shutdown` 额外受 ctx 约束；两者都不关闭调用方的 `*nats.Conn`（ADR-027）。关闭后 `NewClientStream` 直接返回 `Canceled`，不会建订阅。
+
+### 5.2 响应 inbox 池
+
+每个 `Transport` 在 `NewTransport` 时订阅一次 `<inboxPrefix>.<transportToken>.*.resp` 并 flush，此后每个 RPC 只往 `<inboxPrefix>.<transportToken>.<streamToken>.resp` 发布；订阅足迹与并发无关（ADR-028）。
+
+- **启动期 fail-fast**：订阅后 flush，并比较 flush 前后的 `conn.LastError()`（`nats.go` 的异步 `-ERR` 只有连接级）。被拒的池订阅映射为 `PermissionDenied`（ACL）或 `ResourceExhausted`（`max_subscriptions`），而不是留到第一次调用时静默挂起。
+- **demux 只信 subject token**：`Connect-Stream` 是诊断字段，不能用于路由（否则可伪造后往别人的流里注入）。路由表是 `sync.Map`，投递路径不加 transport 锁。
+- **每流有界队列**：容量 `window + controlSlack`（`WithWindow(0)` 时为 `readBuffer + controlSlack`）。队列满时 demux 非阻塞地关闭该流的 `overflow` 信号，reader 以 `DataLoss` 结束该流，其他流不受影响；控制帧与数据帧共用队列，但 `controlSlack` 为它们预留容量，所以「队列满」只可能由数据洪峰造成。
+- **连接级错误**：池订阅的 closed handler 只关闭一个 channel；demux 在 channel 上醒来后把全部在飞流以 `Unavailable` 结束。重连由 `nats.go` 自动恢复同一条订阅，transport 不重建池。
 
 ```go
 type clientStream struct {
@@ -313,8 +326,8 @@ type clientStream struct {
 
     streamID  string
     subject   string // procedure subject，open 发往这里
-    reqInbox  string // C→S
-    respInbox string // S→C
+    reqInbox  string // C→S：poolPrefix + streamID + ".req"
+    respInbox string // S→C：poolPrefix + streamID + ".resp"
 
     codec          connect.Codec      // 请求方向：open 时确定
     compressor     connect.Compressor // 请求方向
@@ -322,9 +335,8 @@ type clientStream struct {
     requestCoding  string
     responseCoding string
 
-    sub     *nats.Subscription // ChanSubscribe(respInbox)，容量 = window + controlSlack
-    frames  chan *nats.Msg
-    subGone chan struct{} // 订阅随连接关闭而消失时唤醒 reader
+    frames   chan *nats.Msg // 由 demux 投递，容量 = window + controlSlack
+    overflow chan struct{}  // 队列满时由 demux 关闭；reader 转 DataLoss
 
     ctx    context.Context
     cancel context.CancelFunc

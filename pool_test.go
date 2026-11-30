@@ -1,0 +1,429 @@
+// Copyright 2026 The Connect Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connectnats
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connectnats/internal/natstest"
+	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+)
+
+// startSplitService mounts server on one connection and returns a Transport on
+// another, so subscription counts on the client connection are only the pool.
+func startSplitService(t *testing.T, server *connect.Server, options ...Option) (*Transport, *nats.Conn) {
+	t.Helper()
+	return startSplitServiceOn(t, server, nil, options...)
+}
+
+// startSplitServiceOn is startSplitService with a hook for server options.
+func startSplitServiceOn(
+	t *testing.T,
+	server *connect.Server,
+	configure func(*server.Options),
+	options ...Option,
+) (*Transport, *nats.Conn) {
+	t.Helper()
+	serverConn, srv := natstest.RunServerWithOptions(t, configure)
+	service, err := Mount(serverConn, server, options...)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := service.Shutdown(context.Background()); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+	})
+	clientConn, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	t.Cleanup(clientConn.Close)
+	transport, err := NewTransport(clientConn, options...)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+	return transport, clientConn
+}
+
+// TestTransportPoolsResponseInbox is Q5a's core property: one response inbox
+// subscription serves every call, so the client connection's subscription count
+// is constant in the number of in-flight calls.
+func TestTransportPoolsResponseInbox(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	transport, clientConn := startSplitService(t, server, WithCompressors())
+	client := connect.NewClient(transport)
+
+	if got := clientConn.NumSubscriptions(); got != 1 {
+		t.Fatalf("subscriptions = %d after NewTransport, want the pool only", got)
+	}
+
+	const calls = 32
+	var wg sync.WaitGroup
+	errs := make(chan error, calls)
+	for i := 0; i < calls; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var res wrapperspb.StringValue
+			errs <- client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("CallUnary: %v", err)
+		}
+	}
+	if got := clientConn.NumSubscriptions(); got != 1 {
+		t.Fatalf("subscriptions = %d after %d calls, want the pool only", got, calls)
+	}
+
+	if err := transport.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	eventually(t, 5*time.Second, "the pool subscription to be released", func() bool {
+		return clientConn.NumSubscriptions() == 0
+	})
+}
+
+// TestTransportPoolFitsSubscriptionLimit checks the budget: with a per
+// connection max_subscriptions of 8, six concurrent calls need one pool, one
+// endpoint, and six request inboxes. Per-call response inboxes would need eight
+// more and stall half the calls.
+func TestTransportPoolFitsSubscriptionLimit(t *testing.T) {
+	t.Parallel()
+	const limit = 8
+	const calls = 6
+	started := make(chan struct{}, calls)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+
+	rpc := connect.NewServer()
+	rpc.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.Int32Value
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			started <- struct{}{}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	})
+	// The service and the transport share one connection, so the limit covers
+	// both roles and NumSubscriptions is the total footprint.
+	conn, _ := natstest.RunServerWithOptions(t, func(opts *server.Options) {
+		opts.MaxSubs = limit
+	})
+	service, err := Mount(conn, rpc)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := service.Shutdown(context.Background()); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+	})
+	transport, err := NewTransport(conn)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+
+	streams := make([]connect.ClientStream, 0, calls)
+	for i := 0; i < calls; i++ {
+		stream, err := transport.NewClientStream(context.Background(), bidiSpec())
+		if err != nil {
+			t.Fatalf("NewClientStream %d: %v", i, err)
+		}
+		if err := stream.Send(&wrapperspb.Int32Value{Value: int32(i)}); err != nil {
+			t.Fatalf("Send %d: %v", i, err)
+		}
+		streams = append(streams, stream)
+	}
+	for i := 0; i < calls; i++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d of %d handlers started under max_subscriptions=%d", i, calls, limit)
+		}
+	}
+	// One endpoint subscription, one pool subscription, and one request inbox
+	// per in-flight call: the shared connection is exactly at its limit.
+	if got := conn.NumSubscriptions(); got != limit {
+		t.Fatalf("subscriptions = %d with %d calls in flight, want %d", got, calls, limit)
+	}
+
+	// Close cancels the handlers; they return through ctx.Done and the streams
+	// end as canceled rather than as a clean end.
+	if err := transport.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for i, stream := range streams {
+		var res wrapperspb.Int32Value
+		if err := stream.Receive(&res); connect.CodeOf(err) != connect.CodeCanceled {
+			t.Fatalf("stream %d Receive after Close = %v, want canceled", i, err)
+		}
+	}
+}
+
+// TestTransportRejectsWhenPoolIsDenied checks the startup cliff: when the
+// server refuses the pool subscription, NewTransport fails fast with
+// ResourceExhausted instead of leaving every later call to hang.
+func TestTransportRejectsWhenPoolIsDenied(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServerWithOptions(t, func(opts *server.Options) {
+		opts.MaxSubs = 1
+	})
+	warm, err := conn.SubscribeSync("warm.up")
+	if err != nil {
+		t.Fatalf("warm subscribe: %v", err)
+	}
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if _, err := NewTransport(conn); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("NewTransport over the limit = %v, want resource_exhausted", err)
+	}
+	if got := conn.NumSubscriptions(); got != 1 {
+		t.Fatalf("subscriptions = %d after the rejection, want the warm subscription only", got)
+	}
+
+	// The connection keeps working: an older asynchronous error must not turn
+	// the next pool attempt into a false rejection.
+	if err := warm.Unsubscribe(); err != nil {
+		t.Fatalf("warm unsubscribe: %v", err)
+	}
+	transport, err := NewTransport(conn)
+	if err != nil {
+		t.Fatalf("NewTransport after freeing a slot: %v", err)
+	}
+	if err := transport.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// TestTransportPoolClosureEndsCalls checks that losing the connection fails
+// every in-flight call with Unavailable instead of waiting for a deadline.
+func TestTransportPoolClosureEndsCalls(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	server := connect.NewServer()
+	server.Register(blockingBidiMethod(started, make(chan struct{})))
+	transport, clientConn := startSplitService(t, server)
+
+	stream, err := transport.NewClientStream(context.Background(), bidiSpec())
+	if err != nil {
+		t.Fatalf("NewClientStream: %v", err)
+	}
+	if err := stream.Send(&wrapperspb.Int32Value{Value: 1}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	awaitClosed(t, started, "the handler to receive its request")
+
+	clientConn.Close()
+	var res wrapperspb.Int32Value
+	if err := stream.Receive(&res); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("Receive after the connection closed = %v, want unavailable", err)
+	}
+	if err := transport.Close(); err != nil {
+		t.Fatalf("Close after the connection closed: %v", err)
+	}
+}
+
+// TestTransportPoolFootprintAtHighConcurrency pins the property at the scale
+// the review measured: hundreds of in-flight calls on one client connection
+// still use a single response inbox subscription. The server side still pays
+// one request inbox per call until Q5b pools it.
+func TestTransportPoolFootprintAtHighConcurrency(t *testing.T) {
+	t.Parallel()
+	const calls = 512
+	started := make(chan struct{}, calls)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.Int32Value
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			started <- struct{}{}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	})
+	transport, clientConn := startSplitService(t, server)
+
+	streams := make([]connect.ClientStream, 0, calls)
+	for i := 0; i < calls; i++ {
+		stream, err := transport.NewClientStream(context.Background(), bidiSpec())
+		if err != nil {
+			t.Fatalf("NewClientStream %d: %v", i, err)
+		}
+		if err := stream.Send(&wrapperspb.Int32Value{Value: int32(i)}); err != nil {
+			t.Fatalf("Send %d: %v", i, err)
+		}
+		streams = append(streams, stream)
+	}
+	for i := 0; i < calls; i++ {
+		select {
+		case <-started:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("only %d of %d handlers started", i, calls)
+		}
+	}
+	if got := clientConn.NumSubscriptions(); got != 1 {
+		t.Fatalf("client subscriptions = %d with %d calls in flight, want the pool only", got, calls)
+	}
+
+	if err := transport.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for i, stream := range streams {
+		var res wrapperspb.Int32Value
+		if err := stream.Receive(&res); connect.CodeOf(err) != connect.CodeCanceled {
+			t.Fatalf("stream %d Receive after Close = %v, want canceled", i, err)
+		}
+	}
+}
+
+// TestTransportPoolOverflowIsIsolated checks that a stream whose queue overflows
+// fails alone: the transport keeps serving new calls on the same pool.
+func TestTransportPoolOverflowIsIsolated(t *testing.T) {
+	t.Parallel()
+	const floodProcedure = "/acme.ping.v1.PingService/Flood"
+	const burst = 100
+	release := make(chan struct{})
+	server := connect.NewServer()
+	server.Register(
+		connect.Method{
+			Spec: connect.Spec{Procedure: floodProcedure, StreamType: connect.StreamTypeBidi},
+			Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+				<-release
+				for i := 0; i < burst; i++ {
+					if err := stream.Send(&wrapperspb.Int32Value{Value: int32(i)}); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		},
+		connect.Method{
+			Spec: bidiSpec(),
+			Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+				var req wrapperspb.Int32Value
+				if err := stream.Receive(&req); err != nil {
+					return err
+				}
+				return stream.Send(&wrapperspb.Int32Value{Value: req.Value})
+			},
+		},
+	)
+	transport, _ := startSplitService(t, server,
+		WithWindow(0),
+		WithStreamMaxBytes(64<<20),
+		WithReadBuffer(1),
+	)
+
+	flood, err := transport.NewClientStream(context.Background(), connect.Spec{
+		Procedure:  floodProcedure,
+		StreamType: connect.StreamTypeBidi,
+	})
+	if err != nil {
+		t.Fatalf("NewClientStream(flood): %v", err)
+	}
+	state, ok := flood.(*clientStream)
+	if !ok {
+		t.Fatalf("stream is %T, want *clientStream", flood)
+	}
+	// The first Send publishes open, which dispatches the handler; it then
+	// floods on release.
+	if err := flood.Send(&wrapperspb.Int32Value{Value: 0}); err != nil {
+		t.Fatalf("Send(open): %v", err)
+	}
+	// Hold the stream lock so the reader cannot drain the one-slot queue while
+	// the handler floods it; the overflow is then deterministic.
+	state.mu.Lock()
+	var unlockOnce sync.Once
+	unlock := func() { unlockOnce.Do(state.mu.Unlock) }
+	t.Cleanup(unlock)
+	close(release)
+	eventually(t, 5*time.Second, "the flood to fill the queue", func() bool {
+		select {
+		case <-state.overflow:
+			return true
+		default:
+			return false
+		}
+	})
+	unlock()
+
+	var res wrapperspb.Int32Value
+	// The reader may already hold one frame when the queue overflows, so drain
+	// until the stream reports the loss instead of assuming the very next
+	// Receive fails.
+	var recvErr error
+	for i := 0; i <= burst; i++ {
+		if recvErr = flood.Receive(&res); recvErr != nil {
+			break
+		}
+	}
+	if connect.CodeOf(recvErr) != connect.CodeDataLoss {
+		t.Fatalf("Receive on the flooded stream = %v, want data_loss", recvErr)
+	}
+
+	// A new call on the same transport and pool must still work.
+	healthy, err := transport.NewClientStream(context.Background(), bidiSpec())
+	if err != nil {
+		t.Fatalf("NewClientStream after overflow: %v", err)
+	}
+	defer healthy.Close()
+	if err := healthy.Send(&wrapperspb.Int32Value{Value: 7}); err != nil {
+		t.Fatalf("Send after overflow: %v", err)
+	}
+	if err := healthy.Receive(&res); err != nil {
+		t.Fatalf("Receive after overflow: %v", err)
+	}
+	if res.Value != 7 {
+		t.Fatalf("echo = %d, want 7", res.Value)
+	}
+}

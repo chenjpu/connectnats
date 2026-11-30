@@ -43,8 +43,8 @@
 ```
 open subject : <subjectPrefix>.<serviceToken>.<methodToken>
 service sub  : <subjectPrefix>.<serviceToken>.>
-reqInbox     : <inboxPrefix>.<nuid>.<streamToken>.req
-respInbox    : <inboxPrefix>.<nuid>.<streamToken>.resp
+reqInbox     : <inboxPrefix>.<transportToken>.<streamToken>.req
+respInbox    : <inboxPrefix>.<transportToken>.<streamToken>.resp
 ```
 
 - `subjectPrefix` 默认 `connect.rpc`，可配置，MUST 不含通配符与空白。
@@ -52,8 +52,8 @@ respInbox    : <inboxPrefix>.<nuid>.<streamToken>.resp
 - `methodToken` = 第一个 `/` 之后的部分，将其中的每个 `/` 替换为 `.`（保护 subject 层级）；**原始方法部分 MUST NOT 含 `.`**（替换产生的 `.` 不受此限）。
 - `serviceToken`、`methodToken` MUST 非空，MUST NOT 含空白、`*`、`>`。
 - `inboxPrefix` 默认 `_INBOX`。
-- `streamToken` 为 22 字符以上的不可预测随机串（推荐 NUID 或 16 字节 base32）。
-- `nuid` 为该连接级随机串，可由 `nats.Conn.NewInbox()` 派生，仅用于让同一客户端的 inbox 聚在同一子树，便于 ACL 收窄。
+- `transportToken` 为每个客户端 `Transport` 一个的 22 字符以上不可预测随机串，在 `Transport` 生命周期内不变。它把同一个 `Transport` 的全部响应 inbox 聚到 `<inboxPrefix>.<transportToken>.*.resp` 下，使客户端只需一条通配订阅（§2.2）。
+- `streamToken` 为每个 RPC 一个的 22 字符以上不可预测随机串（推荐 NUID 或 16 字节 base32）。
 
 > 为什么 method 里不允许 `.`：protobuf 生成代码的 method 名恒为单个标识符，不含 `.` 也不含 `/`。禁止 `.` 消除了**同一 service 内**的碰撞——否则 `/a/B.c`（method `B.c`）与 `/a/B/c`（method `B/c`）会落到同一个 subject 上，服务端拿到 `prefix.a.B.c` 时无法知道客户端想调哪个方法。
 >
@@ -84,6 +84,8 @@ open        connect.rpc.acme.Admin.Users.List
 - 服务端 MUST NOT 同时订阅「每个方法一个精确 subject」与「catch-all 通配」，因为 NATS 无最长匹配，同一条消息会被多个订阅各投递一次。
 - 服务端 MUST 在同一个订阅上使用 queue group，使 `open` 只在实例间负载均衡一次。
 - `open` MUST NOT 被再次转发；同一 RPC 的后续帧 MUST 只出现在 `reqInbox` / `respInbox` 上。
+- 客户端 MUST 每个 `Transport` 只订阅一次 `<inboxPrefix>.<transportToken>.*.resp`，并在进程内按 `streamToken` 分发；MUST NOT 为每个 RPC 单独订阅响应 inbox。
+- 客户端通配订阅 MUST 以 `.resp` 结尾，MUST NOT 使用 `>`：NATS 会把发布者自己的消息投递给它的匹配订阅，`>` 会让 `cancel` / `credit` 等发往 `.req` 的帧回流到客户端。
 
 ### 2.2.1 前缀重叠的订阅
 
@@ -112,7 +114,7 @@ service 名本身含 `.`（如 `connect.ping.v1.PingService`），因此订阅 `
 2. 该值 MUST NOT 含空白、`*`、`>`、`/`、以 `.` 结尾；
 3. `msg.Reply`（即 `respInbox`）同样满足 1、2；
 4. `reqInbox` 与 `respInbox` MUST 不同；
-5. 去掉 `<inboxPrefix>.` 前缀后，剩余部分 MUST 形如 `<nuid>.<stream>.<dir>`（即至少 3 个非空 token），且最后一个 token MUST 与方向一致（`reqInbox` 为 `req`，`respInbox` 为 `resp`）。`inboxPrefix` 本身 MAY 含 `.`，因此校验必须按前缀拼接后的相对部分判断，不能假设总 token 数。
+5. 去掉 `<inboxPrefix>.` 前缀后，剩余部分 MUST 形如 `<transport>.<stream>.<dir>`（即至少 3 个非空 token），且最后一个 token MUST 与方向一致（`reqInbox` 为 `req`，`respInbox` 为 `resp`）。`inboxPrefix` 本身 MAY 含 `.`，因此校验必须按前缀拼接后的相对部分判断，不能假设总 token 数。
 
 理由：否则客户端可让服务端订阅 `>`，或让服务端向 `$SYS.>` 发布。
 

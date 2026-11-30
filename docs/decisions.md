@@ -504,6 +504,32 @@
 
 ---
 
+## ADR-028 客户端响应 inbox 池化（Q5a，ADR-013 的客户端半边）
+
+**背景**：评审 §2.6 实测每次调用在每个节点留下 2.00 条兴趣（K=512 → 两节点各 +1024）；`max_subscriptions=64` 时 100 并发只有 64 次成功、36 次挂到 deadline。订阅足迹因此是并发正确性问题，而不只是性能问题。
+
+**决策**：
+
+1. 每个 `Transport` 在 `NewTransport` 时订阅一次 `<inboxPrefix>.<transportToken>.*.resp` 并 flush；每个 RPC 的响应 inbox 是该通配下的一个 `streamToken`。订阅足迹与并发无关（每 `Transport` 恒为 1）。
+2. 通配必须以 `.resp` 结尾，不能用 `>`：NATS 会把消息投递给发布者自己的匹配订阅，`>` 会让发往 `.req` 的 `cancel`/`credit` 回流。
+3. demux 只按 subject 的 `streamToken` 查 `sync.Map` 路由；`Connect-Stream` 是诊断字段，不参与寻址。
+4. 每流队列容量 `window + controlSlack`；`WithWindow(0)` 时为 `readBuffer + controlSlack`（`controlSlack` 为控制帧预留，否则 `ready` + 首条数据就能把 `readBuffer=1` 的流打满）。队列满时 demux 非阻塞关闭该流的 `overflow`，reader 以 `CodeDataLoss` 结束这条流；不阻塞 demux，也不影响其他流。
+5. 启动期 fail-fast：flush 后比较 `conn.LastError()` 的前后值（`nats.go` 的异步 `-ERR` 是连接级的），被拒的池订阅映射为 `PermissionDenied` / `ResourceExhausted`。
+6. 池订阅的 closed handler 只关闭 `poolGone`；demux 醒来后把全部在飞流以 `Unavailable` 结束。`nats.go` 重连会自动恢复同一订阅，transport 不重建池。
+7. `Close`/`Shutdown` 释放池订阅（ADR-027），订阅数回到基线。
+
+**后果**：
+
+- 客户端连接上的订阅数：`32` 路并发一元调用前后都恒为 1（`TestTransportPoolsResponseInbox`）；`512` 路在飞双向流下仍为 1（`TestTransportPoolFootprintAtHighConcurrency`），即评审 §2.6 测得的「每调用每节点 +2 条兴趣」在客户端侧降为 0。
+- `max_subscriptions=8` 的共享连接上，6 路在飞 bidi 调用正好用满 8 条（池 1 + endpoint 1 + 服务端 reqInbox 6）；池化前需要 12 条（`TestTransportPoolFitsSubscriptionLimit`）。
+- 慢流隔离：一条 100 帧的洪峰流以 `DataLoss` 结束，同一 pool 上的下一次调用正常完成（`TestTransportPoolOverflowIsIsolated`）。
+- 连接关闭：全部在飞流立即以 `Unavailable` 结束，不等 keepalive（`TestTransportPoolClosureEndsCalls`）。
+- 与评审 R11 的差异：控制帧与数据帧仍共用一条队列，但容量里为控制帧预留了 `controlSlack`；溢出只可能由数据洪峰触发，且溢出不会静默丢帧——整条流以 `DataLoss` 结束。独立的控制帧通道留到 Q5b。
+
+**已否决**：每流一条订阅（现状，订阅足迹随并发增长）；`>` 通配（自反馈）；无界队列（慢流会耗尽内存）；队列满时静默丢弃数据帧并继续（调用方会看到零散缺失，违反 connect 的完整性假设）；用 `Connect-Stream` 路由（可伪造）。
+
+---
+
 ## 待决问题
 
 | 编号 | 问题 | 影响 | 状态 |
@@ -512,8 +538,8 @@
 | Q2 | v1 是否加字节窗口 | 大消息 × 窗口的内存峰值 | 待决 |
 | Q3 | 未知方法的 `Spec.StreamType` | 影响 unknown handler 可用的流形状 | **已关闭**：`Server.Call` 对未知方法固定传 `StreamTypeBidi`（`connect.go:357`），传输层无法覆盖；改为在 reader 内按客户端声明的 `Connect-Stream-Type` 判定请求方向结束，见 protocol.md §5.3 |
 | Q4 | `Mount` 后动态注册 | 需要 `Service.Reload` | 待决，见 ADR-014 |
-| Q5a | 客户端响应收件箱多路复用（每 `Transport` 一条通配订阅） | 省掉每个调用 `ChanSubscribe(respInbox)` + flush 的屏障；订阅数 N → 1 | 待决；本机实测每次调用省 11–33µs，真实集群（RTT ≈ 0.25ms）实测 0.40ms/调用、占顺序一元 17–19%，见下方两节「Q5a 收益实测」。**不改线协议**（inbox 已含 3 个 token），后向兼容 |
-| Q5b | 服务端请求收件箱多路复用（每服务一条通配订阅 + 进程内 demux） | 同样省掉服务端 `ChanSubscribe(reqInbox)` + flush | 待决；属于破坏性变更：inbox 需带 service token，§12.1 校验、终止与背压语义都要重写；v0.2 之后再评估 |
+| Q5a | 客户端响应收件箱多路复用（每 `Transport` 一条通配订阅） | 省掉每个调用 `ChanSubscribe(respInbox)` + flush 的屏障；订阅数 N → 1 | **已完成**（ADR-028）；本机实测每次调用省 11–33µs，真实集群（RTT ≈ 0.25ms）实测 0.40ms/调用、占顺序一元 17–19%，见下方两节「Q5a 收益实测」。**不改线协议**（inbox 已含 3 个 token），后向兼容 |
+| Q5b | 服务端请求收件箱多路复用（每服务一条通配订阅 + 进程内 demux） | 同样省掉服务端 `ChanSubscribe(reqInbox)` + flush | **已裁决**：v0.2 P1，必须实例级池（评审 R9）；属于破坏性变更：inbox 需带 service token，§12.1 校验、终止与背压语义都要重写；未开始 |
 | Q6 | 是否内置 unary 重试拦截器 | 幂等方法在 `Unavailable` 时可自动重试 | 待决；只在 `IdempotencyLevel` 允许时，可能更适合放在用户侧 |
 | Q7 | 是否引入 `Connect-Retryable` header | 让服务端诚实表达「未派发就已拒绝」 | 待决；只在「尚未派发」时置位，`handler` 执行过则绝不置位。作为可选 header 属于兼容变更，可留到 M7 |
 
@@ -534,12 +560,11 @@
 
 | | Q5a 客户端（respInbox） | Q5b 服务端（reqInbox） |
 |---|---|---|
-| 改线协议 | 不用：inbox 已有两个动态 token，把「每流一个 nuid」改成「每 `Transport` 一个」→ `_INBOX.<transport>.<stream>.resp`，`validateInbox` 规则不变 | 要：inbox 需带 service token，否则一个实例会收到同账号下所有服务的帧；§12.1 校验与 §12.2 权限随之变化 |
-| 主要工作 | 按 subject token demux + 每流有界队列 + 每流 `DataLoss` 记账 | 上一项 + 服务端 stream 注册表、重复 token 拒绝、孤儿 TTL、`cancel` 早于 `open` 的墓碑缓存（不同 subject 之间无序） |
+| 改线协议 | 不用：inbox 已有两个动态 token，把「每流一个 nuid」改成「每 `Transport` 一个」→ `_INBOX.<transport>.<stream>.resp`，`validateInbox` 规则不变 | 要：inbox 需带 service token，否则一个实例会收到同账号下所有服务的帧；§12.1 校验与 §12.2 权限随之变化 || 主要工作 | 按 subject token demux + 每流有界队列 + 每流 `DataLoss` 记账 | 上一项 + 服务端 stream 注册表、重复 token 拒绝、孤儿 TTL、`cancel` 早于 `open` 的墓碑缓存（不同 subject 之间无序） |
 | 主要风险 | 共享 channel 把「慢流只害自己」变成「慢流害所有流」——必须 per-stream 有界队列，只 fail 溢出的那条流 | 背压与终止语义整体重写；`Sub.Dropped()` 从「这条流」变成全局 |
 | 前置依赖 | 需要明确「谁释放这条 mux 订阅」：今天 `Transport` 没有 `Close`（ADR-022） | 需要新 ADR，并 supersede ADR-013 的「每流一订阅」 |
 
-**结论**：Q5a 可以独立做、后向兼容。实测下来它的收益是**每次调用省一次 NATS 往返**，不是省 SUB/UNSUB；M4 的 N=1000 用例没有暴露订阅开销（每条流只付一次），所以不阻塞 v0.1。实现需要 `Transport` 的生命周期（`Close`，ADR-022）来释放 mux 订阅，建议与 M6 一起做。Q5b 的屏障在服务端，绝对值更大，但属于破坏性变更，留到 v0.2 之后。
+**结论**：Q5a 可以独立做、后向兼容。当时只看到**每次调用省一次 NATS 往返**，没有把订阅足迹算进来（见下方「关键更正」与 ADR-028：`max_subscriptions` 触顶时它是并发正确性问题）。实现需要 `Transport` 的生命周期（`Close`）来释放池订阅，已于 v0.2 完成，见 ADR-027 / ADR-028。Q5b 的屏障在服务端，绝对值更大，但属于破坏性变更，留到 Q5a 之后（v0.2 P1）。
 
 ### Q5a 收益实测（本机 loopback，2026-11）
 
@@ -605,7 +630,7 @@ go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
 
 ### Q5 裁决（2026-11-30）
 
-**状态**：Q5a = 纳入 v0.2 P0（评审 R8）；Q5b = 纳入 v0.2 P1，但必须是**实例级**池（评审 R9）。前置 `Transport.Close`/`Shutdown` 已完成（ADR-027）。
+**状态**：Q5a = 已完成（ADR-028）；Q5b = 纳入 v0.2 P1，但必须是**实例级**池（评审 R9）。前置 `Transport.Close`/`Shutdown` 已完成（ADR-027）。
 
 **关键更正**：本节早前把 Q5a 的收益说成「只是每次省一次往返，不是省 SUB/UNSUB」，这个说法只在订阅数永远不触顶时成立。评审 §2.6 实测：每次调用在每个节点留下 2.00 条兴趣（K=512 → 两节点各 +1024），`max_subscriptions=64` 时 100 并发只有 64 次成功、36 次**静默挂到 deadline**（服务器只回异步 `-ERR`，连接不断，nats.go 把该错误放在连接级 `LastError()`）。所以订阅池不是优化项，是**并发正确性项**：订阅足迹必须与并发无关。
 
@@ -613,7 +638,7 @@ go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
 
 - 客户端：`<inboxPrefix>.<transportToken>.*.resp`，一条/`Transport`，`NewTransport` 建立 + flush 一次。收窄到 `.resp` 而不是 `>`，因为 `>` 会收到自己发布的 `.req`（NATS 会把消息投递给发布者自己的匹配订阅）。
 - 服务端：每实例一条 `<inboxPrefix>.<instanceToken>.*.req`，加每方法 endpoint（已是 queue group）。全实例共享一条不行：cancel/credit 必须能路由到持有该 stream 的实例。
-- demux 只按 subject token 在进程内查表；每流有界队列，满时非阻塞丢弃数据帧并使该流以 `DataLoss` 结束（R11），控制帧不进数据队列。
+- demux 只按 subject token 在进程内查表；每流有界队列（`window + controlSlack`，`window == 0` 时为 `readBuffer + controlSlack`），满时非阻塞地让该流以 `DataLoss` 结束（R11）。控制帧与数据帧共用队列，但容量里为控制帧预留了 `controlSlack`，所以溢出只由数据洪峰造成；独立控制通道留到 Q5b。
 - 池订阅在启动时 fail-fast：flush + 前后 `LastError()` 对比，被拒绝的 SUB 映射为 `PermissionDenied`/`ResourceExhausted`，不把运行期悬崖留到调用时。
 
 **顺序**：Q5a（不改线协议，客户端 0 SUB/调用）→ Q5b（`ready` 携带池前缀，服务端 0 SUB/调用；破坏性变更，需新 ADR supersede ADR-013；是否引入协议版本 3 仍待决）。
