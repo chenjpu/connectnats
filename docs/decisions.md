@@ -379,7 +379,7 @@
 
 ---
 
-## ADR-022 `Transport` 不拥有连接，暂不提供 `Close`
+## ADR-022 `Transport` 不拥有连接，暂不提供 `Close`（生命周期部分已被 ADR-027 supersede）
 
 **背景**：`connect.Transport` 只有一个方法 `NewClientStream`，没有生命周期钩子。M3 的客户端也不需要后台循环：reader 与 ctx watcher 都是每流一个，随流结束而退出。keepalive 的共享循环要到 M6 才会出现。
 
@@ -395,6 +395,8 @@
 - 用户用同一个 `*nats.Conn` 跑多个 Transport（或多进程内嵌服务端）时，清理责任清晰：谁 `nats.Connect` 谁负责 `Close`。
 
 **已否决**：现在提供一个空实现的 `Close`（给出「已关闭」的假承诺）；把 `conn` 的所有权交给 `Transport`（与用户自己的 `defer conn.Close()` 冲突，且一个连接可能同时被 `Mount` 使用）。
+
+> **2026-11-30 更新**：第 2、3 条已被 **ADR-027** supersede——Q5a 把响应 inbox 的所有权收归 `Transport`，没有 `Close` 就无法释放。连接所有权结论（第 1 条与「谁 `nats.Connect` 谁 `conn.Close()`」）不变。
 
 ---
 
@@ -475,6 +477,30 @@
 - 代价：每个入站帧多一次 header 查找，可忽略。
 
 **已否决**：只允许独立 credit 帧（帧数翻倍，且与 §8.3「可挂任意帧」矛盾）；在 `handleMsg`/`handleEnd` 等分支各自读取（容易漏，正是本次 bug 的形态）。
+
+---
+
+## ADR-027 `Transport.Close` / `Shutdown`（supersede ADR-022 第 2、3 条）
+
+**背景**：ADR-022 把「补 `Close`」推给 M6，理由是 `Transport` 不持有任何需要释放的东西。v0.2 的 Q5a/Q5b 改变了前提：每条调用的响应 inbox 只是过渡形态，池化后它归 `Transport` 所有（评审 §2.6 已实测每调用每节点 2 条兴趣）。没有 `Close`，池订阅就没有释放点；即使池化之前，`Close`/`Shutdown` 也是关闭进程时结束在飞调用的唯一方式——否则只能等 deadline 或 keepalive 超时。
+
+**决策**：
+
+1. `Transport` 增加 `Close() error` 与 `Shutdown(ctx context.Context) error`；两者都**不关闭**调用方的 `*nats.Conn`。`Close` 无限等（与 `nats.Conn.Close` 一致），`Shutdown` 受 ctx 约束、完成优先于 ctx 过期（与 `Service.Shutdown` 一致）。
+2. 关闭后 `NewClientStream` 立即返回 `CodeCanceled`，不取槽位、不建订阅。在飞调用同样以 `CodeCanceled` 结束：这是调用方主动停止，**不能**用 `Unavailable`，否则 connect 的重试策略会重建被刻意终止的调用。
+3. 等待用 `pending + streams` 两个计数：`reserve` 先记账再订阅，`attach` 在订阅成功后把流移入 live 集合。`Close` 因此不会在「正在订阅」的调用尚未落定时就返回；`drained` 只在 `closed && pending==0 && len(streams)==0` 时关闭。
+4. 订阅期间的关闭竞态由构造器收口：`attach` 发现 `closed` 时返回 false，构造器 `abort` 后返回 `CodeCanceled`；`subscribe` 在 flush 之后复查终止态，已终止则自行退订。`releaseSlot` 用 `sync.Once` 包住「移出集合 + 归还槽位」，任何路径都只释放一次。
+5. `cleanup` 增加 `armed` 门：`Close` 可能在构造器注册 keepalive、启动 reader 之前就 abort 该流，此时清理只记录 `cleanupPending`，等构造器 `arm` 后执行，避免「清理完又注册/又启动」造成泄漏。`Metrics` 的 `StreamStarted` 在订阅成功后、`attach` 之前发出，`StreamEnded` 因此总能与之配对。
+6. `Close`/`Shutdown` 在返回前 flush 一次（`Shutdown` 有 deadline 时用它，否则 `mountFlushTimeout`），让 cancel 帧与 UNSUB 在调用方紧接着 `conn.Close()` 时仍可见；连接已关闭则跳过。
+
+**后果**：
+
+- 在调用结束或 `Close` 返回时，订阅数回到基线；测试 `TestTransportCloseAbortsInflightCalls` 断言在飞时 `baseline+2`、关闭后回 `baseline`（fixture 里客户端与服务端共用一条连接，故两条 inbox）。
+- `Close` 之后的调用快速失败且不产生订阅，不把「已关闭」伪装成 deadline。
+- 用户仍然持有连接：一个 `*nats.Conn` 可以同时服务多个 `Transport` 与 `Mount`，各自的关闭互不影响。
+- 代价：每次调用多两次短临界区（`reserve`/`attach`/`detach` 的 map 操作），基准无可测变化（`BenchmarkUnary` 202–205 µs、267 allocs，改动前 215 µs、266 allocs，处于噪声范围）。
+
+**已否决**：让 `Transport` 关闭 `conn`（与用户 `defer conn.Close()` 及共享连接冲突）；`Close` 只置位不等待（订阅与 map 条目会泄漏，`NumSubscriptions` 可直接观测到）；用 ctx 取消代替同步 abort（无法保证 `Close` 返回时 cancel 已发出、订阅已退订）。
 
 ---
 
@@ -576,3 +602,18 @@ go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
 **结论**：真实集群复测支持原决策。Q5a 在 WAN/leaf 部署上每次调用省 ~0.4ms（17–19%），值得在 M6 的 `Close` 落地后一起做；同 AZ（RTT < 0.1ms）收益按比例缩到 ~0.1ms，优先级相应下降。
 
 **实现细节**：服务端 demux 只能信 subject token。`Connect-Stream` 是纯诊断字段（`wire.go`），不要升级成路由键，否则可被伪造后往别人的流里注入。
+
+### Q5 裁决（2026-11-30）
+
+**状态**：Q5a = 纳入 v0.2 P0（评审 R8）；Q5b = 纳入 v0.2 P1，但必须是**实例级**池（评审 R9）。前置 `Transport.Close`/`Shutdown` 已完成（ADR-027）。
+
+**关键更正**：本节早前把 Q5a 的收益说成「只是每次省一次往返，不是省 SUB/UNSUB」，这个说法只在订阅数永远不触顶时成立。评审 §2.6 实测：每次调用在每个节点留下 2.00 条兴趣（K=512 → 两节点各 +1024），`max_subscriptions=64` 时 100 并发只有 64 次成功、36 次**静默挂到 deadline**（服务器只回异步 `-ERR`，连接不断，nats.go 把该错误放在连接级 `LastError()`）。所以订阅池不是优化项，是**并发正确性项**：订阅足迹必须与并发无关。
+
+**形态**：
+
+- 客户端：`<inboxPrefix>.<transportToken>.*.resp`，一条/`Transport`，`NewTransport` 建立 + flush 一次。收窄到 `.resp` 而不是 `>`，因为 `>` 会收到自己发布的 `.req`（NATS 会把消息投递给发布者自己的匹配订阅）。
+- 服务端：每实例一条 `<inboxPrefix>.<instanceToken>.*.req`，加每方法 endpoint（已是 queue group）。全实例共享一条不行：cancel/credit 必须能路由到持有该 stream 的实例。
+- demux 只按 subject token 在进程内查表；每流有界队列，满时非阻塞丢弃数据帧并使该流以 `DataLoss` 结束（R11），控制帧不进数据队列。
+- 池订阅在启动时 fail-fast：flush + 前后 `LastError()` 对比，被拒绝的 SUB 映射为 `PermissionDenied`/`ResourceExhausted`，不把运行期悬崖留到调用时。
+
+**顺序**：Q5a（不改线协议，客户端 0 SUB/调用）→ Q5b（`ready` 携带池前缀，服务端 0 SUB/调用；破坏性变更，需新 ADR supersede ADR-013；是否引入协议版本 3 仍待决）。

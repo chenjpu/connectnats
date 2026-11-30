@@ -130,9 +130,14 @@ type clientStream struct {
 	finishOnce      sync.Once
 	cleanupOnce     sync.Once
 	openingStopOnce sync.Once
-	// releaseSlot returns this stream's Transport concurrency slot; cleanup
-	// calls it exactly once.
+	// releaseSlot returns this stream's Transport concurrency slot and removes
+	// it from the live set; cleanup calls it exactly once.
 	releaseSlot func()
+	// armed enables cleanup. Close can abort a stream while its constructor is
+	// still starting the reader; cleanup then defers until arm, so no goroutine
+	// or subscription is created after the release.
+	armed          bool
+	cleanupPending bool
 
 	// clock feeds the shared keepalive loop; keepalive is this stream's
 	// reservation in it.
@@ -142,18 +147,16 @@ type clientStream struct {
 
 // newClientStream builds the stream and subscribes to its response inbox. The
 // subscription is flushed before returning, so publishing open afterwards
-// cannot race a fast server.
+// cannot race a fast server. The stream attaches to the Transport only after
+// that setup, so a Transport closed in the meantime rejects it instead of
+// returning a call that can never be canceled.
 func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*clientStream, error) {
 	subject, err := subjectForProcedure(t.opts.subjectPrefix, spec.Procedure)
 	if err != nil {
 		return nil, err
 	}
-	if !t.sem.acquire() {
-		return nil, errorf(
-			connect.CodeResourceExhausted,
-			"transport is already running %d concurrent calls",
-			t.opts.maxConcurrent,
-		)
+	if err := t.reserve(); err != nil {
+		return nil, err
 	}
 	streamID := nuid.Next()
 	base := t.opts.inboxPrefix + "." + nuid.Next() + "." + streamID
@@ -175,9 +178,13 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		settled:        make(chan struct{}),
 		finished:       make(chan struct{}),
 		subGone:        make(chan struct{}),
-		releaseSlot:    t.sem.release,
 	}
 	stream.cond = sync.NewCond(&stream.mu)
+	stream.ctx, stream.cancel = context.WithCancel(ctx)
+	var releaseOnce sync.Once
+	stream.releaseSlot = func() {
+		releaseOnce.Do(func() { t.detach(stream) })
+	}
 	if info, ok := connect.CallInfoForClientContext(ctx); ok && info != nil {
 		info.Spec = spec
 		info.Protocol = protocolName
@@ -192,8 +199,9 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		}
 		stream.info = info
 	}
-	if err := stream.subscribe(ctx); err != nil {
-		t.sem.release()
+	if err := stream.subscribe(); err != nil {
+		stream.cancel()
+		t.abandon()
 		return nil, err
 	}
 	t.opts.streamStarted(stream.metricsInfo())
@@ -201,15 +209,23 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 	// Registering before open is published lets the loop notice a server that
 	// never answers; the ping itself waits for ready (protocol.md §4.1).
 	stream.keepalive = t.keepalive.register(stream)
+	if !t.attach(stream) {
+		closedErr := errTransportClosed()
+		stream.arm()
+		stream.abort(closedErr)
+		return nil, closedErr
+	}
 	go stream.watchContext()
 	go stream.readLoop()
+	stream.arm()
 	return stream, nil
 }
 
 // subscribe creates the response inbox subscription before the first frame can
-// be published.
-func (s *clientStream) subscribe(ctx context.Context) error {
-	s.ctx, s.cancel = context.WithCancel(ctx)
+// be published. Close may abort the stream while the flush is in flight; the
+// terminal check below then releases the subscription instead of handing a dead
+// stream to the caller.
+func (s *clientStream) subscribe() error {
 	capacity := s.opts.window + controlSlack
 	if s.opts.window == 0 {
 		capacity = s.opts.readBuffer
@@ -217,7 +233,6 @@ func (s *clientStream) subscribe(ctx context.Context) error {
 	frames := make(chan *nats.Msg, capacity)
 	sub, err := s.conn.ChanSubscribe(s.respInbox, frames)
 	if err != nil {
-		s.cancel()
 		return errorf(connect.CodeUnavailable, "subscribe response inbox: %v", err).WithCause(err)
 	}
 	// A closed NATS connection never closes the channel of a ChanSubscribe, so
@@ -229,11 +244,19 @@ func (s *clientStream) subscribe(ctx context.Context) error {
 	flushCancel()
 	if flushErr != nil {
 		_ = sub.Unsubscribe()
-		s.cancel()
 		return errorf(connect.CodeUnavailable, "flush response inbox subscription: %v", flushErr).WithCause(flushErr)
 	}
-	s.sub = sub
-	s.frames = frames
+	s.mu.Lock()
+	terminal := s.terminal
+	if !terminal {
+		s.sub = sub
+		s.frames = frames
+	}
+	s.mu.Unlock()
+	if terminal {
+		_ = sub.Unsubscribe()
+		return errTransportClosed()
+	}
 	return nil
 }
 
@@ -1107,8 +1130,17 @@ func (s *clientStream) stopReader() {
 	})
 }
 
-// cleanup releases every local resource exactly once.
+// cleanup releases every local resource exactly once. Until arm has run, the
+// request is only recorded: the constructor may still be starting the reader
+// or registering the keepalive entry, and releasing early would leak them.
 func (s *clientStream) cleanup() {
+	s.mu.Lock()
+	if !s.armed {
+		s.cleanupPending = true
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
 	s.cleanupOnce.Do(func() {
 		s.cancel()
 		s.stopReader()
@@ -1117,6 +1149,18 @@ func (s *clientStream) cleanup() {
 		}
 		s.opts.streamEnded(s.metricsEndInfo(), s.outcome())
 	})
+}
+
+// arm enables cleanup and runs a release that was requested while the stream
+// was still being constructed.
+func (s *clientStream) arm() {
+	s.mu.Lock()
+	s.armed = true
+	pending := s.cleanupPending
+	s.mu.Unlock()
+	if pending {
+		s.cleanup()
+	}
 }
 
 // metricsInfo is the immutable identity reported to Metrics callbacks.

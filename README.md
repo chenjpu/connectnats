@@ -42,6 +42,7 @@ import (
 // 客户端
 conn, err := nats.Connect(nats.DefaultURL)
 transport, err := connectnats.NewTransport(conn)
+defer transport.Close() // 结束在飞调用并释放订阅；不关闭 conn
 client := pingv1connect.NewPingServiceClient(connect.NewClient(transport))
 
 // 服务端

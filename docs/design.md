@@ -298,9 +298,11 @@ type Transport struct {
 // conn 由调用方持有，Transport 不负责关闭它。
 func NewTransport(conn *nats.Conn, options ...Option) (*Transport, error)
 func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (connect.ClientStream, error)
+func (t *Transport) Close() error
+func (t *Transport) Shutdown(ctx context.Context) error
 ```
 
-> `connect.Transport` 只有 `NewClientStream` 一个方法，所以 `Transport` 现在不提供 `Close()`：它不持有连接，也没有后台循环。M6 引入共享 keepalive 循环后，再由 `Close` 统一收尾。
+> `connect.Transport` 只有 `NewClientStream` 一个方法，但 `Transport` 持有流级资源：响应 inbox 订阅、共享 keepalive 条目、并发槽位。`Close` 结束全部在飞调用（`Canceled`）并同步等待释放，`Shutdown` 额外受 ctx 约束；两者都不关闭调用方的 `*nats.Conn`（ADR-027）。关闭后 `NewClientStream` 直接返回 `Canceled`，不会建订阅。
 
 ```go
 type clientStream struct {
