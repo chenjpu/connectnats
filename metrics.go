@@ -33,11 +33,13 @@ type StreamMetrics struct {
 // Metrics observes stream lifecycle counters. Every field is optional: a nil
 // callback is skipped, and the zero value disables metrics.
 //
-// Callbacks are invoked from stream goroutines, possibly concurrently, and may
-// run while the transport holds an internal stream lock. They must be fast,
-// must not block, and must not call back into the stream that reported the
-// event. An active-stream gauge can be derived by pairing StreamStarted with
-// StreamEnded.
+// Callbacks are invoked from stream goroutines, possibly concurrently, but
+// never while the transport holds a stream lock. They must be fast and must not
+// block: a callback runs before the operation that reported it returns, so
+// blocking it stalls that operation. Calling Close or Send on the reporting
+// stream is safe; calling a method that waits for the same stream to make
+// progress (Receive, for example) deadlocks the caller. An active-stream gauge
+// can be derived by pairing StreamStarted with StreamEnded.
 type Metrics struct {
 	// StreamStarted runs once a stream is accepted by a service or created by
 	// a transport. Every StreamStarted is followed by exactly one StreamEnded.

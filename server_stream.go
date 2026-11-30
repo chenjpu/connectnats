@@ -529,19 +529,34 @@ func (s *serverStream) Send(msg any) error {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	err = s.sendLocked(payload, stats)
+	s.mu.Unlock()
+	return err
+}
+
+// sendLocked publishes one encoded message. Before its first wait for credit it
+// releases mu so the CreditBlocked callback runs outside the stream lock, then
+// re-acquires it; the loop re-checks the state after every wake-up, so the
+// temporary unlock cannot skip a terminal state or a window update. The caller
+// must hold mu, and mu is held again on return.
+func (s *serverStream) sendLocked(payload []byte, stats connect.MessageStats) error {
 	if err := s.writeBlockerLocked(); err != nil {
 		return err
 	}
-	waited := false
+	creditReported := false
 	for !s.send.canSend() {
 		if err := s.writeBlockerLocked(); err != nil {
 			s.stall.resetLocked()
 			return err
 		}
-		if !waited {
+		if !creditReported {
+			creditReported = true
+			// Report the wait while it is happening, with mu released so the
+			// callback can touch the stream without deadlocking.
+			s.mu.Unlock()
 			s.opts.creditBlocked(s.metricsInfo())
-			waited = true
+			s.mu.Lock()
+			continue
 		}
 		if err := s.waitCreditLocked(); err != nil {
 			s.stall.resetLocked()

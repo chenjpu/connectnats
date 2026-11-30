@@ -811,9 +811,9 @@ func WithMetrics(Metrics) Option
 
 - `StreamStarted`/`StreamEnded` 成对出现，两侧各一次，共享同一个 `StreamID`，活跃流数即两者之差；
 - `StreamEnded` 的 `*connect.Error` 为 `nil` 表示正常结束，否则用 `connect.CodeOf` 分桶终止码；
-- `CreditBlocked` 只在 `Send` 真正因对端窗口满而阻塞时触发，等待 `ready` 不算；
-- 回调从流 goroutine 调用、可能并发，且可能在持有流锁时触发，必须快速、不可阻塞、不可回调该流；
-- `metrics_test.go` 覆盖成对回调、终止码传播与两侧的 credit 阻塞。
+- `CreditBlocked` 只在 `Send` 真正因对端窗口满而阻塞时触发，等待 `ready` 不算；回调在该 `Send` 返回前执行，但已在流锁之外；
+- 回调从流 goroutine 调用、可能并发，且**不在流锁内**，因此可以安全调用该流的 `Close`；仍必须快速、不可阻塞、不可调用会等待同一流进展的方法（如 `Receive`）；
+- `metrics_test.go` 覆盖成对回调、终止码传播、两侧的 credit 阻塞与回调重入。
 
 ---
 

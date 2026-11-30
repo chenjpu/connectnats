@@ -257,7 +257,17 @@ func (s *clientStream) Send(msg any) error {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	err = s.sendLocked(payload, stats)
+	s.mu.Unlock()
+	return err
+}
+
+// sendLocked publishes one encoded message. Before its first wait for credit it
+// releases mu so the CreditBlocked callback runs outside the stream lock, then
+// re-acquires it; the loop re-checks the state after every wake-up, so the
+// temporary unlock cannot skip a terminal state or a window update. The caller
+// must hold mu, and mu is held again on return.
+func (s *clientStream) sendLocked(payload []byte, stats connect.MessageStats) error {
 	if !s.opened {
 		if s.terminal {
 			return s.terminalIOErrorLocked()
@@ -269,7 +279,7 @@ func (s *clientStream) Send(msg any) error {
 		return nil
 	}
 	// The first message rode on open; later ones wait for ready and credit.
-	creditWaited := false
+	creditReported := false
 	for {
 		if err := s.writeBlockerLocked(); err != nil {
 			s.stall.resetLocked()
@@ -285,9 +295,14 @@ func (s *clientStream) Send(msg any) error {
 			s.cond.Wait()
 			continue
 		}
-		if !creditWaited {
+		if !creditReported {
+			creditReported = true
+			// Report the wait while it is happening, with mu released so the
+			// callback can call Close on this stream without deadlocking.
+			s.mu.Unlock()
 			s.opts.creditBlocked(s.metricsInfo())
-			creditWaited = true
+			s.mu.Lock()
+			continue
 		}
 		if err := s.waitCreditLocked(); err != nil {
 			s.stall.resetLocked()

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -245,6 +246,160 @@ func TestMetricsClientCreditBlocked(t *testing.T) {
 	var end wrapperspb.StringValue
 	if err := stream.Receive(&end); !errors.Is(err, io.EOF) {
 		t.Fatalf("Receive = %v, want io.EOF", err)
+	}
+}
+
+// TestMetricsCallbackCanCloseStream checks the documented lock boundary: a
+// CreditBlocked callback runs with mu released, so calling Close on the stream
+// that reported the event returns instead of deadlocking. The Send that was
+// waiting then observes the terminal state.
+func TestMetricsCallbackCanCloseStream(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	blocked := make(chan error, 1)
+	var stream *clientStream
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, ss connect.ServerStream) error {
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			for i := 0; i < 2; i++ {
+				var req wrapperspb.StringValue
+				if err := ss.Receive(&req); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+	transport := startService(t, server, WithWindow(1), WithMetrics(Metrics{
+		CreditBlocked: func(info StreamMetrics) {
+			if info.Server {
+				return
+			}
+			blocked <- stream.Close()
+		},
+	}))
+	raw, err := connect.NewClient(transport).CallClientStream(context.Background(), bidiSpec())
+	if err != nil {
+		t.Fatalf("CallClientStream: %v", err)
+	}
+	cs, ok := raw.(*clientStream)
+	if !ok {
+		t.Fatalf("client stream type = %T, want *clientStream", raw)
+	}
+	stream = cs
+	if err := stream.Send(&wrapperspb.StringValue{Value: "one"}); err != nil {
+		t.Fatalf("first Send: %v", err)
+	}
+	sendErr := make(chan error, 1)
+	go func() {
+		sendErr <- stream.Send(&wrapperspb.StringValue{Value: "two"})
+	}()
+	select {
+	case err := <-blocked:
+		if err != nil {
+			t.Fatalf("Close from the callback: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close from the CreditBlocked callback deadlocked")
+	}
+	select {
+	case err := <-sendErr:
+		if err == nil {
+			t.Fatal("second Send succeeded after the callback closed the stream")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second Send stayed blocked after the callback closed the stream")
+	}
+}
+
+// TestMetricsCallbackRunsOutsideStreamLock checks the other side with
+// TryLock: the callback must be able to take the server stream's lock, which
+// proves Send is not holding it while reporting the wait.
+func TestMetricsCallbackRunsOutsideStreamLock(t *testing.T) {
+	t.Parallel()
+	var (
+		srvStream  atomic.Pointer[serverStream]
+		lockFailed atomic.Bool
+	)
+	blocked := make(chan struct{}, 1)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			ss, ok := stream.(*serverStream)
+			if !ok {
+				return errorf(connect.CodeInternal, "unexpected server stream type %T", stream)
+			}
+			srvStream.Store(ss)
+			for _, value := range []string{"one", "two"} {
+				if err := stream.Send(&wrapperspb.StringValue{Value: value}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+	transport := startService(t, server, WithWindow(1), WithMetrics(Metrics{
+		CreditBlocked: func(info StreamMetrics) {
+			if !info.Server {
+				return
+			}
+			stream := srvStream.Load()
+			if stream == nil {
+				return
+			}
+			if !stream.mu.TryLock() {
+				lockFailed.Store(true)
+				return
+			}
+			stream.mu.Unlock()
+			select {
+			case blocked <- struct{}{}:
+			default:
+			}
+		},
+	}))
+	stream, err := connect.NewClient(transport).CallClientStream(context.Background(), bidiSpec())
+	if err != nil {
+		t.Fatalf("CallClientStream: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+	if err := stream.SendHeaders(); err != nil {
+		t.Fatalf("SendHeaders: %v", err)
+	}
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the server credit-blocked callback")
+	}
+	if lockFailed.Load() {
+		t.Fatal("CreditBlocked callback ran while the stream lock was held")
+	}
+	for _, value := range []string{"one", "two"} {
+		var res wrapperspb.StringValue
+		if err := stream.Receive(&res); err != nil {
+			t.Fatalf("Receive: %v", err)
+		}
+		if res.Value != value {
+			t.Fatalf("response = %q, want %q", res.Value, value)
+		}
+	}
+	var end wrapperspb.StringValue
+	if err := stream.Receive(&end); !errors.Is(err, io.EOF) {
+		t.Fatalf("Receive after the responses = %v, want io.EOF", err)
 	}
 }
 
