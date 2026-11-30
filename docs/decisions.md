@@ -526,6 +526,12 @@
 - 连接关闭：全部在飞流立即以 `Unavailable` 结束，不等 keepalive（`TestTransportPoolClosureEndsCalls`）。
 - 与评审 R11 的差异：控制帧与数据帧仍共用一条队列，但容量里为控制帧预留了 `controlSlack`；溢出只可能由数据洪峰触发，且溢出不会静默丢帧——整条流以 `DataLoss` 结束。独立的控制帧通道留到 Q5b。
 
+**落地后本机复测**（2026-11-30，Windows loopback / i7-13700F，`-benchtime=3000x -count=5` 取最小）：`BenchmarkUnary` 189µs → 157µs（alloc 256 → 224），`BenchmarkUnaryParallel` 74µs/op → 61µs/op（alloc 241 → 209），`BenchmarkBidiPingPong` 131µs；与评审 §5 的预测（170µs / 66µs）同向且略好。复测命令：
+
+```sh
+go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchtime=3000x -count=5 .
+```
+
 **已否决**：每流一条订阅（现状，订阅足迹随并发增长）；`>` 通配（自反馈）；无界队列（慢流会耗尽内存）；队列满时静默丢弃数据帧并继续（调用方会看到零散缺失，违反 connect 的完整性假设）；用 `Connect-Stream` 路由（可伪造）。
 
 ---
