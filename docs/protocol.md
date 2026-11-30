@@ -329,7 +329,7 @@ Connect-Req-Cookie: b=2
 
 - 值 MUST NOT 含 `\r` 或 `\n`；发送方在编码阶段 MUST 校验，失败返回 `InvalidArgument`（本地）。
 - 值 MUST NOT 含 NUL。
-- 单条帧的 header 总量计入 `max_payload`；服务端 SHOULD 在 `open` 阶段限制 header 总字节（默认 64 KiB），超限返回 `ResourceExhausted`。
+- 单条帧的 header 总量计入 `max_payload`；接收方 SHOULD 限制单帧 header 总字节（各 key 与 value 长度之和，默认 64 KiB），超限 MUST 返回 `ResourceExhausted`。服务端在 `open` 与后续请求帧上判定（`open` 直接回 `end`），客户端在响应帧上判定并中止调用；`0` 表示不限（`WithHeaderMaxBytes`）。
 
 ---
 

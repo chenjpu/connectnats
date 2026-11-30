@@ -64,6 +64,7 @@ WithSendCompression("identity")
 WithCompressMinBytes(1024)
 WithReadMaxBytes(0)
 WithSendMaxBytes(0)
+WithHeaderMaxBytes(64 << 10) // 0 = 关闭
 WithWindow(16)
 WithReadBuffer(1024)     // 仅当 WithWindow(0) 时生效
 WithKeepalive(30*time.Second, 90*time.Second)
@@ -103,7 +104,7 @@ connectnats-go/
 ├── deadline_test.go    # deadline 发 end 与 Close/取消传播
 ├── reconnect_test.go   # NATS 重启后流以 Unavailable 终止
 ├── shutdown_test.go    # Shutdown 排空：等在途 handler、并发调用、滚动重启重试
-├── size_test.go        # WithReadMaxBytes/WithSendMaxBytes 与 max_payload 预检
+├── size_test.go        # WithReadMaxBytes/WithSendMaxBytes、header 预算与 max_payload 预检
 ├── internal/natstest/  # 进程内 NATS 测试辅助
 └── docs/
     ├── design.md             # 总体设计（含双向流）
