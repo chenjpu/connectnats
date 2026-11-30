@@ -163,12 +163,14 @@
 | ID | 任务 | 产出 | 验收 |
 |---|---|---|---|
 | M5-T1 | 客户端 `Send` 与 `Receive` 并发 | `client_stream.go` | 两个 goroutine 并发 10k 轮无死锁、无数据竞争（`-race`） |
-| M5-T2 | `CloseSend` 后继续接收 | `client_stream.go` | `CloseSend` 后仍处理 `msg`/`credit`/`ping`/`end` |
+| M5-T2 | `CloseSend` 后继续接收 | `client_stream.go` | `CloseSend` 后仍处理 `msg`/`credit`/`end`（`ping` 属 M6） |
 | M5-T3 | 服务端 `Receive` EOF 后继续 `Send` | `server_stream.go` | `rx-closed` 状态 `Send` 仍可用 |
 | M5-T4 | `close-send` 后收到 `msg` | `server_stream.go` | 判 `Internal` 并 `finalize` 一次 |
 | M5-T5 | 终止顺序不变式 | `client_stream.go`、`server_stream.go` | 优雅终止先耗尽 pending；中止丢弃 pending（两条用例各一） |
 | M5-T6 | `finalize` 单次 | `server_stream.go` | reader 与 handler 竞争下 `end` 只发 1 条（用计数器断言） |
 | M5-T7 | `PingService.CumSum` 测试夹具 | `bidi_test.go` | 复用 `connect-go/internal/gen/...pingv1connect`；交错 echo 10k 次 |
+
+> M5-T7 的原始设想不可行：core 的 ping 生成代码在 `connectrpc.com/connect/v2/internal/gen` 下，Go 的 internal 规则禁止 `connectnats` 模块导入。`bidi_test.go` 改为手写同语义的 CumSum handler（`wrapperspb.Int32Value` 累加回显），测的仍是传输层。
 | M5-T8 | 服务端先发 / 客户端先发 | `bidi_test.go` | 两种顺序都能工作（`SendHeaders` 后直接 `Receive`） |
 | M5-T9 | 0/0 流 | `bidi_test.go` | 立即 `CloseSend` → 服务端 EOF → 客户端 EOF |
 | M5-T10 | 死锁文档与 `WithSendStallTimeout` 骨架 | `connectnats.go`（选项）、doc comment | 选项存在且默认 0；测试验证 ctx 超时路径 |
@@ -398,8 +400,8 @@ go test -run Example ./...        # 文档示例可编译
 | M2 | 9 | 9 | Mount/dispatch/`serverStream`；一元成功、错误、trailer、提前终止、并发超限、panic 均有用例 |
 | M3 | 13 | 13 | `Transport`/`NewClientStream`、后台 reader、ready 握手与出站排队、503 状态消息、opening 取消宽限期、提前终止；一元端到端与 `ClientInfo` 均有用例 |
 | M4 | 10 | 10 | 服务端流 N=1/1000、客户端流 N=1/1000、`WithWindow(2)` 窗口路径、提前错误、双值/二进制/空值 trailer、中途取消 |
-| M5 | 10 | 0 | bidi experimental |
+| M5 | 10 | 10 | bidi experimental：10k 交错 echo、`CloseSend` 后继续收、服务端 `Receive` EOF 后继续发、`close-send` 后 `msg` 判 `Internal`、终止顺序、`finalize` 单次、双向首发、0/0 流、deadline 解除 Send 停滞；顺带修掉 credit 只在 `credit` 帧解析的死锁（ADR-026） |
 | M6 | 11 | 0 | |
 | M7 | 11 | 0 | |
 | M8 | 8 | 0 | |
-| 合计 | 91 | 51 | |
+| 合计 | 91 | 61 | |

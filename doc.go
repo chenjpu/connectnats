@@ -19,10 +19,12 @@
 // docs/protocol.md, and the implementation plan in
 // docs/development-plan.md. The wire layer (frame parsing, header handling,
 // subject mapping, end-stream messages, flow-control arithmetic), the server
-// transport, and the client transport support unary, server-streaming, and
-// client-streaming calls end to end; bidirectional streaming is experimental.
-// Trailing metadata travels in the end frame, so no separate trailer frame
-// exists.
+// transport, and the client transport support unary, server-streaming,
+// client-streaming, and bidirectional-streaming calls end to end. A
+// bidirectional stream allows one Send and one Receive to run concurrently, and
+// CloseSend closes only the request direction: the handler may keep sending.
+// Bidirectional support is still experimental. Trailing metadata travels in the
+// end frame, so no separate trailer frame exists.
 //
 // In short, every RPC is a session made of two NATS subjects: one for
 // client-to-server frames and one for server-to-client frames. An open frame

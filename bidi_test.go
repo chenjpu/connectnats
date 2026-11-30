@@ -19,12 +19,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/types/known/wrapperspb"
+
+	"connectrpc.com/connectnats/internal/natstest"
 )
 
 const testBidiProcedure = "/acme.ping.v1.PingService/CumSum"
@@ -421,4 +424,188 @@ func TestBidiServerSendAfterReceiveEOF(t *testing.T) {
 	if err := stream.Receive(&msg); !errors.Is(err, io.EOF) {
 		t.Fatalf("Receive after end = %v, want io.EOF", err)
 	}
+}
+
+// TestBidiMessageAfterCloseSend checks M5-T4 with hand-built frames: a msg that
+// follows close-send is a protocol error, the handler never sees it, and the
+// call ends with Internal (protocol.md §5.4).
+func TestBidiMessageAfterCloseSend(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	handlerErr := make(chan error, 1)
+	delivered := make(chan string, 4)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var first wrapperspb.StringValue
+			if err := stream.Receive(&first); err != nil {
+				handlerErr <- err
+				return err
+			}
+			delivered <- first.Value
+			// Give the reader time to process close-send and the frame after
+			// it, so the next Receive observes the violation instead of EOF.
+			time.Sleep(50 * time.Millisecond)
+			var second wrapperspb.StringValue
+			err := stream.Receive(&second)
+			if err == nil {
+				delivered <- second.Value
+			}
+			handlerErr <- err
+			return err
+		},
+	})
+	service, err := Mount(conn, server)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawCall(t, conn, testBidiProcedure, "bidi")
+	call.open(&wrapperspb.StringValue{Value: "one"}, nil)
+	call.expect(frameReady)
+	call.closeSend()
+	call.send(&wrapperspb.StringValue{Value: "two"})
+
+	endErr, _ := call.expectEnd()
+	natstest.RequireCode(t, endErr, connect.CodeInternal)
+	if !strings.Contains(endErr.Message(), "after the request direction ended") {
+		t.Errorf("error = %q, want it to mention the ended request direction", endErr)
+	}
+	select {
+	case err := <-handlerErr:
+		natstest.RequireCode(t, err, connect.CodeInternal)
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not observe the protocol error")
+	}
+	for {
+		select {
+		case value := <-delivered:
+			if value == "two" {
+				t.Fatal("message sent after close-send reached the handler")
+			}
+		default:
+			return
+		}
+	}
+}
+
+// TestBidiFinalizeOnce checks M5-T6: the reader and the handler race for the
+// end of the stream, but exactly one end frame is published.
+func TestBidiFinalizeOnce(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, _ connect.ServerStream) error {
+			// Returning without a Receive lets the handler finish while the
+			// reader is still draining the burst below.
+			time.Sleep(5 * time.Millisecond)
+			return nil
+		},
+	})
+	service, err := Mount(conn, server)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawCall(t, conn, testBidiProcedure, "bidi")
+	call.open(nil, nil)
+	// The burst races the handler's return: some frames arrive before the end,
+	// some after, and neither may produce a second end frame.
+	for i := 0; i < 50; i++ {
+		call.send(&wrapperspb.StringValue{Value: fmt.Sprint(i)})
+	}
+
+	seenReady, ends := false, 0
+	for {
+		frame := nextFrameWithin(t, call, 200*time.Millisecond)
+		if frame == nil {
+			break
+		}
+		switch frame.kind {
+		case frameReady:
+			seenReady = true
+		case frameEnd:
+			ends++
+		}
+	}
+	if !seenReady {
+		t.Error("no ready frame before the end")
+	}
+	if ends != 1 {
+		t.Errorf("observed %d end frames, want 1", ends)
+	}
+}
+
+// TestBidiSendStallDeadline checks M5-T10's context path: a Send that waits for
+// credit must stop when the call deadline passes, even though
+// WithSendStallTimeout is not implemented yet. The frames are hand-built so the
+// client cannot send a cancel first and turn the deadline into Canceled.
+func TestBidiSendStallDeadline(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	sendErr := make(chan error, 1)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			for i := 0; i < 3; i++ {
+				// The peer advertised a window of one message and never reads,
+				// so the second Send has to wait for credit.
+				if err := stream.Send(&wrapperspb.StringValue{Value: fmt.Sprint(i)}); err != nil {
+					sendErr <- err
+					return err
+				}
+			}
+			sendErr <- nil
+			return nil
+		},
+	})
+	service, err := Mount(conn, server)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawCall(t, conn, testBidiProcedure, "bidi")
+	call.window = 1
+	call.open(nil, func(h map[string][]string) {
+		setHeaderInt(h, headerTimeoutMs, 200)
+	})
+	call.expect(frameReady)
+	call.expect(frameMsg) // the only message the window admits
+
+	select {
+	case err := <-sendErr:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("handler Send = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler Send did not stop after the deadline")
+	}
+	// An expired call is an abort, so no end frame may follow (protocol.md
+	// §4.1 rule 7).
+	call.expectSilence()
+}
+
+// nextFrameWithin waits up to timeout for one frame and returns nil on timeout.
+func nextFrameWithin(t *testing.T, call *rawCall, timeout time.Duration) *rawFrame {
+	t.Helper()
+	msg, err := call.sub.NextMsg(timeout)
+	if err != nil {
+		return nil
+	}
+	header, err := canonicalizeHeaders(msg.Header)
+	if err != nil {
+		t.Fatalf("canonicalize headers: %v", err)
+	}
+	frame, err := parseFrame(msg.Header, msg.Data)
+	if err != nil {
+		t.Fatalf("parseFrame: %v", err)
+	}
+	return &rawFrame{kind: frame.kind, header: header, payload: frame.payload}
 }

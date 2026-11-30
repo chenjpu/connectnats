@@ -333,6 +333,12 @@ func TestOptionsDefaults(t *testing.T) {
 	if opts.window != 16 || opts.maxConcurrent != 1024 {
 		t.Errorf("window = %d, maxConcurrent = %d", opts.window, opts.maxConcurrent)
 	}
+	if opts.keepaliveInterval != defaultKeepaliveInterval || opts.keepaliveTimeout != defaultKeepaliveTimeout {
+		t.Errorf("keepalive = %v/%v, want %v/%v", opts.keepaliveInterval, opts.keepaliveTimeout, defaultKeepaliveInterval, defaultKeepaliveTimeout)
+	}
+	if opts.sendStallTimeout != 0 {
+		t.Errorf("sendStallTimeout = %v, want 0", opts.sendStallTimeout)
+	}
 	if got := opts.codecNames(); len(got) != 2 || got[0] != "proto" || got[1] != "json" {
 		t.Errorf("codecs = %v", got)
 	}
