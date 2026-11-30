@@ -74,6 +74,7 @@ type serverStream struct {
 	// Response direction.
 	send           sendWindow
 	sendSeq        int64
+	stall          sendStall
 	headersFlushed bool
 	endSent        bool
 
@@ -516,7 +517,9 @@ func (s *serverStream) flushHeadersLocked() error {
 }
 
 // Send publishes msg as the next response message. It blocks while the client's
-// receive window is full, and returns io.EOF once the call has ended.
+// receive window is full, and returns io.EOF once the call has ended. With
+// WithSendStallTimeout set, a full window that stays full for the whole timeout
+// returns CodeResourceExhausted instead of blocking the handler forever.
 func (s *serverStream) Send(msg any) error {
 	payload, stats, err := s.marshalMessage(msg)
 	if err != nil {
@@ -530,10 +533,15 @@ func (s *serverStream) Send(msg any) error {
 	}
 	for !s.send.canSend() {
 		if err := s.writeBlockerLocked(); err != nil {
+			s.stall.resetLocked()
 			return err
 		}
-		s.cond.Wait()
+		if err := s.waitCreditLocked(); err != nil {
+			s.stall.resetLocked()
+			return err
+		}
 	}
+	s.stall.resetLocked()
 	frame := newFrame(frameMsg)
 	s.sendSeq++
 	setHeaderInt(frame.header, headerSeq, s.sendSeq)
@@ -570,6 +578,38 @@ func (s *serverStream) writeBlockerLocked() error {
 		return err
 	}
 	return nil
+}
+
+// waitCreditLocked blocks until the client's receive window has room for one
+// more message. With WithSendStallTimeout set, a window that stays full for the
+// whole timeout makes it return CodeResourceExhausted instead of blocking the
+// handler indefinitely; the call context still ends the wait first if it
+// expires. The caller must hold mu.
+func (s *serverStream) waitCreditLocked() error {
+	timeout := s.opts.sendStallTimeout
+	if timeout <= 0 {
+		s.cond.Wait()
+		return nil
+	}
+	s.stall.armLocked(timeout, &s.mu, s.cond)
+	if s.stall.expiredLocked() {
+		return s.stallErrorLocked()
+	}
+	s.cond.Wait()
+	if s.stall.expiredLocked() {
+		return s.stallErrorLocked()
+	}
+	return nil
+}
+
+// stallErrorLocked is the error a blocked Send reports once the stall timeout
+// passes. The caller must hold mu.
+func (s *serverStream) stallErrorLocked() error {
+	return errorf(
+		connect.CodeResourceExhausted,
+		"send stalled: client window full for %v",
+		s.opts.sendStallTimeout,
+	)
 }
 
 // sendReady publishes the first server-to-client frame.

@@ -304,14 +304,14 @@ func WithMaxConcurrentCalls(limit int) Option {
 	return optionFunc(func(settings *options) { settings.maxConcurrent = limit })
 }
 
-// WithSendStallTimeout bounds how long a Send may wait for the peer's credit
-// before failing with CodeDeadlineExceeded. Zero, the default, waits until the
-// stream ends.
+// WithSendStallTimeout bounds how long a Send may wait for the peer's receive
+// window to open. When the window stays full for the whole timeout, Send
+// returns CodeResourceExhausted instead of blocking until the peer consumes a
+// message or the call context ends. Zero, the default, waits indefinitely.
 //
-// Not wired up yet: the option is reserved and only its value is validated
-// (docs/development-plan.md M5-T10). A Send that waits for credit is bounded
-// only by the call's context: when the deadline passes, the blocked Send
-// returns the context error.
+// The limit applies to both client and server Send. It is a per-stream error,
+// not a protocol failure: the stream stays open, and the caller decides whether
+// to abandon it with Close or the call's context.
 func WithSendStallTimeout(timeout time.Duration) Option {
 	return optionFunc(func(settings *options) { settings.sendStallTimeout = timeout })
 }

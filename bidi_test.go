@@ -541,9 +541,8 @@ func TestBidiFinalizeOnce(t *testing.T) {
 	}
 }
 
-// TestBidiSendStallDeadline checks M5-T10's context path: a Send that waits for
-// credit must stop when the call deadline passes, even though
-// WithSendStallTimeout is not implemented yet. The frames are hand-built so the
+// TestBidiSendStallDeadline checks that a Send waiting for credit stops when the
+// call deadline passes instead of hanging. The frames are hand-built so the
 // client cannot send a cancel first and turn the deadline into Canceled.
 //
 // M6-T7 changed the endpoint slightly: the server now reports its own deadline
