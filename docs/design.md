@@ -773,6 +773,9 @@ func ServerInfoForContext(ctx context.Context) (*ServerInfo, bool)
 ```
 
 - 与 `connecthttp.ClientInfo/ServerInfo` 的用法一致，放在 `CallInfo.TransportInfo`；
+- 值在流打开（客户端）或 `open` 派发（服务端）时一次性写入，之后不再变化，因此无需加锁；客户端若要在调用返回后读取，先用 `connect.NewClientContext` 把 `CallInfo` 附着到 ctx（与 `connecthttp` 相同的模式）；
+- 对端地址与身份不可得：NATS 不暴露发布者地址，`CallInfo.PeerAddr` 留空，`ServerURL` 是打开时的连接 URL（密码已脱敏，重连后可能不再是当前服务器），跨端关联靠 `StreamID`；
+- 两个查找函数在非本侧上下文返回 `(nil, false)`，不会 panic。
 - 传输层不主动注入 trace header，交给 `otelconnect` 拦截器；
 - 建议在 `open` 上记录 `Connect-Stream`，所有服务端日志带上它；
 - 可选指标：活跃流数、credit 阻塞次数、发送/接收帧数、终止码分布。

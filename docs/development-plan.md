@@ -204,7 +204,7 @@
 | M7-T3 | size 限制 | `connectnats.go`、两侧 | `WithReadMaxBytes`/`WithSendMaxBytes` 生效；超限 `ResourceExhausted`；`max_payload` 预检（`len(data)+len(headers)`） |
 | M7-T4 | header 总量限制 | 两侧 | `open`/后续帧 header 超限 → `ResourceExhausted`；`WithHeaderMaxBytes`，默认 64 KiB |
 | M7-T5 | subject 注入防护测试 | `security_test.go` | `>`、`*`、`$SYS.>`、错误前缀、token 数错误 → `Internal`，且服务端未建订阅（断言订阅数） |
-| M7-T6 | `ServerInfo` / `ClientInfo` 完整 | `observability.go` | 字段齐全；与 `connecthttp` 的用法一致 |
+| M7-T6 | `ServerInfo` / `ClientInfo` 完整 | `observability.go` | 字段齐全；与 `connecthttp` 的用法一致：调用返回后经 `NewClientContext` 可读、非本侧返回 `(nil,false)`、`ServerURL` 脱敏 |
 | M7-T7 | 指标（可选） | `metrics.go` | 活跃流数、终止码分布、credit 等待次数；`WithMeterProvider` 或回调接口 |
 | M7-T8 | `WithLogger` | `connectnats.go` | 协议异常与 panic 有日志；日志字段含 `stream`、`procedure`、`subject` |
 | M7-T9 | 两个实例 + queue group | `cluster_test.go` | 1000 次 unary 分布在两个实例；单条 bidi 全程只落一个实例 |
@@ -402,6 +402,6 @@ go test -run Example ./...        # 文档示例可编译
 | M4 | 10 | 10 | 服务端流 N=1/1000、客户端流 N=1/1000、`WithWindow(2)` 窗口路径、提前错误、双值/二进制/空值 trailer、中途取消 |
 | M5 | 10 | 10 | bidi experimental：10k 交错 echo、`CloseSend` 后继续收、服务端 `Receive` EOF 后继续发、`close-send` 后 `msg` 判 `Internal`、终止顺序、`finalize` 单次、双向首发、0/0 流、deadline 解除 Send 停滞；顺带修掉 credit 只在 `credit` 帧解析的死锁（ADR-026） |
 | M6 | 11 | 11 | 窗口/credit 双侧限流、超窗与慢消费者判 `DataLoss`、共享 keepalive 循环（每 Transport/Service 至多 1 个 goroutine）、双侧超时判定、deadline 发 `end`、`Close` 取消传播、NATS 重启后 `Unavailable`、窗口 1/16/64/0 基准（结论写入 design.md §8） |
-| M7 | 11 | 6 | `Shutdown`：退订 → `end`+`Unavailable` → 取消 ctx → flush → 等 handler；并发调用共享完成；滚动重启下客户端重试落到替换实例；并发上限拒绝在建订阅前生效；size / `max_payload` 上限与压缩后字节判断；单帧 header 预算（默认 64 KiB，两侧）；subject 注入防护（通配符/系统 subject/错误前缀不建订阅） |
+| M7 | 11 | 7 | `Shutdown`：退订 → `end`+`Unavailable` → 取消 ctx → flush → 等 handler；并发调用共享完成；滚动重启下客户端重试落到替换实例；并发上限拒绝在建订阅前生效；size / `max_payload` 上限与压缩后字节判断；单帧 header 预算（默认 64 KiB，两侧）；subject 注入防护（通配符/系统 subject/错误前缀不建订阅）；`ServerInfo`/`ClientInfo` 字段、脱敏与查找语义 |
 | M8 | 8 | 0 | |
-| 合计 | 91 | 78 | |
+| 合计 | 91 | 79 | |
