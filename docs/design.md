@@ -142,6 +142,7 @@ respInbox          : <inboxPrefix>.<nuid>.<token>.resp// S→C：ready + headers
 
 - `open` 是唯一走 queue group 的帧；它决定哪个实例处理该 RPC。
 - 之后所有帧都走该实例专属的两个 inbox，其他实例没有订阅，因此不会漂移。
+- `cluster_test.go` 验证这两条：1000 次 unary 在两个同组实例间分摊，单条 bidi 的 handler 只在一个实例上启动。
 - 每个 inbox 只有一个发布者：`reqInbox` 由客户端发布，`respInbox` 由服务端发布。这保证了顺序，也让 `Connect-Seq` 的连续性检查成立。
 - 一个 session 的生命周期从 `open` 开始，到 `end`（服务端）或 `cancel`（客户端）结束。
 
