@@ -343,6 +343,9 @@ func TestOptionsDefaults(t *testing.T) {
 	if opts.headerMaxBytes != defaultHeaderMaxBytes {
 		t.Errorf("headerMaxBytes = %d, want %d", opts.headerMaxBytes, defaultHeaderMaxBytes)
 	}
+	if opts.logger != nil {
+		t.Errorf("logger = %v, want nil", opts.logger)
+	}
 	if got := opts.codecNames(); len(got) != 2 || got[0] != "proto" || got[1] != "json" {
 		t.Errorf("codecs = %v", got)
 	}
