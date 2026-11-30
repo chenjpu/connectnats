@@ -1,0 +1,303 @@
+// Copyright 2026 The Connect Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connectnats
+
+import (
+	"context"
+	"errors"
+	"io"
+	"sync"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+)
+
+// metricsEnd pairs a terminal callback with its error, nil for success.
+type metricsEnd struct {
+	info StreamMetrics
+	err  *connect.Error
+}
+
+// metricsRecorder collects callback invocations. blockedCh signals the first
+// credit wait so tests can release a deliberately stalled sender.
+type metricsRecorder struct {
+	mu      sync.Mutex
+	started []StreamMetrics
+	ended   []metricsEnd
+	blocked []StreamMetrics
+
+	blockedCh chan struct{}
+}
+
+func newMetricsRecorder() *metricsRecorder {
+	return &metricsRecorder{blockedCh: make(chan struct{}, 16)}
+}
+
+func (r *metricsRecorder) metrics() Metrics {
+	return Metrics{
+		StreamStarted: func(info StreamMetrics) {
+			r.mu.Lock()
+			r.started = append(r.started, info)
+			r.mu.Unlock()
+		},
+		StreamEnded: func(info StreamMetrics, err *connect.Error) {
+			r.mu.Lock()
+			r.ended = append(r.ended, metricsEnd{info: info, err: err})
+			r.mu.Unlock()
+		},
+		CreditBlocked: func(info StreamMetrics) {
+			r.mu.Lock()
+			r.blocked = append(r.blocked, info)
+			r.mu.Unlock()
+			select {
+			case r.blockedCh <- struct{}{}:
+			default:
+			}
+		},
+	}
+}
+
+func (r *metricsRecorder) snapshot() (started []StreamMetrics, ended []metricsEnd, blocked []StreamMetrics) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]StreamMetrics(nil), r.started...),
+		append([]metricsEnd(nil), r.ended...),
+		append([]StreamMetrics(nil), r.blocked...)
+}
+
+// waitForEnds waits for the client and server ends of one call.
+func (r *metricsRecorder) waitForEnds(t *testing.T, count int) []metricsEnd {
+	t.Helper()
+	var ended []metricsEnd
+	eventually(t, 5*time.Second, "both sides to report the end of the stream", func() bool {
+		_, ended, _ = r.snapshot()
+		return len(ended) >= count
+	})
+	return ended
+}
+
+// waitForBlocked waits for one credit-blocked callback.
+func (r *metricsRecorder) waitForBlocked(t *testing.T) StreamMetrics {
+	t.Helper()
+	select {
+	case <-r.blockedCh:
+		_, _, blocked := r.snapshot()
+		return blocked[len(blocked)-1]
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a credit-blocked callback")
+		return StreamMetrics{}
+	}
+}
+
+// TestMetricsLifecycle checks the start/end pairing on both sides of a clean
+// unary call: two starts, two OK ends, and one shared stream ID.
+func TestMetricsLifecycle(t *testing.T) {
+	t.Parallel()
+	recorder := newMetricsRecorder()
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	transport := startService(t, server, WithMetrics(recorder.metrics()))
+
+	var res wrapperspb.StringValue
+	if err := connect.NewClient(transport).CallUnary(
+		context.Background(),
+		testSpec(),
+		&wrapperspb.StringValue{Value: "hi"},
+		&res,
+	); err != nil {
+		t.Fatalf("CallUnary: %v", err)
+	}
+
+	started, _, _ := recorder.snapshot()
+	if len(started) != 2 {
+		t.Fatalf("started callbacks = %d, want 2", len(started))
+	}
+	if started[0].Server == started[1].Server {
+		t.Errorf("started callbacks have the same side: %+v", started)
+	}
+	if started[0].StreamID == "" || started[0].StreamID != started[1].StreamID {
+		t.Errorf("stream IDs = %q and %q, want one non-empty ID", started[0].StreamID, started[1].StreamID)
+	}
+	for _, info := range started {
+		if info.Procedure != testPingProcedure {
+			t.Errorf("procedure = %q, want %q", info.Procedure, testPingProcedure)
+		}
+		if info.StreamType != connect.StreamTypeUnary {
+			t.Errorf("stream type = %v, want unary", info.StreamType)
+		}
+	}
+
+	ended := recorder.waitForEnds(t, 2)
+	for _, end := range ended[:2] {
+		if end.err != nil {
+			t.Errorf("%+v ended with %v, want a clean end", end.info, end.err)
+		}
+		if end.info.StreamID != started[0].StreamID {
+			t.Errorf("ended stream ID = %q, want %q", end.info.StreamID, started[0].StreamID)
+		}
+	}
+}
+
+// TestMetricsTerminalCode checks that the terminal code travels through the
+// callbacks on both sides.
+func TestMetricsTerminalCode(t *testing.T) {
+	t.Parallel()
+	recorder := newMetricsRecorder()
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: testSpec(),
+		Handler: func(context.Context, connect.Spec, connect.ServerStream) error {
+			return connect.NewError(connect.CodeNotFound, "missing")
+		},
+	})
+	transport := startService(t, server, WithMetrics(recorder.metrics()))
+
+	var res wrapperspb.StringValue
+	err := connect.NewClient(transport).CallUnary(
+		context.Background(),
+		testSpec(),
+		&wrapperspb.StringValue{Value: "hi"},
+		&res,
+	)
+	if connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("CallUnary error = %v, want not_found", err)
+	}
+
+	for _, end := range recorder.waitForEnds(t, 2)[:2] {
+		if connect.CodeOf(end.err) != connect.CodeNotFound {
+			t.Errorf("%+v ended with %v, want not_found", end.info, end.err)
+		}
+	}
+}
+
+// TestMetricsClientCreditBlocked checks the client callback: with a window of
+// one and a handler that does not read yet, the second Send waits for credit.
+func TestMetricsClientCreditBlocked(t *testing.T) {
+	t.Parallel()
+	recorder := newMetricsRecorder()
+	release := make(chan struct{})
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			<-release
+			for i := 0; i < 2; i++ {
+				var req wrapperspb.StringValue
+				if err := stream.Receive(&req); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+	transport := startService(
+		t,
+		server,
+		WithWindow(1),
+		WithMetrics(recorder.metrics()),
+	)
+	stream, err := connect.NewClient(transport).CallClientStream(context.Background(), bidiSpec())
+	if err != nil {
+		t.Fatalf("CallClientStream: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+
+	if err := stream.Send(&wrapperspb.StringValue{Value: "one"}); err != nil {
+		t.Fatalf("first Send: %v", err)
+	}
+	sendErr := make(chan error, 1)
+	go func() {
+		sendErr <- stream.Send(&wrapperspb.StringValue{Value: "two"})
+	}()
+	info := recorder.waitForBlocked(t)
+	if info.Server {
+		t.Errorf("credit-blocked callback came from the server: %+v", info)
+	}
+	if info.Procedure != testBidiProcedure {
+		t.Errorf("procedure = %q, want %q", info.Procedure, testBidiProcedure)
+	}
+	close(release)
+	select {
+	case err := <-sendErr:
+		if err != nil {
+			t.Fatalf("second Send: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second Send stayed blocked after the handler started receiving")
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("CloseSend: %v", err)
+	}
+	var end wrapperspb.StringValue
+	if err := stream.Receive(&end); !errors.Is(err, io.EOF) {
+		t.Fatalf("Receive = %v, want io.EOF", err)
+	}
+}
+
+// TestMetricsServerCreditBlocked checks the other side: the handler's second
+// Send waits until the client consumes the first message.
+func TestMetricsServerCreditBlocked(t *testing.T) {
+	t.Parallel()
+	recorder := newMetricsRecorder()
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			for _, value := range []string{"one", "two"} {
+				if err := stream.Send(&wrapperspb.StringValue{Value: value}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+	transport := startService(
+		t,
+		server,
+		WithWindow(1),
+		WithMetrics(recorder.metrics()),
+	)
+	stream, err := connect.NewClient(transport).CallClientStream(context.Background(), bidiSpec())
+	if err != nil {
+		t.Fatalf("CallClientStream: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+	if err := stream.SendHeaders(); err != nil {
+		t.Fatalf("SendHeaders: %v", err)
+	}
+
+	info := recorder.waitForBlocked(t)
+	if !info.Server {
+		t.Errorf("credit-blocked callback came from the client: %+v", info)
+	}
+	if info.Procedure != testBidiProcedure {
+		t.Errorf("procedure = %q, want %q", info.Procedure, testBidiProcedure)
+	}
+	for _, value := range []string{"one", "two"} {
+		var res wrapperspb.StringValue
+		if err := stream.Receive(&res); err != nil {
+			t.Fatalf("Receive: %v", err)
+		}
+		if res.Value != value {
+			t.Fatalf("response = %q, want %q", res.Value, value)
+		}
+	}
+	var end wrapperspb.StringValue
+	if err := stream.Receive(&end); !errors.Is(err, io.EOF) {
+		t.Fatalf("Receive after the responses = %v, want io.EOF", err)
+	}
+}
