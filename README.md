@@ -70,6 +70,7 @@ WithReadBuffer(1024)     // 仅当 WithWindow(0) 时生效
 WithKeepalive(30*time.Second, 90*time.Second)
 WithMaxConcurrentCalls(1024)
 WithSendStallTimeout(0) // 0 = 关闭
+WithLogger(nil)         // nil = 不输出日志
 ```
 
 ## 仓库结构
@@ -92,6 +93,7 @@ connectnats-go/
 ├── flow.go             # 序号与窗口/credit 的纯逻辑
 ├── keepalive.go        # 共享保活循环：最小堆 + 单 ticker，每 Transport/Service 一个
 ├── stall.go            # WithSendStallTimeout：等待 credit 的超时状态
+├── log.go              # WithLogger：协议异常/panic 的日志记录
 ├── errors.go           # 错误映射与 scrub
 ├── observability.go    # CallInfo 辅助：ServerInfo / ClientInfo
 ├── doc.go
@@ -107,6 +109,7 @@ connectnats-go/
 ├── size_test.go        # WithReadMaxBytes/WithSendMaxBytes、header 预算与 max_payload 预检
 ├── security_test.go    # subject 注入防护：通配符 / 系统 subject / 错误前缀不建订阅
 ├── observability_test.go # ServerInfo/ClientInfo 字段、脱敏与查找语义
+├── log_test.go         # WithLogger 的协议异常、丢帧与 panic 记录
 ├── internal/natstest/  # 进程内 NATS 测试辅助
 └── docs/
     ├── design.md             # 总体设计（含双向流）

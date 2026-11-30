@@ -37,4 +37,8 @@
 // Service, so idle streams do not each own a timer goroutine. Termination uses
 // connect's own end-stream message shape, carrying the error verdict and the
 // response trailer in a single frame.
+//
+// Logging is opt-in: the transport is silent unless WithLogger supplies a
+// logger, and then it records only protocol violations, handler panics, and
+// streams that could not be set up.
 package connectnats

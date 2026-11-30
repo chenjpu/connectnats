@@ -776,6 +776,8 @@ func ServerInfoForContext(ctx context.Context) (*ServerInfo, bool)
 - 值在流打开（客户端）或 `open` 派发（服务端）时一次性写入，之后不再变化，因此无需加锁；客户端若要在调用返回后读取，先用 `connect.NewClientContext` 把 `CallInfo` 附着到 ctx（与 `connecthttp` 相同的模式）；
 - 对端地址与身份不可得：NATS 不暴露发布者地址，`CallInfo.PeerAddr` 留空，`ServerURL` 是打开时的连接 URL（密码已脱敏，重连后可能不再是当前服务器），跨端关联靠 `StreamID`；
 - 两个查找函数在非本侧上下文返回 `(nil, false)`，不会 panic。
+
+日志是显式开关：默认 `logger` 为 `nil`，库不输出任何日志；`WithLogger(*slog.Logger)` 打开后只记录**协议异常**、**handler panic** 与**流建立失败**（如订阅失败），不记录正常路径，也不记录取消、deadline、连接关闭这类预期结果（滚动重启时 `Unavailable` 不会刷屏）。字段固定为 `stream`（`Connect-Stream`，帧不可信时为空）、`procedure`、`subject`（`open` subject）以及 `code`+`error`；panic 记录改为 `panic`+`stack`。panic 仍然只向对端返回 `Internal`，panic 值不会上线。
 - 传输层不主动注入 trace header，交给 `otelconnect` 拦截器；
 - 建议在 `open` 上记录 `Connect-Stream`，所有服务端日志带上它；
 - 可选指标：活跃流数、credit 阻塞次数、发送/接收帧数、终止码分布。
@@ -884,6 +886,7 @@ func WithReadBuffer(int) Option
 func WithKeepalive(interval, timeout time.Duration) Option
 func WithMaxConcurrentCalls(int) Option
 func WithSendStallTimeout(time.Duration) Option
+func WithLogger(*slog.Logger) Option
 ```
 
 设计取舍：
