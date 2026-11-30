@@ -455,6 +455,27 @@
 
 ---
 
+## ADR-026 credit 从任意入站帧解析
+
+**背景**：M5 的 10k 交错 echo 用例挂死：客户端 `Send` 停在 `cond.Wait`，服务端 `Receive` 也停在 `cond.Wait`。原因是发送侧按 protocol.md §8.3 把 `Connect-Consumed` 搭在任意出站帧上（`publishLocked` 每帧都挂），接收侧却只在 `frameCredit` 分支里读取它。窗口 16 时服务端在第 8 条消息上把 credit 挂到 `msg` 帧并 `markCredited`，之后 `creditDue` 恒为 false，客户端永远等不到独立 credit，双方在 16 条处互等。M4 的窗口用例没有暴露它：客户端流只有 `end` 一个出站帧（credit 因此走独立帧），服务端流的客户端侧没有出站数据帧。
+
+**决策**：
+
+1. 两侧的 `handleInbound` 在 `parseFrame` 之后立刻调用 `consumedOf` 合并（`sendWindow.recordConsumed` + 广播），再按帧类型分派。
+2. `frameCredit` 分支只校验 header 是否存在；缺少时仍终止为 `Internal`。
+3. `sendWindow.recordConsumed` 保持单调合并，重复、乱序、丢弃都无害。
+
+**后果**：
+
+- bidi 在有限窗口下不再死锁；N=10k 交错 echo 与 `WithWindow(2)` 用例通过。
+- 独立 credit 只在半窗口出现，帧数不翻倍。
+- 解析点只有一个，未来的字节窗口（Q2）也挂在这里。
+- 代价：每个入站帧多一次 header 查找，可忽略。
+
+**已否决**：只允许独立 credit 帧（帧数翻倍，且与 §8.3「可挂任意帧」矛盾）；在 `handleMsg`/`handleEnd` 等分支各自读取（容易漏，正是本次 bug 的形态）。
+
+---
+
 ## 待决问题
 
 | 编号 | 问题 | 影响 | 状态 |

@@ -266,6 +266,14 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 		s.terminate(err)
 		return false
 	}
+	// Connect-Consumed may ride on any frame, not only on credit (protocol.md
+	// §8.3), so merge it before dispatching by kind.
+	if consumed, ok, err := consumedOf(frame); err != nil {
+		s.terminate(err)
+		return false
+	} else if ok {
+		s.mergeConsumed(consumed)
+	}
 	switch frame.kind {
 	case frameMsg:
 		return s.handleInboundMsg(frame)
@@ -281,20 +289,12 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 		s.peerCanceled()
 		return false
 	case frameCredit:
-		consumed, ok, err := consumedOf(frame)
-		if err != nil {
-			s.terminate(err)
-			return false
-		}
-		if !ok {
+		// The value was merged above; a credit frame without the header is a
+		// protocol error.
+		if _, ok, _ := consumedOf(frame); !ok {
 			s.terminate(errorf(connect.CodeInternal, "frame credit: missing %s header", headerConsumed))
 			return false
 		}
-		s.mu.Lock()
-		if s.send.recordConsumed(consumed) {
-			s.cond.Broadcast()
-		}
-		s.mu.Unlock()
 		return true
 	case framePing:
 		// A ping only proves the peer is alive, which is M6's keepalive.
@@ -303,6 +303,17 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 		s.terminate(errorf(connect.CodeInternal, "unexpected %s frame on the request inbox", frame.kind))
 		return false
 	}
+}
+
+// mergeConsumed advances the send window from a Connect-Consumed value and
+// wakes a Send that is waiting for room. Credits are cumulative, so duplicate
+// and out-of-order values are harmless.
+func (s *serverStream) mergeConsumed(consumed int64) {
+	s.mu.Lock()
+	if s.send.recordConsumed(consumed) {
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
 }
 
 // handleInboundMsg validates and queues one request message.

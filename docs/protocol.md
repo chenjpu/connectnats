@@ -430,6 +430,7 @@ connect 本身不做端到端流控（HTTP/2 的窗口在传输层，且对 RPC 
 - 发送时机：
   - 若 `recvTotal - lastSent >= max(1, window/2)`，立即发独立 `credit` 帧；
   - 否则 SHOULD 把当前 `recvTotal` 挂到下一个出站帧（`msg`/`headers`/`close-send`/`ping`）上。
+- 接收方 MUST 从**每个**入站帧解析 `Connect-Consumed`，而不只是 `credit` 帧——credit 允许搭在任意出站帧上，只解析 `credit` 帧会在窗口耗尽后死锁。`credit` 帧缺少该 header 属于协议错误，终止为 `Internal`。
 - `window == 0`（不限）时接收方 MUST NOT 发送 credit，也 MUST NOT 在出站帧上携带 `Connect-Consumed`：对端永不阻塞，credit 只是噪声。
 - 接收方 MUST NOT 让 `pending` 队列长度超过自己声明的窗口；若因对端违规而超出，MUST 终止为 `DataLoss`（`ResourceExhausted` 不会用于流量违约，以免同一现象出现两个 code）。
 

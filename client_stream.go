@@ -644,6 +644,14 @@ func (s *clientStream) handleInbound(msg *nats.Msg) bool {
 		s.abort(err)
 		return false
 	}
+	// Connect-Consumed may ride on any frame, not only on credit (protocol.md
+	// §8.3), so merge it before dispatching by kind.
+	if consumed, ok, err := consumedOf(frame); err != nil {
+		s.abort(err)
+		return false
+	} else if ok {
+		s.mergeConsumed(consumed)
+	}
 	switch frame.kind {
 	case frameReady:
 		return s.handleReady(frame)
@@ -812,23 +820,25 @@ func (s *clientStream) handleMsg(frame *frame) bool {
 	return true
 }
 
-// handleCredit merges the server's cumulative consumption and wakes a blocked
-// Send.
-func (s *clientStream) handleCredit(frame *frame) bool {
-	consumed, ok, err := consumedOf(frame)
-	if err != nil {
-		s.abort(err)
-		return false
-	}
-	if !ok {
-		s.abort(errorf(connect.CodeInternal, "frame credit: missing %s header", headerConsumed))
-		return false
-	}
+// mergeConsumed advances the send window from a Connect-Consumed value and
+// wakes a Send that is waiting for room. Credits are cumulative, so duplicate
+// and out-of-order values are harmless.
+func (s *clientStream) mergeConsumed(consumed int64) {
 	s.mu.Lock()
 	if s.send.recordConsumed(consumed) {
 		s.cond.Broadcast()
 	}
 	s.mu.Unlock()
+}
+
+// handleCredit validates a stand-alone credit frame. The value itself was
+// already merged by handleInbound, which reads Connect-Consumed from every
+// frame; a credit frame without one is a protocol error.
+func (s *clientStream) handleCredit(frame *frame) bool {
+	if _, ok, _ := consumedOf(frame); !ok {
+		s.abort(errorf(connect.CodeInternal, "frame credit: missing %s header", headerConsumed))
+		return false
+	}
 	return true
 }
 

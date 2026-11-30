@@ -552,7 +552,7 @@ bidi 复用两-subject 会话：`reqInbox` 与 `respInbox` 方向独立，客户
 bidi 的 credit 帧如果每条消息都单独发，会把消息数翻倍。规则：
 
 1. 每个方向的 `Connect-Consumed` 是**累计值**，单调递增。
-2. 任意出站帧（`msg`/`headers`/`close-send`/`credit`/`ping`）都可以携带它。
+2. 任意出站帧（`msg`/`headers`/`close-send`/`credit`/`ping`）都可以携带它。接收方在 `parseFrame` 之后、按帧类型分派之前统一合并，因此搭在 `msg`/`end` 上的 credit 不会丢（ADR-026）。
 3. `Receive` 弹出一条消息后 `recvTotal++`：
    - 若 `recvTotal - creditedTotal >= max(1, window/2)`，立即发独立 `credit`；
    - 否则标记 dirty，等下一次 `Send` 把它挂上去，然后更新 `creditedTotal`。
@@ -910,4 +910,4 @@ func WithSendStallTimeout(time.Duration) Option
 | Q6 | 是否内置 unary 重试拦截器（仅当 `IdempotencyLevel` 允许） | 待决 |
 | Q7 | 是否引入 `Connect-Retryable` header（仅未派发时置位） | 待决 |
 
-已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-025。
+已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-026。
