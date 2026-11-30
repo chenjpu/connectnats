@@ -19,7 +19,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log/slog"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -52,6 +51,7 @@ type serverStream struct {
 	decompressor connect.Compressor
 
 	streamID      string
+	subject       string
 	reqInbox      string
 	respInbox     string
 	singleRequest bool
@@ -122,6 +122,7 @@ func newServerStream(
 		compressor:    service.opts.compressor(responseCoding),
 		decompressor:  service.opts.compressor(requestCoding),
 		streamID:      req.streamID,
+		subject:       subject,
 		reqInbox:      req.requestInbox,
 		respInbox:     respInbox,
 		singleRequest: singleRequest,
@@ -182,6 +183,7 @@ func (s *serverStream) run() {
 	frames := make(chan *nats.Msg, capacity)
 	subscription, err := s.conn.ChanSubscribe(s.reqInbox, frames)
 	if err != nil {
+		s.opts.logTransportFailure(s.streamID, s.spec.Procedure, s.subject, err)
 		s.service.reject(s.respInbox, errorf(connect.CodeUnavailable, "subscribe request inbox: %v", err))
 		s.cleanup()
 		return
@@ -194,6 +196,7 @@ func (s *serverStream) run() {
 	flushErr := s.conn.FlushWithContext(flushCtx)
 	flushCancel()
 	if flushErr != nil {
+		s.opts.logTransportFailure(s.streamID, s.spec.Procedure, s.subject, flushErr)
 		s.service.reject(s.respInbox, errorf(connect.CodeUnavailable, "flush request inbox subscription: %v", flushErr))
 		s.cleanup()
 		return
@@ -218,13 +221,7 @@ func (s *serverStream) run() {
 func (s *serverStream) callServer() (err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			slog.Error(
-				"connectnats: panic in handler",
-				"procedure", s.spec.Procedure,
-				"stream", s.streamID,
-				"panic", recovered,
-				"stack", string(debug.Stack()),
-			)
+			s.opts.logPanic(s.streamID, s.spec.Procedure, s.subject, recovered, debug.Stack())
 			err = errorf(connect.CodeInternal, "panic in server")
 		}
 	}()
@@ -684,12 +681,16 @@ func (s *serverStream) publishRawLocked(subject string, frame *frame, payload []
 // silent abort.
 func (s *serverStream) terminate(err error) {
 	s.mu.Lock()
-	if s.terminating == nil && !s.endSent {
+	switched := s.terminating == nil && !s.endSent
+	if switched {
 		s.terminating = connectErrorOf(err)
 		s.cancel()
 		s.cond.Broadcast()
 	}
 	s.mu.Unlock()
+	if switched {
+		s.opts.logProtocolError(s.streamID, s.spec.Procedure, s.subject, err)
+	}
 }
 
 // peerCanceled records that the client abandoned the call. No end frame is

@@ -33,11 +33,11 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 	}
 	frame, err := parseFrame(msg.Header, msg.Data)
 	if err != nil {
-		s.reject(msg.Reply, err)
+		s.rejectOpen(msg, err)
 		return
 	}
 	if err := checkHeaderBytes(frame.header, s.opts.headerMaxBytes); err != nil {
-		s.reject(msg.Reply, err)
+		s.rejectOpen(msg, err)
 		return
 	}
 	// service is the subscription's service, not one derived from the subject:
@@ -51,7 +51,7 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 			// end frame.
 			return
 		}
-		s.reject(msg.Reply, err)
+		s.rejectOpen(msg, err)
 		return
 	}
 
@@ -71,7 +71,7 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 		s.opts.compressionNames(),
 	)
 	if err != nil {
-		s.reject(msg.Reply, err)
+		s.rejectOpen(msg, err)
 		return
 	}
 
@@ -92,6 +92,25 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 	go stream.run()
 }
 
+// rejectOpen logs a rejected open frame and, when the peer supplied a usable
+// reply inbox, sends it the end frame explaining the failure. The log carries
+// whatever identity the frame still offers: a frame that failed parsing may
+// have neither a trustworthy stream token nor procedure.
+func (s *Service) rejectOpen(msg *nats.Msg, err error) {
+	streamID := ""
+	if values := msg.Header[headerStream]; len(values) == 1 {
+		streamID = values[0]
+	}
+	procedure := ""
+	if spec, ok := s.routes[msg.Subject]; ok {
+		procedure = spec.Procedure
+	} else if values := msg.Header[headerProcedure]; len(values) == 1 {
+		procedure = values[0]
+	}
+	s.opts.logProtocolError(streamID, procedure, msg.Subject, err)
+	s.reject(msg.Reply, err)
+}
+
 // reject terminates a call before any stream state exists: ready was never
 // published, so the end frame is the first and only frame on the response
 // inbox (protocol.md §4.1 rule 2).
@@ -100,7 +119,10 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 // a publish target. An invalid reply is dropped silently: there is no safe
 // place to send the error.
 func (s *Service) reject(reply string, err error) {
-	if validateInbox(s.opts.inboxPrefix, reply, serverToClient) != nil {
+	if invalid := validateInbox(s.opts.inboxPrefix, reply, serverToClient); invalid != nil {
+		if s.opts.logger != nil {
+			s.opts.logger.Warn(msgDroppedEnd, "subject", reply, "error", invalid.Error())
+		}
 		return
 	}
 	frame := newFrame(frameEnd)

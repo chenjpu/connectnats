@@ -17,6 +17,7 @@ package connectnats
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -73,6 +74,7 @@ type options struct {
 	keepaliveTimeout  time.Duration
 	maxConcurrent     int
 	sendStallTimeout  time.Duration
+	logger            *slog.Logger
 }
 
 // newOptions applies opts on top of the defaults and validates the result.
@@ -318,6 +320,19 @@ func WithKeepalive(interval, timeout time.Duration) Option {
 // queueing. Default 1024.
 func WithMaxConcurrentCalls(limit int) Option {
 	return optionFunc(func(settings *options) { settings.maxConcurrent = limit })
+}
+
+// WithLogger sets the logger used for protocol violations and handler panics.
+// A nil logger, the default, disables logging: the transport is silent on the
+// happy path and does not log expected outcomes such as cancellation, an
+// expired deadline, or a peer that closed its connection.
+//
+// Protocol records carry stream (Connect-Stream), procedure, subject (the open
+// subject), code, and error. Panic records carry the panic value and stack
+// instead of code. The logger must be safe for concurrent use, as the standard
+// library's loggers are.
+func WithLogger(logger *slog.Logger) Option {
+	return optionFunc(func(settings *options) { settings.logger = logger })
 }
 
 // WithSendStallTimeout bounds how long a Send may wait for the peer's receive

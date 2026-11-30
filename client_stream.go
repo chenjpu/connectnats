@@ -954,6 +954,9 @@ func (s *clientStream) abort(err error) {
 	opened := s.opened
 	s.cond.Broadcast()
 	s.mu.Unlock()
+	if isProtocolFailure(final) {
+		s.opts.logProtocolError(s.streamID, s.spec.Procedure, s.subject, final)
+	}
 	if opened && ready {
 		s.publishCancel()
 	}
