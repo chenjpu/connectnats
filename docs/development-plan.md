@@ -403,5 +403,5 @@ go test -run Example ./...        # 文档示例可编译
 | M5 | 10 | 10 | bidi experimental：10k 交错 echo、`CloseSend` 后继续收、服务端 `Receive` EOF 后继续发、`close-send` 后 `msg` 判 `Internal`、终止顺序、`finalize` 单次、双向首发、0/0 流、deadline 解除 Send 停滞；顺带修掉 credit 只在 `credit` 帧解析的死锁（ADR-026） |
 | M6 | 11 | 11 | 窗口/credit 双侧限流、超窗与慢消费者判 `DataLoss`、共享 keepalive 循环（每 Transport/Service 至多 1 个 goroutine）、双侧超时判定、deadline 发 `end`、`Close` 取消传播、NATS 重启后 `Unavailable`、窗口 1/16/64/0 基准（结论写入 design.md §8） |
 | M7 | 11 | 11 | `Shutdown`：退订 → `end`+`Unavailable` → 取消 ctx → flush → 等 handler；并发调用共享完成；滚动重启下客户端重试落到替换实例；并发上限拒绝在建订阅前生效；size / `max_payload` 上限与压缩后字节判断；单帧 header 预算（默认 64 KiB，两侧）；subject 注入防护（通配符/系统 subject/错误前缀不建订阅）；`ServerInfo`/`ClientInfo` 字段、脱敏与查找语义；`WithLogger` 只记协议异常与 panic；双实例 queue group 分摊 unary、bidi 粘性；压缩端到端（控制帧明文、阈值两侧生效）；`WithMetrics` 回调（成对起止、终止码、credit 阻塞） |
-| M8 | 8 | 6 | 契约测试：同一组用例（unary EOF、错误 details、header/trailer、三种流）在 `connectinprocess` 与 `connectnats` 上结果一致；与 `connecthttp` 的差异表（全双工前提、字节 vs 条数流控、`Send` 保证、可靠性/重试/GET）；发布基线（unary QPS、bidi ping-pong、服务端流吞吐）；README/docs 与最终 API 定稿；可编译的 `Example*`；移除 `replace`，用已发布 v2.0.0 编译与跑测通过 |
-| 合计 | 91 | 89 | |
+| M8 | 8 | 7 | 契约测试：同一组用例（unary EOF、错误 details、header/trailer、三种流）在 `connectinprocess` 与 `connectnats` 上结果一致；与 `connecthttp` 的差异表（全双工前提、字节 vs 条数流控、`Send` 保证、可靠性/重试/GET）；发布基线（unary QPS、bidi ping-pong、服务端流吞吐）；README/docs 与最终 API 定稿；可编译的 `Example*`；移除 `replace`，用已发布 v2.0.0 编译与跑测通过；`CHANGELOG.md` 记录 v0.1.0 与已知限制 |
+| 合计 | 91 | 90 | |

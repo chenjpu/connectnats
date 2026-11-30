@@ -121,6 +121,7 @@ connectnats-go/
 ├── cluster_test.go     # 双实例 queue group：unary 分摊、bidi 粘性
 ├── compression_test.go # 编码协商、控制帧明文与 compressMinBytes 两侧阈值
 ├── internal/natstest/  # 进程内 NATS 测试辅助
+├── CHANGELOG.md        # 版本变更与 v0.1.0 已知限制
 └── docs/
     ├── design.md             # 总体设计（含双向流）
     ├── protocol.md           # 线协议规范（规范性）
@@ -164,6 +165,7 @@ replace connectrpc.com/connect/v2 => ../connect-go
 | [docs/protocol.md](docs/protocol.md) | subject、帧、header、状态载荷、序号与 credit 的规范 |
 | [docs/development-plan.md](docs/development-plan.md) | M0–M8 里程碑、任务 ID、验收标准、测试矩阵、CI 门禁 |
 | [docs/decisions.md](docs/decisions.md) | 关键取舍与备选方案 |
+| [CHANGELOG.md](CHANGELOG.md) | 版本变更与 v0.1.0 已知限制 |
 
 ## 许可证
 
