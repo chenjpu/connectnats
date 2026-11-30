@@ -9,6 +9,7 @@
 - **默认单消息上限改为 4 MiB**：`WithReadMaxBytes` 的默认值从 0（不限）改为 4 MiB，与 connect 的 HTTP 传输一致；需要更大消息时显式调大或设为 0。超限仍为 `ResourceExhausted`。
 - **每流字节预算（`WithStreamMaxBytes`）**：限制一个流中尚未被应用取走的 payload 字节总量，超限以 `ResourceExhausted` 终止该流。默认关闭；`WithWindow(0)` 时必须在两侧显式设置，否则 `NewTransport`/`Mount` 返回配置错误。
 - **`WithMaxConcurrentCalls` 同时约束客户端**：除服务端并发处理数外，现在也限制单个 Transport 的活跃流数，默认 1024；超限时 `NewClientStream` 立即返回 `ResourceExhausted` 且不建订阅。`0` 表示不限；服务端此前对 `0` 会拒绝所有调用，此版本修正为不限。
+- **协议文档补齐状态机与迟到帧语义**：`protocol.md` §12 新增客户端/服务端状态表与「帧 × 状态」矩阵；明确 `end`/`cancel` 之后的迟到帧在退订后不可见、不计数（D4），并记录 `credit`/`ping` 在 `ready` 之前到达时接收方当前的宽容行为。线上行为无变化。
 
 ### 新增
 

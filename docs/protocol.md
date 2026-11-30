@@ -192,9 +192,10 @@ payload:
 4. `cancel` MUST 是 `reqInbox` 上最后一条帧；发出后客户端 MUST NOT 再发布任何帧到该 `reqInbox`。
 5. `end` 与 `cancel` 互斥：客户端收到 `end` 后 MUST NOT 再发 `cancel`（实现 MAY 静默丢弃）。
 6. **`open` 是客户端唯一可以在 `ready` 之前发布的帧。** 其余所有帧（`msg`/`close-send`/`cancel`/`credit`/`ping`）MUST 在收到 `ready` 之后才发布，否则可能因服务端尚未订阅 `reqInbox` 而被 NATS 静默丢弃。
-7. 客户端 MUST 接受提前终止：在 `ready` 之前收到 `end` 时，直接按该 `end` 的 `error` 终止（`error` 缺省表示成功终止，行为与正常收到 `end` 一致，由基数校验决定最终错误）。提前终止之后收到的任何帧 MUST 被丢弃。
+7. 客户端 MUST 接受提前终止：在 `ready` 之前收到 `end` 时，直接按该 `end` 的 `error` 终止（`error` 缺省表示成功终止，行为与正常收到 `end` 一致，由基数校验决定最终错误）。提前终止之后到达的帧由 NATS 丢弃，传输层不可见也不计数（§12.4）。
 8. 未知的 `Connect-Frame` 值 MUST 被判为协议错误（`Internal`）。
 9. 任何缺少 `Connect-Frame` 的帧 MUST 被判为协议错误（`Internal`），但 §3.1 的 NATS 状态消息除外。
+10. `credit`/`ping` 在 `ready` 之前到达属于发送方违规。接收方当前宽容接受（合并 `Connect-Consumed` 或只刷新 `lastSeen`），以便从丢帧或重排中恢复；未来如收紧为 `Internal`，MUST 提升协议版本或在 §12.5 记录为兼容性变更。
 
 > 规则 6 是 unary 场景下的一条易错点：`CallUnary` 会在 `Send` 之后立刻调用 `CloseSend`（`connect.go:244`），此时 `ready` 尚未到达。传输层 MUST 把 `close-send` 排队到 `ready` 之后再发布，而不是直接 `Publish`。
 
@@ -580,7 +581,60 @@ server: ← end
 
 ---
 
-## 12. 协议错误与终止
+## 12. 状态机、协议错误与终止
+
+本节是规范性的。实现与本节不一致时以本节为准；新增帧或状态 MUST 先修改本节。
+
+### 12.1 客户端状态
+
+| 状态 | 进入条件 | 允许的入站帧 | `Send`/`CloseSend` | `Receive` | 终止归属 |
+|---|---|---|---|---|---|
+| `new` | 构造完成，未发布 `open` | 同 `opening`（对端不得先发） | 发布 `open`（可内嵌本条消息） | 发布 `open`（无消息）后等待 | 本地 |
+| `opening` | `open` 已发布，未收到 `ready` | `ready`；`end`（提前终止）；`credit`/`ping` 宽容接受；`msg`/`headers` → `Internal` | 首条已随 `open`；其余阻塞等 `ready`；`CloseSend` 排队 | 阻塞 | 本地/远端 |
+| `open` | 收到 `ready` | `headers`/`msg`/`credit`/`ping`/`end`；重复 `ready` → `Internal` | 受 credit 约束发布 `msg` | 从 pending 取 | 远端/本地 |
+| `send-closed` | `close-send` 已发布 | 同 `open` | `io.EOF` | 继续接收并补 credit | 远端/本地 |
+| `ended` | 收到 `end`（含 `ready` 之前的提前终止） | 无：reader 立即退订 | `io.EOF` | 先耗尽 pending，再返回 `end` 的 error 或 `io.EOF` | 远端 |
+| `aborted` | 本地 `Close`/ctx、协议错、keepalive、连接关闭 | 无：reader 已停止 | 终止错误（不是 `io.EOF`） | 丢弃 pending，返回终止错误 | 本地 |
+
+`ended` 与 `aborted` 丢弃的 pending 通过 `StreamMetrics.PendingMessages`/`PendingBytes` 在 `StreamEnded` 中报告。
+
+### 12.2 服务端状态
+
+服务端在 `open` 校验通过后**先订阅 `reqInbox`、再发布 `ready`**（§11），因此不存在「拒绝 `ready` 之前入站帧」的状态：握手期间到达的帧留在订阅队列里，由 reader 按序处理。
+
+| 状态 | 进入条件 | 允许的入站帧 | `Send`/`SendHeaders` | `Receive` | 终止归属 |
+|---|---|---|---|---|---|
+| `starting` | `open` 通过校验，订阅/`flush`/`ready` 进行中 | 帧可先入队；任一步失败 → 回 `end`（`Unavailable`）后清理 | 阻塞：handler 尚未开始或等 `ready` 发出 | 阻塞 | 服务端 |
+| `active` | `ready` 已发布，请求方向未结束 | `msg`/`close-send`/`credit`/`ping`/`cancel` | 受 credit 约束；首帧 flush headers | 从 pending 取 | 双方 |
+| `rx-ended` | 收到 `close-send`，或 single-request 的首条消息 | `credit`/`ping`/`cancel`；`close-send` 幂等；`msg` → single-request `Unimplemented`、多请求 `Internal` | 正常 | 返回 `io.EOF` | 双方 |
+| `ending` | handler 返回或 `end` 已发布（`finalize`、`timeout`、`abortWith`） | `cancel` 不再改变状态；其他帧忽略或不可见 | `io.EOF` 或终止错误 | 终止错误 | 服务端 |
+| `aborted` | 收到 `cancel`、ctx 到期、keepalive、`Shutdown` | 无：reader 停止并退订 | 终止错误 | 终止错误 | 对端/服务端 |
+
+### 12.3 帧 × 状态
+
+「不可见」表示 reader 已退订，帧在 NATS 层被丢弃；传输层既不处理也不计数（§12.4）。
+
+| 帧 | 客户端 `new`/`opening` | 客户端 `open`/`send-closed` | 客户端 `ended`/`aborted` | 服务端 `starting`/`active` | 服务端 `rx-ended` | 服务端 `ending`/`aborted` |
+|---|---|---|---|---|---|---|
+| `ready` | 握手；重复 → `Internal` | `Internal`（重复） | 不可见 | `Internal`（方向错误） | `Internal` | 不可见 |
+| `headers` | `Internal` | 合并响应头 | 不可见 | `Internal`（方向错误） | `Internal` | 不可见 |
+| `msg` | `Internal` | 入队（受窗口/字节预算约束） | 不可见 | 入队；single-request 首条后转 `rx-ended` | 见 §12.2 | 忽略/不可见 |
+| `close-send` | `Internal`（方向错误） | `Internal`（方向错误） | 不可见 | 标记 `rxEOF` | 幂等 | 忽略/不可见 |
+| `credit` | 携带 `Connect-Consumed` 则合并；缺失 → `Internal` | 推进发送窗口；缺失 → `Internal` | 不可见 | 推进发送窗口；缺失 → `Internal` | 同左 | 忽略/不可见 |
+| `ping` | 刷新 `lastSeen` | 刷新 `lastSeen` | 不可见 | 刷新 `lastSeen` | 同左 | 忽略/不可见 |
+| `cancel` | `Internal`（方向错误） | `Internal`（方向错误） | 不可见 | 中止，不发 `end` | 同左 | `cancel` 不再改变状态 |
+| `end` | 接受（提前终止） | 终止；pending 保留供 `Receive` 排空 | 不可见 | `Internal`（方向错误） | `Internal` | 不可见 |
+
+### 12.4 迟到帧
+
+迟到的定义是「该方向已经结束」：
+
+- 客户端收到 `end` 或本地 abort 后，reader 在终止路径内立即退订 `respInbox`。此后到达的帧由 NATS 丢弃，`Receive` 不会看到，也不会计数；已入队的 pending 仍按 §12.1 的 `Receive` 语义读完。
+- 服务端 `finalize` 发布 `end`、收到 `cancel`、deadline、keepalive 或 `Shutdown` 之后，`cleanup` 退订 `reqInbox`；此后到达的帧同样不可见。
+- v1 不提供迟到帧计数。需要可观测性时在 P1 增加 `DroppedMessages`，并且 MUST 同时定义计数发生在哪一层：NATS 层丢弃的帧不能算作传输层指标。
+- `opening` 阶段的取消不是迟到帧：按 §10.5 的宽限期处理，宽限期内收到 `ready` 仍会发布 `cancel`。
+
+### 12.5 错误映射
 
 | 情况 | 判定方 | 结果 |
 |---|---|---|
@@ -590,20 +644,23 @@ server: ← end
 | NATS 状态消息，其他 `Status` | 客户端 | `Unavailable`，记录 `Status`/`Description` |
 | `ready` 之前收到 `end` | 客户端 | 接受（提前终止），按 payload 的 `error` 终止 |
 | `ready` 重复出现 | 客户端 | `Internal` |
-| `msg` 在 `ready` 之前出现 | 客户端 | `Internal` |
+| `msg` 或 `headers` 在 `ready` 之前出现 | 客户端 | `Internal` |
+| `credit` 或 `ping` 在 `ready` 之前出现 | 客户端/服务端 | 宽容接受（发送方仍 MUST NOT 提前发送，见 §4.1 规则 10） |
 | `Connect-Seq` 跳号 | 双方 | `DataLoss` |
 | `sub.Dropped() > 0` | 双方 | `DataLoss` |
-| `end` 之后收到任何帧 | 客户端 | 忽略并计数 |
-| `close-send` 之后收到 `msg` | 服务端 | `Internal` |
-| `cancel` 之后收到任何帧 | 服务端 | 忽略并计数 |
+| `end` 之后收到任何帧 | 客户端 | 不可见（§12.4） |
+| 重复 `close-send` | 服务端 | 幂等（`rxEOF` 已置时忽略） |
+| `close-send` 之后收到 `msg` | 服务端 | single-request `Unimplemented`；多请求 `Internal` |
+| `cancel` 之后收到任何帧 | 服务端 | 不可见（§12.4） |
 | `end` 负载非法 JSON | 客户端 | `Internal` |
 | `end` 负载 `error.code` 未知 | 客户端 | `Unknown`（保留 message/details） |
+| `reqInbox` 上出现 `ready`/`headers`/`end` | 服务端 | `Internal` |
 | `Connect-Compressed: 1` 但编码为 `identity` | 双方 | `Internal` |
 | 压缩/解压失败 | 双方 | `Internal` |
 | `reqInbox` 上出现 `Connect-Res-*`（或反之） | 双方 | `Internal` |
 | header 值含 CR/LF | 接收方 | `InvalidArgument` |
 
-终止后的行为：
+### 12.6 终止后的行为
 
 - 客户端：`Receive` 返回终止错误（粘性）；`Send` 的返回值取决于终止来源——远端 `end` 之后返回 `io.EOF`（connect 约定），本地检测到的故障（`DataLoss`、keepalive 超时、ctx 取消）返回同一个终止错误；资源在首次终止时释放一次。
 - 服务端：`Receive` 返回终止错误；`Send` 返回终止错误；`finalize` 只执行一次。

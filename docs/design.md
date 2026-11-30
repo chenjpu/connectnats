@@ -360,6 +360,8 @@ type clientStream struct {
 | `ended` | 收到 `end` | `io.EOF` | 耗尽 pending 后返回 `endErr`/`io.EOF` | no-op | no-op |
 | `aborted` | cancel/ctx/协议错/keepalive | 返回终止错误（不是 `io.EOF`） | 丢弃 pending，返回终止错误 | no-op | no-op |
 
+本表是 handler/调用方可见的操作摘要；每个状态允许的入站帧、错误码与迟到帧语义以 `protocol.md` §12.1–§12.4 为准。
+
 ### 5.3 操作语义
 
 | 操作 | 行为 |
@@ -470,6 +472,8 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 | `SendHeaders` | 若尚未发送过任何响应帧，发 `headers` 帧；之后幂等 |
 | `Send` | 首次自动 flush 响应头；等 credit；按响应编码压缩（必要时带 `Connect-Compressed`）；发布 `msg`（带 seq）；更新 `SendStats` |
 | 结束 | 由 handler 返回触发，不是由 stream 触发 |
+
+服务端的完整状态表与「帧 × 状态」矩阵见 `protocol.md` §12.2/§12.3；上表只描述 handler 可见的操作语义。
 
 **后台 reader 同样必需**：服务端流式 handler 通常不调用 `Receive`，但客户端的 `cancel`/`ping`/`credit` 仍要处理。reader 负责：
 
