@@ -816,9 +816,9 @@ func ServerInfoForContext(ctx context.Context) (*ServerInfo, bool)
 ### 12.3 资源边界
 
 - `WithMaxConcurrentCalls`：全局并发上限；
-- `WithReadMaxBytes`/`WithSendMaxBytes`：单消息上限，默认 0（交给 NATS 的 `max_payload`），超限返回 `ResourceExhausted`；
+- `WithReadMaxBytes`/`WithSendMaxBytes`：单消息上限，默认 0（交给 NATS 的 `max_payload`），超限返回 `ResourceExhausted`；接收上限按解压后大小判断，发送上限按上线字节判断（压缩后），与 connect 的 `sendMaxBytes` 语义一致；
 - 每流 pending 队列以窗口为上界，避免大消息把内存打满；
-- 大消息（> `max_payload`）在 v1 明确拒绝。
+- 大消息（> `max_payload`）在 v1 明确拒绝：nats.go 在写连接前按 `len(data)+len(headers)` 预检并返回 `ErrMaxPayload`，传输层映射为 `ResourceExhausted`（两侧 `Send` 相同）；`end` 帧超限时按「去 details → 去 metadata/message → 裸 `resource_exhausted`」降级。
 
 ### 12.4 语义声明
 

@@ -201,7 +201,7 @@
 |---|---|---|---|
 | M7-T1 | `Service.Shutdown` 完整实现 | `server.go` | 退订 → 活跃流 `end`+`Unavailable` → 取消 ctx → flush → 等 handler 返回或 `ctx` 到期；并发/重复调用共享完成；期间不 panic、不泄漏；**不发任何 drain 广播**（无 goaway，见 ADR-020） |
 | M7-T2 | 并发上限与拒绝语义 | `server.go` | 超限请求立即 `ResourceExhausted`，不建订阅；槽随流 `finalize` 释放 |
-| M7-T3 | size 限制 | `connectnats.go`、两侧 | `WithReadMaxBytes`/`WithSendMaxBytes` 生效；超限 `ResourceExhausted`；`max_payload` 预检 |
+| M7-T3 | size 限制 | `connectnats.go`、两侧 | `WithReadMaxBytes`/`WithSendMaxBytes` 生效；超限 `ResourceExhausted`；`max_payload` 预检（`len(data)+len(headers)`） |
 | M7-T4 | header 总量限制 | 两侧 | `open` header 超限 → `ResourceExhausted` |
 | M7-T5 | subject 注入防护测试 | `security_test.go` | `>`、`*`、`$SYS.>`、错误前缀、token 数错误 → `Internal`，且服务端未建订阅（断言订阅数） |
 | M7-T6 | `ServerInfo` / `ClientInfo` 完整 | `observability.go` | 字段齐全；与 `connecthttp` 的用法一致 |
@@ -402,6 +402,6 @@ go test -run Example ./...        # 文档示例可编译
 | M4 | 10 | 10 | 服务端流 N=1/1000、客户端流 N=1/1000、`WithWindow(2)` 窗口路径、提前错误、双值/二进制/空值 trailer、中途取消 |
 | M5 | 10 | 10 | bidi experimental：10k 交错 echo、`CloseSend` 后继续收、服务端 `Receive` EOF 后继续发、`close-send` 后 `msg` 判 `Internal`、终止顺序、`finalize` 单次、双向首发、0/0 流、deadline 解除 Send 停滞；顺带修掉 credit 只在 `credit` 帧解析的死锁（ADR-026） |
 | M6 | 11 | 11 | 窗口/credit 双侧限流、超窗与慢消费者判 `DataLoss`、共享 keepalive 循环（每 Transport/Service 至多 1 个 goroutine）、双侧超时判定、deadline 发 `end`、`Close` 取消传播、NATS 重启后 `Unavailable`、窗口 1/16/64/0 基准（结论写入 design.md §8） |
-| M7 | 11 | 3 | `Shutdown`：退订 → `end`+`Unavailable` → 取消 ctx → flush → 等 handler；并发调用共享完成；滚动重启下客户端重试落到替换实例；并发上限拒绝在建订阅前生效 |
+| M7 | 11 | 4 | `Shutdown`：退订 → `end`+`Unavailable` → 取消 ctx → flush → 等 handler；并发调用共享完成；滚动重启下客户端重试落到替换实例；并发上限拒绝在建订阅前生效；size / `max_payload` 上限与压缩后字节判断 |
 | M8 | 8 | 0 | |
-| 合计 | 91 | 75 | |
+| 合计 | 91 | 76 | |
