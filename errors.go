@@ -70,3 +70,24 @@ func connectErrorOf(err error) *connect.Error {
 	}
 	return connect.NewError(connect.CodeUnknown, err.Error())
 }
+
+// contextError converts a context error into the local *connect.Error a caller
+// observes, matching connecthttp's wrapIfContextError: the connect code is set
+// and the original error is kept as the cause, so errors.Is still matches.
+func contextError(err error) *connect.Error {
+	if err == nil {
+		return nil
+	}
+	var connectErr *connect.Error
+	if errors.As(err, &connectErr) && connectErr != nil {
+		return connectErr
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return connect.NewError(connect.CodeCanceled, err.Error()).WithCause(err)
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
+		return connect.NewError(connect.CodeDeadlineExceeded, err.Error()).WithCause(err)
+	default:
+		return connectErrorOf(err)
+	}
+}

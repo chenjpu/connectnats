@@ -377,6 +377,45 @@
 
 ---
 
+## ADR-022 `Transport` 不拥有连接，暂不提供 `Close`
+
+**背景**：`connect.Transport` 只有一个方法 `NewClientStream`，没有生命周期钩子。M3 的客户端也不需要后台循环：reader 与 ctx watcher 都是每流一个，随流结束而退出。keepalive 的共享循环要到 M6 才会出现。
+
+**决策**：
+
+1. `NewTransport(conn *nats.Conn, options ...Option) (*Transport, error)`：`conn` 为 nil 或选项非法时返回错误，而不是 panic 或静默修正。
+2. `Transport` 不实现 `Close`，也不在 `Shutdown` 语义上做任何承诺：连接由调用方持有，`Transport` 只借用。
+3. M6 引入共享 keepalive 循环时，再补 `Close` 并同时定义「关闭后新调用返回什么」。
+
+**后果**：
+
+- 没有「Transport 已关闭」这种状态，也就没有「关闭后仍能开流」的歧义。
+- 用户用同一个 `*nats.Conn` 跑多个 Transport（或多进程内嵌服务端）时，清理责任清晰：谁 `nats.Connect` 谁负责 `Close`。
+
+**已否决**：现在提供一个空实现的 `Close`（给出「已关闭」的假承诺）；把 `conn` 的所有权交给 `Transport`（与用户自己的 `defer conn.Close()` 冲突，且一个连接可能同时被 `Mount` 使用）。
+
+---
+
+## ADR-023 订阅的 closed handler 只做信号，状态与退订交给 reader
+
+**背景**：`ChanSubscribe` 的 channel 在 NATS 连接关闭时不会关闭，reader 会永久阻塞在一个再也不会到来的 channel 上；而 nats.go 的 `Subscription.SetClosedHandler` 恰好在连接关闭与显式退订时都会回调，且回调发生在**持有连接锁**的路径上。
+
+**决策**：
+
+1. closed handler 只 `close(subGone)`，不取流锁、不改终止态、不调用任何 `nats.Conn` 方法。
+2. reader 收到 `subGone` 后，以 `Unavailable` 进入终止态并回收订阅与 ctx。
+3. reader 的**任何**退出路径都必须 `settle()` 握手，因为 reader 停止后不会再有 `ready`。
+
+**后果**：
+
+- 消除了「`Send` 持流锁调用 `PublishMsg`（需连接锁）」与「连接关闭路径回调需要流锁」之间的交叉死锁。
+- opening 取消宽限期的后台协程不会因为 reader 提前退出而白等满 `min(keepaliveInterval, 5s)`。
+- 一条流的终止状态只在 reader 或调用方写入，closed handler 不参与状态机，并发推理只需两方。
+
+**已否决**：在 closed handler 里直接 `abort`/`cleanup`（会在持有连接锁时回调 `Unsubscribe`/`PublishMsg`，并可能与 `Send` 的流锁交叉而死锁）；用 `StatusChanged` 监听器代替（每个流要多一个协程和一个注销动作，收益相同）。
+
+---
+
 ## 待决问题
 
 | 编号 | 问题 | 影响 | 状态 |

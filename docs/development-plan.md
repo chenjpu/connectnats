@@ -123,13 +123,13 @@
 
 | ID | 任务 | 产出 | 验收 |
 |---|---|---|---|
-| M3-T1 | `NewTransport` + `Transport` | `transport.go`：持有 `*nats.Conn`、`options`、keepalive 循环引用（M6 填充） | `var _ connect.Transport = (*Transport)(nil)` |
+| M3-T1 | `NewTransport` + `Transport` | `transport.go`：持有 `*nats.Conn` 与 `options`，`NewTransport(conn, options...) (*Transport, error)`（keepalive 循环留到 M6，因此暂不提供 `Close`） | `var _ connect.Transport = (*Transport)(nil)`；`conn == nil` 与非法选项返回错误 |
 | M3-T2 | `NewClientStream` 骨架 | `client_stream.go`：生成两个 inbox、`ChanSubscribe(respInbox)`、用 `connect.CallInfoForClientContext(ctx)` 取 `CallInfo` 并填 `Protocol="nats"`、`Spec`、编码与 `TransportInfo` | 订阅先于 open；订阅失败返回 `*connect.Error{Unavailable}`；ctx 无 `CallInfo` 时不 panic |
 | M3-T3 | open 发布 | `client_stream.go`：`publishOpen(hasMessage)`，用 `PublishMsg` + `Reply=respInbox`（**不用** `nats.Request*`，它只等一条响应） | 无订阅者时由 503 状态消息（§3.1）映射为 `Unavailable`，不依赖 `Request` 的返回值 |
 | M3-T4 | 后台 reader | `client_stream.go`：`ready`/`headers`/`msg`/`credit`/`ping`/`end` 分发 | 未知帧 → `Internal`；序号缺口 → `DataLoss`；`end` 记录终止态 |
 | M3-T5 | `Receive`（unary 基数校验） | `client_stream.go` | 0 条 → `Unimplemented("unary stream has zero messages")`；2 条 → `multiple messages`；`end` 后返回 `io.EOF`；**首次 `Receive` 也会触发 `open`**（connect 契约） |
 | M3-T6 | `SendHeaders` / `Send` / `CloseSend` 幂等 | `client_stream.go` | 重复调用返回 nil；`Send` 在 `end` 后返回 `io.EOF`；header 在 open 发布后被冻结 |
-| M3-T7 | `Close` 与资源释放 | `client_stream.go` | 幂等；可并发于 `Receive`；退订两个 inbox；`goleak` 通过 |
+| M3-T7 | `Close` 与资源释放 | `client_stream.go` | 幂等；可并发于 `Receive`；退订 `respInbox`；连接关闭时由订阅的 closed handler 唤醒 reader；`goleak` 通过 |
 | M3-T8 | 503 / no-responders 与状态消息 | `client_stream.go` | 无服务实例时收到 `Status: 503` 状态消息（无 `Connect-Frame`）→ `Unavailable`，不得判 `Internal`；其他 `Status` → `Unavailable`；测试用未挂载的 subject 触发 |
 | M3-T9 | unary 端到端测试 | `client_test.go` | 成功、错误带 details、header 往返、trailer 往返、0/2 条响应、deadline、取消 |
 | M3-T10 | `ClientInfo` 与 `TransportInfo` | `observability.go` | `ClientInfoForContext` 可用；字段在 `Receive` 后可见 |
@@ -396,10 +396,10 @@ go test -run Example ./...        # 文档示例可编译
 | M0 | 8 | 8 | 模块、测试辅助、lint、CI、goleak |
 | M1 | 11 | 11 | wire 层含压缩协商与 end-stream message；基准已记录 |
 | M2 | 9 | 9 | Mount/dispatch/`serverStream`；一元成功、错误、trailer、提前终止、并发超限、panic 均有用例 |
-| M3 | 13 | 0 | 含 ready 之前排队、opening 取消宽限期、提前终止 |
+| M3 | 13 | 13 | `Transport`/`NewClientStream`、后台 reader、ready 握手与出站排队、503 状态消息、opening 取消宽限期、提前终止；一元端到端与 `ClientInfo` 均有用例 |
 | M4 | 10 | 0 | 含 trailer 经 `end.metadata` 往返 |
 | M5 | 10 | 0 | bidi experimental |
 | M6 | 11 | 0 | |
 | M7 | 11 | 0 | |
 | M8 | 8 | 0 | |
-| 合计 | 91 | 28 | |
+| 合计 | 91 | 41 | |

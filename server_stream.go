@@ -27,20 +27,6 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-// streamMessage is one request message taken off the wire. Decoding (decompress
-// and size check) is deferred to Receive, so the subscription callback and the
-// per-call reader never block on a large payload.
-type streamMessage struct {
-	raw        []byte
-	compressed bool
-
-	// Filled by decodeMessage.
-	data           []byte
-	size           int
-	compressedSize int
-	decoded        bool
-}
-
 // serverStream is the server side of one RPC. It implements connect.ServerStream
 // on top of the two NATS subjects of the session.
 //
@@ -701,48 +687,7 @@ func (s *serverStream) requestCoding() string {
 // the handler goroutine, never on the NATS subscription callback, and is
 // idempotent.
 func (s *serverStream) decodeMessage(message streamMessage) (streamMessage, error) {
-	if message.decoded {
-		return message, nil
-	}
-	size := len(message.raw)
-	if !message.compressed {
-		if s.opts.readMaxBytes > 0 && size > s.opts.readMaxBytes {
-			return streamMessage{}, errorf(
-				connect.CodeResourceExhausted,
-				"message is larger than configured max %d",
-				s.opts.readMaxBytes,
-			)
-		}
-		return streamMessage{data: message.raw, size: size, decoded: true}, nil
-	}
-	if s.decompressor == nil {
-		return streamMessage{}, errorf(
-			connect.CodeInternal,
-			"frame claims compression but %q has no decompressor",
-			s.requestCoding(),
-		)
-	}
-	reader, err := s.decompressor.Decompress(bytes.NewReader(message.raw))
-	if err != nil {
-		return streamMessage{}, errorf(connect.CodeInternal, "decompress: %v", err).WithCause(err)
-	}
-	defer reader.Close()
-	source := io.Reader(reader)
-	if s.opts.readMaxBytes > 0 {
-		source = io.LimitReader(reader, int64(s.opts.readMaxBytes)+1)
-	}
-	data, err := io.ReadAll(source)
-	if err != nil {
-		return streamMessage{}, errorf(connect.CodeInternal, "decompress: %v", err).WithCause(err)
-	}
-	if s.opts.readMaxBytes > 0 && len(data) > s.opts.readMaxBytes {
-		return streamMessage{}, errorf(
-			connect.CodeResourceExhausted,
-			"message is larger than configured max %d",
-			s.opts.readMaxBytes,
-		)
-	}
-	return streamMessage{data: data, size: len(data), compressedSize: size, decoded: true}, nil
+	return decompressMessage(message, s.decompressor, s.requestCoding(), s.opts.readMaxBytes)
 }
 
 // unmarshalMessage decodes one request message and records its size.
@@ -761,45 +706,12 @@ func (s *serverStream) unmarshalMessage(message streamMessage, msg any) error {
 
 // marshalMessage encodes and optionally compresses one response message.
 func (s *serverStream) marshalMessage(msg any) ([]byte, connect.MessageStats, error) {
-	var buffer bytes.Buffer
-	if err := s.codec.MarshalWrite(s.ctx, &buffer, msg); err != nil {
-		return nil, connect.MessageStats{}, errorf(connect.CodeInternal, "marshal message: %v", err).WithCause(err)
-	}
-	size := buffer.Len()
-	stats := connect.MessageStats{Size: size}
-	if s.compressor == nil || size < s.opts.compressMinBytes {
-		if s.opts.sendMaxBytes > 0 && size > s.opts.sendMaxBytes {
-			return nil, connect.MessageStats{}, errorf(
-				connect.CodeResourceExhausted,
-				"message size %d exceeds sendMaxBytes %d",
-				size,
-				s.opts.sendMaxBytes,
-			)
-		}
-		return buffer.Bytes(), stats, nil
-	}
-	// When compression applies, the limit is checked against the bytes that
-	// actually go on the wire, exactly as connecthttp does.
-	var compressed bytes.Buffer
-	writer, err := s.compressor.Compress(&compressed)
-	if err != nil {
-		return nil, connect.MessageStats{}, errorf(connect.CodeUnknown, "get compressor: %v", err).WithCause(err)
-	}
-	if _, err := writer.Write(buffer.Bytes()); err != nil {
-		_ = writer.Close()
-		return nil, connect.MessageStats{}, errorf(connect.CodeInternal, "compress: %v", err).WithCause(err)
-	}
-	if err := writer.Close(); err != nil {
-		return nil, connect.MessageStats{}, errorf(connect.CodeInternal, "compress: %v", err).WithCause(err)
-	}
-	if s.opts.sendMaxBytes > 0 && compressed.Len() > s.opts.sendMaxBytes {
-		return nil, connect.MessageStats{}, errorf(
-			connect.CodeResourceExhausted,
-			"compressed message size %d exceeds sendMaxBytes %d",
-			compressed.Len(),
-			s.opts.sendMaxBytes,
-		)
-	}
-	stats.CompressedSize = compressed.Len()
-	return compressed.Bytes(), stats, nil
+	return encodeMessage(
+		s.ctx,
+		s.codec,
+		s.compressor,
+		s.opts.compressMinBytes,
+		s.opts.sendMaxBytes,
+		msg,
+	)
 }

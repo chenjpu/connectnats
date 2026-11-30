@@ -35,6 +35,30 @@ type ServerInfo struct {
 	QueueGroup string
 }
 
+// ClientInfo is the transport-specific information attached to a client-side
+// connect.CallInfo.TransportInfo.
+type ClientInfo struct {
+	// StreamID is the Connect-Stream token, for logs and traces.
+	StreamID string
+	// RequestSubject is the inbox the client publishes requests on.
+	RequestSubject string
+	// ResponseSubject is the inbox the client subscribes to.
+	ResponseSubject string
+	// ServerURL is the connected NATS server URL, with credentials redacted.
+	ServerURL string
+}
+
+// ClientInfoForContext returns the [ClientInfo] of the current client-side
+// call. It reports false outside a call opened by a [Transport].
+func ClientInfoForContext(ctx context.Context) (*ClientInfo, bool) {
+	info, ok := connect.CallInfoForClientContext(ctx)
+	if !ok {
+		return nil, false
+	}
+	client, ok := info.TransportInfo.(*ClientInfo)
+	return client, ok
+}
+
 // ServerInfoForContext returns the [ServerInfo] of the current server-side
 // call. It reports false outside a call dispatched by a mounted Service.
 func ServerInfoForContext(ctx context.Context) (*ServerInfo, bool) {

@@ -1,0 +1,997 @@
+// Copyright 2026 The Connect Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connectnats
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"sync"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nuid"
+)
+
+const (
+	// natsStatusHeader and natsDescriptionHeader describe NATS control
+	// messages such as the 503 a publish receives when nothing is subscribed.
+	// They are not protocol frames (protocol.md §3.1).
+	natsStatusHeader      = "Status"
+	natsDescriptionHeader = "Description"
+
+	// maxOpeningGracePeriod bounds how long a cancel during the opening
+	// handshake keeps the response inbox subscribed (protocol.md §10.5).
+	maxOpeningGracePeriod = 5 * time.Second
+)
+
+// outboundFrame is a frame waiting for the server's ready frame before it may
+// be published. Only open may precede ready, so everything else queues.
+type outboundFrame struct {
+	frame   *frame
+	payload []byte
+}
+
+// clientStream is the client side of one RPC. It implements
+// connect.ClientStream on top of the two NATS subjects of the session.
+//
+// One goroutine reads the response inbox and records what happened; the caller
+// goroutine calls Send, CloseSend, and Receive. All shared state is guarded by
+// mu, and cond wakes a caller waiting for ready, for credit, for the end of the
+// stream, or for a message.
+type clientStream struct {
+	conn *nats.Conn
+	opts *options
+	spec connect.Spec
+	info *connect.CallInfo // from connect.CallInfoForClientContext, may be nil
+
+	streamID  string
+	subject   string
+	reqInbox  string
+	respInbox string
+
+	codec        connect.Codec
+	compressor   connect.Compressor
+	decompressor connect.Compressor
+
+	requestCoding  string
+	responseCoding string
+
+	sub    *nats.Subscription
+	frames chan *nats.Msg
+
+	// subGone is closed when the response inbox subscription disappears, which
+	// is how a closed NATS connection reaches the stream. The subscription
+	// close handler cannot unsubscribe (it runs with the connection lock held),
+	// so the reader wakes on this channel and releases everything itself.
+	subGone     chan struct{}
+	subGoneOnce sync.Once
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu   sync.Mutex
+	cond *sync.Cond
+
+	// Request direction.
+	opened     bool
+	sendClosed bool
+	cancelSent bool
+	closed     bool
+
+	// Response direction. terminal is sticky; terminalErr is nil only for a
+	// clean end. peerEnded records that the server sent end (as opposed to a
+	// local abort), so no cancel frame may follow.
+	ready       bool
+	terminal    bool
+	terminalErr error
+	peerEnded   bool
+
+	outbox []outboundFrame
+
+	pending         []streamMessage
+	cardinalityDone bool
+
+	send    sendWindow
+	sendSeq int64
+	recv    recvWindow
+	seq     seqGate
+
+	settled         chan struct{}
+	settledOnce     sync.Once
+	finished        chan struct{}
+	finishOnce      sync.Once
+	cleanupOnce     sync.Once
+	openingStopOnce sync.Once
+}
+
+// newClientStream builds the stream and subscribes to its response inbox. The
+// subscription is flushed before returning, so publishing open afterwards
+// cannot race a fast server.
+func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*clientStream, error) {
+	subject, err := subjectForProcedure(t.opts.subjectPrefix, spec.Procedure)
+	if err != nil {
+		return nil, err
+	}
+	streamID := nuid.Next()
+	base := t.opts.inboxPrefix + "." + nuid.Next() + "." + streamID
+	stream := &clientStream{
+		conn:           t.conn,
+		opts:           t.opts,
+		spec:           spec,
+		streamID:       streamID,
+		subject:        subject,
+		reqInbox:       base + "." + inboxRequestSuffix,
+		respInbox:      base + "." + inboxResponseSuffix,
+		codec:          t.opts.codec(t.opts.sendCodec),
+		compressor:     t.opts.compressor(t.opts.sendCompression),
+		requestCoding:  t.opts.sendCompression,
+		responseCoding: encodingIdentity,
+		recv:           recvWindow{limit: t.opts.window},
+		seq:            newSeqGate(1),
+		settled:        make(chan struct{}),
+		finished:       make(chan struct{}),
+		subGone:        make(chan struct{}),
+	}
+	stream.cond = sync.NewCond(&stream.mu)
+	if info, ok := connect.CallInfoForClientContext(ctx); ok && info != nil {
+		info.Spec = spec
+		info.Protocol = protocolName
+		info.Codec = t.opts.sendCodec
+		info.RequestEncoding = t.opts.sendCompression
+		info.ResponseEncoding = encodingIdentity
+		info.TransportInfo = &ClientInfo{
+			StreamID:        streamID,
+			RequestSubject:  stream.reqInbox,
+			ResponseSubject: stream.respInbox,
+			ServerURL:       t.conn.ConnectedUrlRedacted(),
+		}
+		stream.info = info
+	}
+	if err := stream.subscribe(ctx); err != nil {
+		return nil, err
+	}
+	go stream.watchContext()
+	go stream.readLoop()
+	return stream, nil
+}
+
+// subscribe creates the response inbox subscription before the first frame can
+// be published.
+func (s *clientStream) subscribe(ctx context.Context) error {
+	s.ctx, s.cancel = context.WithCancel(ctx)
+	capacity := s.opts.window + controlSlack
+	if s.opts.window == 0 {
+		capacity = s.opts.readBuffer
+	}
+	frames := make(chan *nats.Msg, capacity)
+	sub, err := s.conn.ChanSubscribe(s.respInbox, frames)
+	if err != nil {
+		s.cancel()
+		return errorf(connect.CodeUnavailable, "subscribe response inbox: %v", err).WithCause(err)
+	}
+	// A closed NATS connection never closes the channel of a ChanSubscribe, so
+	// the subscription itself has to report the end of the stream. Register
+	// before the flush so the connection cannot close unnoticed.
+	sub.SetClosedHandler(func(string) { s.onSubscriptionClosed() })
+	flushCtx, flushCancel := context.WithTimeout(s.ctx, mountFlushTimeout)
+	flushErr := s.conn.FlushWithContext(flushCtx)
+	flushCancel()
+	if flushErr != nil {
+		_ = sub.Unsubscribe()
+		s.cancel()
+		return errorf(connect.CodeUnavailable, "flush response inbox subscription: %v", flushErr).WithCause(flushErr)
+	}
+	s.sub = sub
+	s.frames = frames
+	return nil
+}
+
+// onSubscriptionClosed records that the response inbox is gone: the NATS
+// connection closed, or the stream unsubscribed. The handler runs on the
+// connection's close path while the connection lock is held, so it must not
+// take any lock that a publisher may hold: Send holds s.mu across
+// conn.PublishMsg, which needs that same connection lock. It therefore only
+// signals the reader, which records the failure and releases the stream.
+func (s *clientStream) onSubscriptionClosed() {
+	s.subGoneOnce.Do(func() { close(s.subGone) })
+}
+
+// SendHeaders publishes the open frame without a message. The first Send or
+// Receive does this implicitly; it is idempotent.
+func (s *clientStream) SendHeaders() error {
+	return s.ensureOpen()
+}
+
+// Send publishes msg as the next request message.
+//
+// The first Send embeds the message in the open frame and returns without
+// waiting for ready. Later Sends block until the server has answered ready and
+// until its window has room. It returns io.EOF once the server has ended the
+// RPC; the caller must call Receive to obtain the server's result or error.
+func (s *clientStream) Send(msg any) error {
+	// Check before encoding so a stream that is already finished rejects the
+	// call without paying for a marshal.
+	s.mu.Lock()
+	if s.terminal || s.sendClosed {
+		err := s.writeBlockerLocked()
+		s.mu.Unlock()
+		return err
+	}
+	s.mu.Unlock()
+
+	payload, stats, err := s.encode(msg)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.opened {
+		if s.terminal {
+			return s.terminalIOErrorLocked()
+		}
+		if err := s.publishOpenLocked(true, payload, stats.CompressedSize > 0); err != nil {
+			return err
+		}
+		s.recordSendLocked(stats)
+		return nil
+	}
+	for {
+		if err := s.writeBlockerLocked(); err != nil {
+			return err
+		}
+		if s.ready && s.send.canSend() {
+			break
+		}
+		s.cond.Wait()
+	}
+	frame := newFrame(frameMsg)
+	s.sendSeq++
+	setHeaderInt(frame.header, headerSeq, s.sendSeq)
+	s.send.recordSent()
+	if stats.CompressedSize > 0 {
+		setHeaderBool(frame.header, headerCompressed, true)
+	}
+	if err := s.publishLocked(frame, payload); err != nil {
+		return err
+	}
+	s.recordSendLocked(stats)
+	return nil
+}
+
+// CloseSend closes the request direction. It is idempotent and returns before
+// the frame is published if ready has not arrived yet: close-send must not
+// reach the request inbox before the server subscribes to it.
+func (s *clientStream) CloseSend() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sendClosed {
+		return nil
+	}
+	if s.terminal {
+		s.sendClosed = true
+		return nil
+	}
+	if !s.opened {
+		if err := s.publishOpenLocked(false, nil, false); err != nil {
+			return err
+		}
+	}
+	s.sendClosed = true
+	frame := newFrame(frameCloseSend)
+	if s.ready {
+		return s.publishLocked(frame, nil)
+	}
+	s.outbox = append(s.outbox, outboundFrame{frame: frame})
+	return nil
+}
+
+// Receive reads the next response message into msg.
+//
+// For unary and client-streaming RPCs it also enforces the response
+// cardinality, exactly as connecthttp does: zero messages report
+// CodeUnimplemented, and a second message reports CodeUnimplemented. It
+// returns io.EOF after a clean end of the response direction, and the terminal
+// error is sticky.
+func (s *clientStream) Receive(msg any) error {
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+	if s.spec.StreamType == connect.StreamTypeUnary || s.spec.StreamType == connect.StreamTypeClient {
+		return s.receiveSingle(msg)
+	}
+	return s.receiveOne(msg)
+}
+
+// Close abandons the RPC. It is idempotent, may run concurrently with Receive,
+// and publishes cancel when the server has already answered ready. After a
+// server end it only releases local resources. Closing before ready follows the
+// opening grace period of protocol.md §10.5 and returns without waiting for it.
+func (s *clientStream) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	if !s.terminal {
+		s.terminal = true
+		if ctxErr := s.ctx.Err(); ctxErr != nil {
+			s.terminalErr = contextError(ctxErr)
+		} else {
+			s.terminalErr = contextError(context.Canceled)
+		}
+		s.pending = nil
+	}
+	opened, ready, peerEnded := s.opened, s.ready, s.peerEnded
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	if opened && !ready {
+		s.stopInOpening()
+		return nil
+	}
+	if opened && !peerEnded {
+		s.publishCancel()
+	}
+	s.cleanup()
+	return nil
+}
+
+// ensureOpen publishes the open frame without a message if it has not been
+// published yet.
+func (s *clientStream) ensureOpen() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.opened {
+		return nil
+	}
+	if s.terminal {
+		return s.terminalIOErrorLocked()
+	}
+	return s.publishOpenLocked(false, nil, false)
+}
+
+// receiveSingle applies the exactly-one-response rule of unary and
+// client-streaming RPCs.
+func (s *clientStream) receiveSingle(msg any) error {
+	s.mu.Lock()
+	if s.cardinalityDone {
+		s.mu.Unlock()
+		return io.EOF
+	}
+	s.cardinalityDone = true
+	s.mu.Unlock()
+
+	err := s.receiveOne(msg)
+	switch {
+	case err == nil:
+		if drainErr := s.receiveOne(msg); drainErr == nil {
+			err = errorf(connect.CodeUnimplemented, "unary stream has multiple messages")
+			s.abort(err)
+			return err
+		} else if !errors.Is(drainErr, io.EOF) {
+			return drainErr
+		}
+	case errors.Is(err, io.EOF):
+		return errorf(connect.CodeUnimplemented, "unary stream has zero messages")
+	}
+	return err
+}
+
+// receiveOne returns one queued message, blocking until one arrives or the
+// response direction ends.
+func (s *clientStream) receiveOne(msg any) error {
+	s.mu.Lock()
+	for {
+		if len(s.pending) > 0 {
+			message := s.pending[0]
+			s.pending[0] = streamMessage{}
+			s.pending = s.pending[1:]
+			s.recv.dequeue()
+			credit, due := s.recv.creditDue()
+			if due {
+				s.recv.markCredited(credit)
+			}
+			s.mu.Unlock()
+			if due {
+				s.sendCredit(credit)
+			}
+			decoded, err := s.decodeMessage(message)
+			if err != nil {
+				s.abort(err)
+				return err
+			}
+			if err := s.unmarshalMessage(decoded, msg); err != nil {
+				s.abort(err)
+				return err
+			}
+			return nil
+		}
+		if s.terminal {
+			err := s.terminalErr
+			s.mu.Unlock()
+			s.cleanup()
+			if err == nil {
+				return io.EOF
+			}
+			return err
+		}
+		if err := s.ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return contextError(err)
+		}
+		s.cond.Wait()
+	}
+}
+
+// writeBlockerLocked reports why a Send cannot proceed yet, or nil. The caller
+// must hold mu.
+func (s *clientStream) writeBlockerLocked() error {
+	if s.terminal {
+		if s.peerEnded {
+			return io.EOF
+		}
+		return s.terminalIOErrorLocked()
+	}
+	if s.sendClosed {
+		return io.EOF
+	}
+	if err := s.ctx.Err(); err != nil {
+		return contextError(err)
+	}
+	return nil
+}
+
+// terminalIOErrorLocked returns the sticky terminal error, or io.EOF for a
+// clean end. The caller must hold mu.
+func (s *clientStream) terminalIOErrorLocked() error {
+	if s.terminalErr != nil {
+		return s.terminalErr
+	}
+	return io.EOF
+}
+
+// publishOpenLocked publishes the session's first frame. The caller must hold
+// mu and have checked that open has not been published yet.
+func (s *clientStream) publishOpenLocked(hasMessage bool, payload []byte, compressed bool) error {
+	frame := newFrame(frameOpen)
+	setHeaderInt(frame.header, headerProtocolVersion, protocolVersion)
+	setHeader(frame.header, headerStream, s.streamID)
+	setHeader(frame.header, headerProcedure, s.spec.Procedure)
+	setHeader(frame.header, headerStreamType, streamTypeToken(s.spec.StreamType))
+	setHeader(frame.header, headerCodec, s.opts.sendCodec)
+	setHeader(frame.header, headerContentEncoding, s.requestCoding)
+	setHeader(frame.header, headerRequestSubject, s.reqInbox)
+	setHeaderInt(frame.header, headerWindow, int64(s.recv.limit))
+	setHeaderBool(frame.header, headerHasMessage, hasMessage)
+	setHeaderBool(frame.header, headerCompressed, compressed)
+	if encodings := s.opts.compressionNames(); len(encodings) > 0 {
+		setHeaderList(frame.header, headerAcceptEncoding, encodings)
+	}
+	if deadline, ok := s.ctx.Deadline(); ok {
+		millis := int64(time.Until(deadline) / time.Millisecond)
+		if millis < 1 {
+			// Zero means "no deadline" on the wire, so a deadline that has
+			// already passed still travels as the shortest positive budget.
+			millis = 1
+		}
+		setHeaderInt(frame.header, headerTimeoutMs, millis)
+	}
+	if s.info != nil {
+		if err := encodeMetadata(s.info.RequestHeader(), headerRequestPrefix, frame.header); err != nil {
+			return errorf(connect.CodeInternal, "%v", err)
+		}
+	}
+	if err := s.publishRawLocked(s.subject, s.respInbox, frame, payload); err != nil {
+		return err
+	}
+	s.opened = true
+	if hasMessage {
+		s.send.recordSent()
+	}
+	return nil
+}
+
+// publishLocked publishes a frame and piggybacks the receive credit that has
+// not been advertised yet. The caller must hold mu.
+func (s *clientStream) publishLocked(frame *frame, payload []byte) error {
+	if s.recv.dequeued > s.recv.lastCredited {
+		setHeaderInt(frame.header, headerConsumed, s.recv.dequeued)
+		s.recv.markCredited(s.recv.dequeued)
+	}
+	return s.publishRawLocked(s.reqInbox, "", frame, payload)
+}
+
+// publishRawLocked publishes a frame exactly as built and maps NATS failures.
+// The caller must hold mu.
+func (s *clientStream) publishRawLocked(subject, reply string, frame *frame, payload []byte) error {
+	err := s.conn.PublishMsg(&nats.Msg{
+		Subject: subject,
+		Reply:   reply,
+		Header:  nats.Header(frame.header),
+		Data:    payload,
+	})
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, nats.ErrMaxPayload):
+		return errorf(connect.CodeResourceExhausted, "frame exceeds the NATS maximum payload").WithCause(err)
+	case errors.Is(err, nats.ErrHeadersNotSupported):
+		return errorf(connect.CodeUnimplemented, "the NATS server does not support headers").WithCause(err)
+	case errors.Is(err, nats.ErrConnectionClosed), errors.Is(err, nats.ErrConnectionDraining):
+		return errorf(connect.CodeUnavailable, "NATS connection closed").WithCause(err)
+	default:
+		return errorf(connect.CodeUnavailable, "publish frame: %v", err).WithCause(err)
+	}
+}
+
+// publishCancel tells the server to abandon the call. It is best effort and
+// runs at most once; after end no cancel may be sent (protocol.md §4.1).
+func (s *clientStream) publishCancel() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancelSent || s.peerEnded || !s.opened || !s.ready {
+		return
+	}
+	s.cancelSent = true
+	_ = s.publishRawLocked(s.reqInbox, "", newFrame(frameCancel), nil)
+}
+
+// sendCredit publishes a stand-alone credit frame or queues it until ready.
+func (s *clientStream) sendCredit(consumed int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.terminal || s.peerEnded || !s.opened {
+		return
+	}
+	frame := newFrame(frameCredit)
+	setHeaderInt(frame.header, headerConsumed, consumed)
+	if s.ready {
+		_ = s.publishRawLocked(s.reqInbox, "", frame, nil)
+		return
+	}
+	s.outbox = append(s.outbox, outboundFrame{frame: frame})
+}
+
+// readLoop consumes the response inbox until the stream terminates. When the
+// subscription itself goes away, the reader is the one that releases the
+// stream: the close handler must not touch NATS.
+//
+// Every exit settles the handshake: no ready can arrive once the reader has
+// stopped, so a pending opening-cancel grace period must not wait it out.
+func (s *clientStream) readLoop() {
+	defer s.settle()
+	for {
+		select {
+		case <-s.finished:
+			return
+		case <-s.subGone:
+			s.abort(errorf(connect.CodeUnavailable, "NATS connection closed"))
+			return
+		case msg, ok := <-s.frames:
+			if !ok {
+				s.cleanup()
+				return
+			}
+			if !s.handleInbound(msg) {
+				return
+			}
+		}
+	}
+}
+
+// handleInbound processes one frame from the response inbox and reports whether
+// the reader should keep going.
+func (s *clientStream) handleInbound(msg *nats.Msg) bool {
+	if s.sub != nil {
+		if dropped, err := s.sub.Dropped(); err == nil && dropped > 0 {
+			s.abort(errorf(connect.CodeDataLoss, "NATS subscription dropped %d messages", dropped))
+			return false
+		}
+	}
+	// A NATS status message has a Status header instead of Connect-Frame. It
+	// is how a publish with no subscribers reports itself, so it means
+	// Unavailable, never Internal (protocol.md §3.1).
+	if status := msg.Header.Get(natsStatusHeader); status != "" {
+		if _, isFrame := msg.Header[headerFrame]; !isFrame {
+			description := msg.Header.Get(natsDescriptionHeader)
+			s.abort(errorf(connect.CodeUnavailable, "NATS status %s: %s", status, description))
+			return false
+		}
+	}
+	frame, err := parseFrame(msg.Header, msg.Data)
+	if err != nil {
+		s.abort(err)
+		return false
+	}
+	switch frame.kind {
+	case frameReady:
+		return s.handleReady(frame)
+	case frameHeaders:
+		return s.handleHeaders(frame)
+	case frameMsg:
+		return s.handleMsg(frame)
+	case frameCredit:
+		return s.handleCredit(frame)
+	case framePing:
+		// Receiving any frame proves the server is alive; M6 adds the timer.
+		return true
+	case frameEnd:
+		return s.handleEnd(frame)
+	default:
+		s.abort(errorf(connect.CodeInternal, "unexpected %s frame on the response inbox", frame.kind))
+		return false
+	}
+}
+
+// handleReady processes the server's handshake frame and releases the queued
+// close-send, credit, and ping frames.
+func (s *clientStream) handleReady(frame *frame) bool {
+	ready, err := validateReady(frame)
+	if err != nil {
+		s.abort(err)
+		return false
+	}
+	// One codec per stream: the server must echo the codec the client opened
+	// with. Anything else would make the two directions disagree.
+	if ready.codec != s.opts.sendCodec {
+		s.abort(errorf(
+			connect.CodeInternal,
+			"server selected codec %q, want %q",
+			ready.codec,
+			s.opts.sendCodec,
+		))
+		return false
+	}
+	if ready.contentCoding != encodingIdentity && s.opts.compressor(ready.contentCoding) == nil {
+		s.abort(errorf(
+			connect.CodeUnimplemented,
+			"server selected unknown response encoding %q",
+			ready.contentCoding,
+		))
+		return false
+	}
+
+	s.mu.Lock()
+	if s.ready {
+		s.mu.Unlock()
+		s.abort(errorf(connect.CodeInternal, "duplicate ready frame"))
+		return false
+	}
+	s.ready = true
+	s.responseCoding = ready.contentCoding
+	s.decompressor = s.opts.compressor(ready.contentCoding)
+	s.send.limit = ready.window
+	if s.info != nil {
+		s.info.Codec = ready.codec
+		s.info.ResponseEncoding = ready.contentCoding
+		for key, values := range ready.responseHeader.All() {
+			s.info.ResponseHeader().SetValues(key, append([]string(nil), values...))
+		}
+	}
+	canceled := s.terminal
+	var flushErr error
+	if !canceled {
+		flushErr = s.flushOutboxLocked()
+	}
+	s.cond.Broadcast()
+	s.mu.Unlock()
+
+	// The context ended while open was in flight. The server is listening now,
+	// so tell it to stop instead of waiting for the keepalive timeout.
+	s.settle()
+	if canceled {
+		s.publishCancel()
+		s.cleanup()
+		return false
+	}
+	if flushErr != nil {
+		s.abort(flushErr)
+		return false
+	}
+	return true
+}
+
+// flushOutboxLocked publishes the frames that were queued while waiting for
+// ready, in order. The caller must hold mu.
+func (s *clientStream) flushOutboxLocked() error {
+	outbox := s.outbox
+	s.outbox = nil
+	for _, outbound := range outbox {
+		if err := s.publishLocked(outbound.frame, outbound.payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// handleHeaders copies a stand-alone response header frame into CallInfo.
+func (s *clientStream) handleHeaders(frame *frame) bool {
+	s.mu.Lock()
+	ready := s.ready
+	s.mu.Unlock()
+	if !ready {
+		s.abort(errorf(connect.CodeInternal, "frame headers before ready"))
+		return false
+	}
+	if s.info != nil {
+		if err := decodeMetadata(frame.header, headerResponsePrefix, headerRequestPrefix, s.info.ResponseHeader()); err != nil {
+			s.abort(err)
+			return false
+		}
+	}
+	return true
+}
+
+// handleMsg queues one response message. Decompression and unmarshaling are
+// deferred to Receive.
+func (s *clientStream) handleMsg(frame *frame) bool {
+	seq, err := validateMsg(frame)
+	if err != nil {
+		s.abort(err)
+		return false
+	}
+	s.mu.Lock()
+	if s.terminal {
+		s.mu.Unlock()
+		return false
+	}
+	if !s.ready {
+		s.mu.Unlock()
+		s.abort(errorf(connect.CodeInternal, "frame msg before ready"))
+		return false
+	}
+	compressed, err := frame.isCompressed(s.responseCoding)
+	if err != nil {
+		s.mu.Unlock()
+		s.abort(err)
+		return false
+	}
+	// Response metadata may ride on any frame, including the first msg when
+	// the server never sent a separate headers frame.
+	if s.info != nil {
+		if err := decodeMetadata(frame.header, headerResponsePrefix, headerRequestPrefix, s.info.ResponseHeader()); err != nil {
+			s.mu.Unlock()
+			s.abort(err)
+			return false
+		}
+	}
+	if err := s.seq.check(seq); err != nil {
+		s.mu.Unlock()
+		s.abort(err)
+		return false
+	}
+	if err := s.recv.accept(); err != nil {
+		s.mu.Unlock()
+		s.abort(err)
+		return false
+	}
+	s.pending = append(s.pending, streamMessage{raw: frame.payload, compressed: compressed})
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	return true
+}
+
+// handleCredit merges the server's cumulative consumption and wakes a blocked
+// Send.
+func (s *clientStream) handleCredit(frame *frame) bool {
+	consumed, ok, err := consumedOf(frame)
+	if err != nil {
+		s.abort(err)
+		return false
+	}
+	if !ok {
+		s.abort(errorf(connect.CodeInternal, "frame credit: missing %s header", headerConsumed))
+		return false
+	}
+	s.mu.Lock()
+	if s.send.recordConsumed(consumed) {
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+	return true
+}
+
+// handleEnd records the terminal error and trailer. An end may arrive before
+// ready, which is an early termination (protocol.md §4.1 rule 7).
+func (s *clientStream) handleEnd(frame *frame) bool {
+	endErr, trailer, err := decodeEndStream(frame.payload)
+	if err != nil {
+		s.abort(err)
+		return false
+	}
+	s.mu.Lock()
+	if s.terminal {
+		s.mu.Unlock()
+		return false
+	}
+	s.terminal = true
+	if endErr != nil {
+		// Keep a typed nil out of the error interface: a clean end must read
+		// back as io.EOF, not as a non-nil error holding a nil pointer.
+		s.terminalErr = endErr
+	}
+	s.peerEnded = true
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	if s.info != nil && trailer != nil {
+		for key, values := range trailer.All() {
+			s.info.ResponseTrailer().SetValues(key, append([]string(nil), values...))
+		}
+	}
+	// The response direction is finished; pending messages stay in memory for
+	// Receive to drain (protocol.md §5.5).
+	s.stopReader()
+	return false
+}
+
+// abort stops the stream because of a local failure and discards messages that
+// have not been delivered yet.
+func (s *clientStream) abort(err error) {
+	final := contextError(err)
+	s.mu.Lock()
+	if s.terminal {
+		s.mu.Unlock()
+		return
+	}
+	s.terminal = true
+	s.terminalErr = final
+	s.pending = nil
+	ready := s.ready
+	opened := s.opened
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	if opened && ready {
+		s.publishCancel()
+	}
+	s.cleanup()
+}
+
+// watchContext wakes blocked calls when the RPC context ends.
+func (s *clientStream) watchContext() {
+	select {
+	case <-s.ctx.Done():
+	case <-s.finished:
+		return
+	}
+	s.onContextDone()
+}
+
+// onContextDone stops the stream and, when needed, sends cancel.
+func (s *clientStream) onContextDone() {
+	ctxErr := s.ctx.Err()
+	s.mu.Lock()
+	if s.terminal {
+		s.mu.Unlock()
+		return
+	}
+	s.terminal = true
+	s.terminalErr = contextError(ctxErr)
+	s.pending = nil
+	opened, ready := s.opened, s.ready
+	s.cond.Broadcast()
+	s.mu.Unlock()
+
+	if opened && !ready {
+		// The handshake is still open, so there is nothing to cancel yet. Keep
+		// the response inbox for the grace period instead of leaving the
+		// handler to run until its keepalive timeout.
+		s.stopInOpening()
+		return
+	}
+	if opened {
+		s.publishCancel()
+	}
+	s.cleanup()
+}
+
+// stopInOpening handles a local termination that happens before the server has
+// answered ready. protocol.md §10.5 requires the client to stay subscribed for
+// a short grace period: a ready that is already in flight can then still be
+// answered with cancel, and the handler stops immediately instead of waiting
+// for its keepalive timeout. The grace runs in the background so neither Close
+// nor the context watcher blocks on it.
+func (s *clientStream) stopInOpening() {
+	s.openingStopOnce.Do(func() {
+		go func() {
+			timer := time.NewTimer(s.openingGracePeriod())
+			defer timer.Stop()
+			select {
+			case <-s.settled:
+			case <-timer.C:
+			}
+			// publishCancel is a no-op unless ready arrived and no end did.
+			s.publishCancel()
+			s.cleanup()
+		}()
+	})
+}
+
+// openingGracePeriod returns how long a cancel during the opening handshake
+// stays subscribed: min(keepalive interval, 5s).
+func (s *clientStream) openingGracePeriod() time.Duration {
+	grace := s.opts.keepaliveInterval
+	if grace <= 0 || grace > maxOpeningGracePeriod {
+		grace = maxOpeningGracePeriod
+	}
+	return grace
+}
+
+// settle closes the channel that marks ready or the end of the handshake.
+func (s *clientStream) settle() {
+	s.settledOnce.Do(func() { close(s.settled) })
+}
+
+// stopReader releases the response inbox subscription. It does not cancel the
+// stream context, which Receive still needs while it drains pending messages.
+func (s *clientStream) stopReader() {
+	s.finishOnce.Do(func() {
+		if s.sub != nil {
+			_ = s.sub.Unsubscribe()
+		}
+		s.settle()
+		close(s.finished)
+	})
+}
+
+// cleanup releases every local resource exactly once.
+func (s *clientStream) cleanup() {
+	s.cleanupOnce.Do(func() {
+		s.cancel()
+		s.stopReader()
+	})
+}
+
+// recordSendLocked records byte counts for the most recent Send.
+func (s *clientStream) recordSendLocked(stats connect.MessageStats) {
+	if s.info != nil {
+		s.info.SendStats = stats
+	}
+}
+
+// encode marshals and optionally compresses one request message.
+func (s *clientStream) encode(msg any) ([]byte, connect.MessageStats, error) {
+	return encodeMessage(
+		s.ctx,
+		s.codec,
+		s.compressor,
+		s.opts.compressMinBytes,
+		s.opts.sendMaxBytes,
+		msg,
+	)
+}
+
+// decodeMessage decompresses and size-checks one response message.
+func (s *clientStream) decodeMessage(message streamMessage) (streamMessage, error) {
+	return decompressMessage(message, s.decompressor, s.responseCoding, s.opts.readMaxBytes)
+}
+
+// unmarshalMessage decodes one response message and records its size.
+func (s *clientStream) unmarshalMessage(message streamMessage, msg any) error {
+	if err := s.codec.UnmarshalRead(s.ctx, bytes.NewReader(message.data), msg); err != nil {
+		return errorf(connect.CodeInvalidArgument, "unmarshal message: %v", err).WithCause(err)
+	}
+	if s.info != nil {
+		s.info.ReceiveStats = connect.MessageStats{
+			Size:           message.size,
+			CompressedSize: message.compressedSize,
+		}
+	}
+	return nil
+}

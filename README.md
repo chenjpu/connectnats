@@ -4,7 +4,7 @@
 
 > **状态：实现中（协议 Draft v0.2）**
 >
-> 已完成 M0（工程基线）、M1（wire 层：帧编解码、header 与元数据映射、subject 映射、end-stream message、压缩协商、序号/窗口/credit 的纯逻辑，含 fuzz 与基准）与 M2（服务端骨架：`Mount`、按服务的 queue group 订阅、`open` 校验与派发、一元流的 `ServerStream`、并发信号量、panic 隔离、优雅退出）。客户端传输层尚未开始，详见 [docs/development-plan.md](docs/development-plan.md)。
+> 已完成 M0（工程基线）、M1（wire 层：帧编解码、header 与元数据映射、subject 映射、end-stream message、压缩协商、序号/窗口/credit 的纯逻辑，含 fuzz 与基准）、M2（服务端骨架：`Mount`、按服务的 queue group 订阅、`open` 校验与派发、一元流的 `ServerStream`、并发信号量、panic 隔离、优雅退出）与 M3（客户端传输层：`Transport`/`NewClientStream`、后台 reader、`ready` 握手与出站排队、503 状态消息、`opening` 取消宽限期，一元 RPC 端到端可用）。服务端流、客户端流与双向流见 [docs/development-plan.md](docs/development-plan.md)。
 
 ## 为什么
 
@@ -41,7 +41,7 @@ import (
 
 // 客户端
 conn, err := nats.Connect(nats.DefaultURL)
-transport := connectnats.NewTransport(conn)
+transport, err := connectnats.NewTransport(conn)
 client := pingv1connect.NewPingServiceClient(connect.NewClient(transport))
 
 // 服务端
@@ -75,10 +75,24 @@ WithSendStallTimeout(0) // 0 = 关闭
 
 ```
 connectnats-go/
+├── connectnats.go      # Option、默认值与校验
+├── transport.go        # connect.Transport 实现
+├── client_stream.go    # 客户端流：open、reader、Send/Receive/Close
+├── message.go          # 收发消息的编解码与压缩（客户端/服务端共用）
+├── server.go           # Mount、Service、Shutdown
+├── server_dispatch.go  # open 校验、并发信号量、按服务路由
+├── server_stream.go    # 服务端流：ready、Receive/Send、finalize
+├── wire.go             # 帧编解码与校验
+├── header.go           # header 常量、canonicalize、错误构造
+├── metadata.go         # 用户 metadata ↔ Connect-Req-/Connect-Res-
+├── subject.go          # procedure ↔ subject 映射与 inbox 校验
+├── status.go           # end-stream message（error + metadata）
+├── compression.go      # 编码协商
+├── flow.go             # 序号与窗口/credit 的纯逻辑
+├── errors.go           # 错误映射与 scrub
+├── observability.go    # CallInfo 辅助：ServerInfo / ClientInfo
 ├── doc.go
-├── go.mod
-├── README.md
-├── LICENSE
+├── internal/natstest/  # 进程内 NATS 测试辅助
 └── docs/
     ├── design.md             # 总体设计（含双向流）
     ├── protocol.md           # 线协议规范（规范性）
@@ -86,22 +100,7 @@ connectnats-go/
     └── decisions.md          # 设计决策记录
 ```
 
-实现落地后预计新增：
-
-```
-connectnats.go        # NewTransport、Option、共享配置
-transport.go          # 客户端传输生命周期
-client_stream.go      # 客户端流（含 bidi）
-server.go             # Mount、Service、Shutdown
-server_stream.go      # 服务端流
-wire.go               # 帧编解码
-subject.go            # procedure ↔ subject 映射与校验
-status.go             # end-stream message 编解码（error + metadata）
-compression.go        # 编码协商与逐消息压缩标志
-credit.go             # credit 窗口
-keepalive.go          # 共享保活循环
-internal/natstest/    # 进程内 NATS 测试辅助
-```
+尚未落地（计划在后续里程碑新增）：`keepalive.go`（共享保活循环，M6）、`stream_test.go`（流式集成测试，M4/M5）。
 
 ## 非目标（v1）
 
