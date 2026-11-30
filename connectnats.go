@@ -1,0 +1,311 @@
+// Copyright 2026 The Connect Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connectnats
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connectgzip"
+	"connectrpc.com/connect/v2/connectproto"
+)
+
+// Defaults. They mirror connect's HTTP transports wherever the concept is
+// shared, and are documented per option below.
+const (
+	defaultQueueGroup         = "connectnats"
+	defaultWindow             = 16
+	defaultReadBuffer         = 1024
+	defaultCompressMinBytes   = 1024
+	defaultKeepaliveInterval  = 30 * time.Second
+	defaultKeepaliveTimeout   = 90 * time.Second
+	defaultMaxConcurrentCalls = 1024
+
+	// controlSlack is extra subscription capacity reserved for control frames.
+	// The data window bounds msg frames; cancel, ping, credit, and close-send
+	// still have to fit even when the window is full.
+	controlSlack = 8
+)
+
+// Option configures a client transport or a mounted service. Options that only
+// apply to one side are ignored by the other.
+type Option interface {
+	apply(*options)
+}
+
+type optionFunc func(*options)
+
+func (f optionFunc) apply(settings *options) {
+	f(settings)
+}
+
+// options is the resolved configuration shared by both sides.
+type options struct {
+	subjectPrefix     string
+	inboxPrefix       string
+	queueGroup        string
+	codecs            []connect.Codec
+	compressors       []connect.Compressor
+	sendCodec         string
+	sendCompression   string
+	compressMinBytes  int
+	readMaxBytes      int
+	sendMaxBytes      int
+	window            int
+	readBuffer        int
+	keepaliveInterval time.Duration
+	keepaliveTimeout  time.Duration
+	maxConcurrent     int
+	sendStallTimeout  time.Duration
+}
+
+// newOptions applies opts on top of the defaults and validates the result.
+func newOptions(opts []Option) (*options, error) {
+	settings := &options{
+		subjectPrefix:     defaultSubjectPrefix,
+		inboxPrefix:       defaultInboxPrefix,
+		queueGroup:        defaultQueueGroup,
+		codecs:            []connect.Codec{connectproto.NewBinaryCodec(), connectproto.NewJSONCodec()},
+		compressors:       []connect.Compressor{connectgzip.New()},
+		sendCodec:         connect.CodecNameProto,
+		sendCompression:   connect.CompressionNameIdentity,
+		compressMinBytes:  defaultCompressMinBytes,
+		window:            defaultWindow,
+		readBuffer:        defaultReadBuffer,
+		keepaliveInterval: defaultKeepaliveInterval,
+		keepaliveTimeout:  defaultKeepaliveTimeout,
+		maxConcurrent:     defaultMaxConcurrentCalls,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt.apply(settings)
+		}
+	}
+	if err := settings.validate(); err != nil {
+		return nil, err
+	}
+	return settings, nil
+}
+
+func (o *options) validate() error {
+	if err := validateSubjectPrefix(o.subjectPrefix); err != nil {
+		return err
+	}
+	if err := validateSubjectPrefix(o.inboxPrefix); err != nil {
+		return fmt.Errorf("inbox prefix: %w", err)
+	}
+	if o.queueGroup != "" {
+		if err := validateSubjectPrefix(o.queueGroup); err != nil {
+			return fmt.Errorf("queue group: %w", err)
+		}
+	}
+	if len(o.codecs) == 0 {
+		return errors.New("connectnats: at least one codec is required")
+	}
+	if o.codec(o.sendCodec) == nil {
+		return fmt.Errorf("connectnats: send codec %q is not registered", o.sendCodec)
+	}
+	// identity is always available: it means "do not compress" and has no
+	// registered compressor.
+	if o.sendCompression != connect.CompressionNameIdentity && o.compressor(o.sendCompression) == nil {
+		return fmt.Errorf("connectnats: send compression %q is not registered", o.sendCompression)
+	}
+	if o.compressMinBytes < 0 {
+		return errors.New("connectnats: minimum compressible size must not be negative")
+	}
+	if o.window < 0 {
+		return errors.New("connectnats: window must not be negative")
+	}
+	if o.window == 0 && o.readBuffer < 1 {
+		return errors.New("connectnats: read buffer must be positive when the window is unlimited")
+	}
+	if o.readMaxBytes < 0 || o.sendMaxBytes < 0 {
+		return errors.New("connectnats: size limits must not be negative")
+	}
+	if o.keepaliveInterval <= 0 || o.keepaliveTimeout <= 0 {
+		return errors.New("connectnats: keepalive interval and timeout must be positive")
+	}
+	if o.keepaliveTimeout <= o.keepaliveInterval {
+		return errors.New("connectnats: keepalive timeout must exceed the interval")
+	}
+	if o.maxConcurrent < 1 {
+		return errors.New("connectnats: max concurrent calls must be positive")
+	}
+	if o.sendStallTimeout < 0 {
+		return errors.New("connectnats: send stall timeout must not be negative")
+	}
+	return nil
+}
+
+// codec returns the registered codec with the given name, or nil.
+func (o *options) codec(name string) connect.Codec {
+	for _, candidate := range o.codecs {
+		if candidate.Name() == name {
+			return candidate
+		}
+	}
+	return nil
+}
+
+// codecNames returns the registered codec names in registration order.
+func (o *options) codecNames() []string {
+	names := make([]string, 0, len(o.codecs))
+	for _, codec := range o.codecs {
+		names = append(names, codec.Name())
+	}
+	return names
+}
+
+// compressor returns the registered compressor with the given name, or nil.
+// The identity coding has no compressor and is therefore never returned.
+func (o *options) compressor(name string) connect.Compressor {
+	for _, candidate := range o.compressors {
+		if candidate.Name() == name {
+			return candidate
+		}
+	}
+	return nil
+}
+
+// compressionNames returns the registered compression names. identity is
+// implicit and never listed.
+func (o *options) compressionNames() []string {
+	names := make([]string, 0, len(o.compressors))
+	for _, compressor := range o.compressors {
+		names = append(names, compressor.Name())
+	}
+	return names
+}
+
+// openPolicy returns the wire-level validation policy for this configuration.
+func (o *options) openPolicy() openPolicy {
+	return openPolicy{
+		subjectPrefix: o.subjectPrefix,
+		inboxPrefix:   o.inboxPrefix,
+		codecs:        o.codecNames(),
+		encodings:     o.compressionNames(),
+	}
+}
+
+// WithSubjectPrefix sets the root of the open-subject space. Default
+// "connect.rpc".
+func WithSubjectPrefix(prefix string) Option {
+	return optionFunc(func(settings *options) { settings.subjectPrefix = prefix })
+}
+
+// WithInboxPrefix sets the root of the per-RPC inbox space. It must match the
+// prefix the NATS server uses for client inboxes, which is "_INBOX" unless
+// custom_inbox_prefix is configured server-side. Default "_INBOX".
+func WithInboxPrefix(prefix string) Option {
+	return optionFunc(func(settings *options) { settings.inboxPrefix = prefix })
+}
+
+// WithQueueGroup sets the NATS queue group used by mounted services. Instances
+// in the same group share the call load; instances in different groups each
+// receive a copy of every open frame. Default "connectnats".
+func WithQueueGroup(group string) Option {
+	return optionFunc(func(settings *options) { settings.queueGroup = group })
+}
+
+// WithCodecs replaces the supported codecs. The first is preferred when a
+// client does not express a choice. Defaults to protobuf binary and JSON.
+func WithCodecs(codecs ...connect.Codec) Option {
+	return optionFunc(func(settings *options) {
+		settings.codecs = append([]connect.Codec(nil), codecs...)
+	})
+}
+
+// WithCompressors replaces the supported compression algorithms. Compression
+// is disabled when called with no arguments. Default gzip.
+func WithCompressors(compressors ...connect.Compressor) Option {
+	return optionFunc(func(settings *options) {
+		settings.compressors = append([]connect.Compressor(nil), compressors...)
+	})
+}
+
+// WithSendCodec sets the codec used by a client for its first request. The
+// server's codec comes from the wire, so it ignores this option.
+func WithSendCodec(name string) Option {
+	return optionFunc(func(settings *options) { settings.sendCodec = name })
+}
+
+// WithSendCompression sets the compression a client applies to its request
+// payloads. Default "identity"; the response coding follows the request.
+func WithSendCompression(name string) Option {
+	return optionFunc(func(settings *options) { settings.sendCompression = name })
+}
+
+// WithCompressMinBytes sets the smallest payload worth compressing. Payloads
+// below it are sent uncompressed even when an encoding is negotiated, which
+// mirrors connect's compressMinBytes. Default 1024.
+func WithCompressMinBytes(size int) Option {
+	return optionFunc(func(settings *options) { settings.compressMinBytes = size })
+}
+
+// WithReadMaxBytes limits the decompressed size of a received message. Zero
+// means no limit.
+func WithReadMaxBytes(size int) Option {
+	return optionFunc(func(settings *options) { settings.readMaxBytes = size })
+}
+
+// WithSendMaxBytes limits the uncompressed size of a sent message. Zero means
+// no limit.
+func WithSendMaxBytes(size int) Option {
+	return optionFunc(func(settings *options) { settings.sendMaxBytes = size })
+}
+
+// WithWindow sets how many un-consumed messages this side is willing to buffer
+// for one stream. Zero means unlimited and is intended for benchmarks only.
+// Default 16.
+func WithWindow(size int) Option {
+	return optionFunc(func(settings *options) { settings.window = size })
+}
+
+// WithReadBuffer sets the NATS subscription capacity used when the window is
+// unlimited. Ignored otherwise. Default 1024.
+func WithReadBuffer(size int) Option {
+	return optionFunc(func(settings *options) { settings.readBuffer = size })
+}
+
+// WithKeepalive sets how often an idle stream sends a ping and how long it
+// waits before declaring the peer dead. Default 30s/90s.
+//
+// Keepalive frames are not wired up yet (docs/development-plan.md M6); until
+// then only the argument validation and defaults apply.
+func WithKeepalive(interval, timeout time.Duration) Option {
+	return optionFunc(func(settings *options) {
+		settings.keepaliveInterval = interval
+		settings.keepaliveTimeout = timeout
+	})
+}
+
+// WithMaxConcurrentCalls limits how many RPCs one mounted service handles at
+// once. Excess calls fail immediately with CodeResourceExhausted rather than
+// queueing. Default 1024.
+func WithMaxConcurrentCalls(limit int) Option {
+	return optionFunc(func(settings *options) { settings.maxConcurrent = limit })
+}
+
+// WithSendStallTimeout bounds how long a Send may wait for the peer's credit
+// before failing with CodeDeadlineExceeded. Zero, the default, waits until the
+// stream ends.
+//
+// Stalls cannot happen until streaming writes are exercised (the unary path
+// never fills the window), so this is only argument-validated for now.
+func WithSendStallTimeout(timeout time.Duration) Option {
+	return optionFunc(func(settings *options) { settings.sendStallTimeout = timeout })
+}

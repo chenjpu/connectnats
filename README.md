@@ -4,7 +4,7 @@
 
 > **状态：实现中（协议 Draft v0.2）**
 >
-> 已完成 M0（工程基线）与 M1（wire 层：帧编解码、header 与元数据映射、subject 映射、end-stream message、压缩协商、序号/窗口/credit 的纯逻辑，含 fuzz 与基准）。服务端与客户端传输层尚在开发中，详见 [docs/development-plan.md](docs/development-plan.md)。
+> 已完成 M0（工程基线）、M1（wire 层：帧编解码、header 与元数据映射、subject 映射、end-stream message、压缩协商、序号/窗口/credit 的纯逻辑，含 fuzz 与基准）与 M2（服务端骨架：`Mount`、按服务的 queue group 订阅、`open` 校验与派发、一元流的 `ServerStream`、并发信号量、panic 隔离、优雅退出）。客户端传输层尚未开始，详见 [docs/development-plan.md](docs/development-plan.md)。
 
 ## 为什么
 

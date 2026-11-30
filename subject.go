@@ -94,6 +94,18 @@ func serviceSubject(prefix, service string) string {
 	return prefix + "." + service + ".>"
 }
 
+// queueGroupFor returns the queue group used for one service. Suffixing the
+// configured group with the service name keeps load balancing inside a service
+// while preventing two services whose subjects overlap from stealing each
+// other's calls: NATS delivers a message to at most one member of each queue
+// group that matches it.
+func queueGroupFor(base, service string) string {
+	if base == "" {
+		return ""
+	}
+	return base + "-" + service
+}
+
 // validateSubjectPrefix reports whether prefix can root the subject space: it
 // must be non-empty, must not contain wildcards or whitespace, and must not
 // contain empty tokens.

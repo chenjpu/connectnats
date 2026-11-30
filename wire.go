@@ -131,6 +131,8 @@ type openRequest struct {
 	window         int
 	hasMessage     bool
 	compressed     bool
+	payload        []byte // the message embedded in the open frame, if any
+	requestInbox   string
 	requestHeader  *connect.Header
 }
 
@@ -336,6 +338,8 @@ func (p openPolicy) validateOpen(f *frame, service, subject, reply string) (*ope
 		window:         int(window),
 		hasMessage:     hasMessage,
 		compressed:     compressed,
+		payload:        f.payload,
+		requestInbox:   reqInbox,
 		requestHeader:  requestHeader,
 	}, nil
 }

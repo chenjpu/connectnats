@@ -424,6 +424,7 @@ func (s *Service) Shutdown(ctx context.Context) error
 
 - 遍历 `server.Specs()`，按“服务子树”分组；
 - 每个服务一个 `QueueSubscribe(serviceSubject, queueGroup, callback)`；
+- **队列组名按服务加后缀**（`<queueGroup>-<service>`）：NATS 对一条消息只投递给「每个匹配的队列组」中的一个成员，如果两个服务的 subject 子树重叠（如 `acme.ping.>` 与 `acme.ping.v1.>`）而共用同一个队列组，消息会被其中一个订阅抢走，另一个服务即使才是真正的属主也收不到。按服务后缀后，每个重叠服务各收到一份副本，非属主静默丢弃（见 §6.2 第 1 步），既保留同一服务内的负载均衡，又不会互相抢消息；
 - 进程内维护 `map[fullSubject]connect.Spec`；
 - 未知方法：直接交给 `Server.Call`。core 会以 `Spec{Procedure, StreamType: StreamTypeBidi}` 调用 unknown handler（`connect.go:357`），这个 `Spec` 无法被传输层覆盖；因此需要「按客户端声明决定请求方向何时结束」的是**传输层自己的 reader**（见 §6.3），而不是 unknown handler 拿到的 `Spec`；
 - `Mount` 是同步安装：任一订阅失败立即返回错误；`Server.Register` 之后不得再变更注册表。
@@ -456,7 +457,7 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 - `ping` → 刷新 `lastSeen`；
 - `cancel` → 取消 handler ctx；
 - `close-send` → 标记 rxEOF；
-- `msg` → 入队；若该 RPC 是 **single-request**（注册表为 `unary`/`server`，或未知方法时客户端声明为 `unary`/`server`）且这是第 1 条，则同时标记 rxEOF，随后的 `close-send` 被忽略；若在 rxEOF 之后仍收到 `msg`，判 `Internal`；
+- `msg` → 入队；若该 RPC 是 **single-request**（注册表为 `unary`/`server`，或未知方法时客户端声明为 `unary`/`server`）且这是第 1 条，则同时标记 rxEOF，随后的 `close-send` 被忽略；若在 rxEOF 之后仍收到 `msg`，single-request 判 `Unimplemented`（`"unary request has multiple messages"`，与 `connecthttp` 的基数校验用词一致），多请求 RPC 在 `close-send` 之后收到 `msg` 判 `Internal`；
 - 序号缺口 / `sub.Dropped() > 0` → `finalize(DataLoss)`。
 
 > 把 cardinality 判断放在 reader 而不是 `Receive` 里，是因为 handler 可能一次都不调用 `Receive`（服务端流、bidi 的纯发送场景）。`connecthttp` 的 `singleRequest` 同样是 transport 侧的控制位（`connecthttp/server_stream.go:122`）。
@@ -467,7 +468,7 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 
 1. 若已被取消（收到 `cancel`、ctx 到期、keepalive 判定对端死亡）：不发 `end`；
 2. 否则 `scrubHandlerError(err)`，与 `CallInfo.ResponseTrailer()` 一起序列化为 end-stream message；
-3. 先 flush 响应头（若还没发过）；
+3. 若尚未发送过响应头且 `CallInfo.ResponseHeader()` 非空，先发一条 `headers` 帧（`end` 只承载 trailer）；
 4. 发布 `end`（payload 里带 `error` 与 `metadata`）；
 5. 退订 reqInbox、停止 keepalive、取消 ctx、释放并发名额。
 

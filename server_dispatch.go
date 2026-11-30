@@ -1,0 +1,158 @@
+// Copyright 2026 The Connect Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connectnats
+
+import (
+	"errors"
+
+	"connectrpc.com/connect/v2"
+	"github.com/nats-io/nats.go"
+)
+
+// dispatch handles one open frame delivered on the subscription for service.
+//
+// It runs on the subscription's callback goroutine, which NATS serializes, so
+// it must stay fast: validation is local, and everything that can block, from
+// subscribing to the request inbox to running the handler, happens in the
+// per-call goroutine started at the end.
+func (s *Service) dispatch(service string, msg *nats.Msg) {
+	if msg == nil || s.isClosed() {
+		return
+	}
+	frame, err := parseFrame(msg.Header, msg.Data)
+	if err != nil {
+		s.reject(msg.Reply, err)
+		return
+	}
+	// service is the subscription's service, not one derived from the subject:
+	// a service name may itself contain dots, so the subject alone cannot tell
+	// "a.b" from "a" with method "b.c".
+	req, err := s.opts.openPolicy().validateOpen(frame, service, msg.Subject, msg.Reply)
+	if err != nil {
+		if errors.Is(err, errServiceMismatch) {
+			// Two mounted services may have overlapping subjects. Only the
+			// owner may answer; answering here would race the real service's
+			// end frame.
+			return
+		}
+		s.reject(msg.Reply, err)
+		return
+	}
+
+	spec, registered := s.routes[msg.Subject]
+	if !registered {
+		// Server.Call will use its own bidi Spec for the unknown handler, but
+		// the request direction still has to end where the client said it
+		// would, so remember the declared cardinality.
+		spec = connect.Spec{Procedure: req.procedure, StreamType: req.streamType}
+	}
+	singleRequest := spec.StreamType == connect.StreamTypeUnary ||
+		spec.StreamType == connect.StreamTypeServer
+
+	requestCoding, responseCoding, err := negotiateCompression(
+		req.contentCoding,
+		req.acceptEncoding,
+		s.opts.compressionNames(),
+	)
+	if err != nil {
+		s.reject(msg.Reply, err)
+		return
+	}
+
+	if !s.acquire() {
+		s.reject(msg.Reply, errorf(
+			connect.CodeResourceExhausted,
+			"server is already handling %d concurrent calls",
+			s.opts.maxConcurrent,
+		))
+		return
+	}
+	stream := newServerStream(s, req, spec, singleRequest, requestCoding, responseCoding, msg.Subject, msg.Reply)
+	if !s.register(stream) {
+		s.release()
+		s.reject(msg.Reply, errorf(connect.CodeUnavailable, "server is shutting down"))
+		return
+	}
+	go stream.run()
+}
+
+// reject terminates a call before any stream state exists: ready was never
+// published, so the end frame is the first and only frame on the response
+// inbox (protocol.md §4.1 rule 2).
+//
+// The reply subject came from the peer, so it is validated before it is used as
+// a publish target. An invalid reply is dropped silently: there is no safe
+// place to send the error.
+func (s *Service) reject(reply string, err error) {
+	if validateInbox(s.opts.inboxPrefix, reply, serverToClient) != nil {
+		return
+	}
+	frame := newFrame(frameEnd)
+	payload, encodeErr := encodeEndStream(connectErrorOf(err), nil, int(s.conn.MaxPayload()))
+	if encodeErr != nil {
+		payload = []byte(`{"error":{"code":"internal"}}`)
+	}
+	_ = s.conn.PublishMsg(&nats.Msg{
+		Subject: reply,
+		Header:  nats.Header(frame.header),
+		Data:    payload,
+	})
+}
+
+// acquire takes one concurrency slot without blocking. A call that finds every
+// slot taken fails immediately instead of queueing: a NATS callback has no
+// useful place to wait, and the client can retry.
+func (s *Service) acquire() bool {
+	select {
+	case s.sem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// release returns a concurrency slot.
+func (s *Service) release() {
+	<-s.sem
+}
+
+// register adds stream to the active set. It reports false when the service is
+// shutting down, in which case the caller must not start the stream.
+func (s *Service) register(stream *serverStream) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.streams[stream] = struct{}{}
+	s.wg.Add(1)
+	return true
+}
+
+// finish removes a completed stream from the active set and releases its slot.
+func (s *Service) finish(stream *serverStream) {
+	s.mu.Lock()
+	delete(s.streams, stream)
+	s.mu.Unlock()
+	s.release()
+	s.wg.Done()
+}
+
+// isClosed reports whether Shutdown has started.
+func (s *Service) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}

@@ -18,8 +18,9 @@
 // described in docs/design.md, the normative wire protocol in
 // docs/protocol.md, and the implementation plan in
 // docs/development-plan.md. The wire layer (frame parsing, header handling,
-// subject mapping, end-stream messages, flow-control arithmetic) is complete;
-// the server and client transports are not yet.
+// subject mapping, end-stream messages, flow-control arithmetic) and the
+// server transport are complete enough for unary calls; the client transport
+// is not yet.
 //
 // In short, every RPC is a session made of two NATS subjects: one for
 // client-to-server frames and one for server-to-client frames. An open frame

@@ -395,11 +395,11 @@ go test -run Example ./...        # 文档示例可编译
 |---|---|---|---|
 | M0 | 8 | 8 | 模块、测试辅助、lint、CI、goleak |
 | M1 | 11 | 11 | wire 层含压缩协商与 end-stream message；基准已记录 |
-| M2 | 9 | 0 | |
+| M2 | 9 | 9 | Mount/dispatch/`serverStream`；一元成功、错误、trailer、提前终止、并发超限、panic 均有用例 |
 | M3 | 13 | 0 | 含 ready 之前排队、opening 取消宽限期、提前终止 |
 | M4 | 10 | 0 | 含 trailer 经 `end.metadata` 往返 |
 | M5 | 10 | 0 | bidi experimental |
 | M6 | 11 | 0 | |
 | M7 | 11 | 0 | |
 | M8 | 8 | 0 | |
-| 合计 | 91 | 19 | |
+| 合计 | 91 | 28 | |
