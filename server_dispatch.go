@@ -89,6 +89,7 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 		s.reject(msg.Reply, errorf(connect.CodeUnavailable, "server is shutting down"))
 		return
 	}
+	s.opts.streamStarted(stream.metricsInfo())
 	go stream.run()
 }
 
@@ -174,6 +175,7 @@ func (s *Service) finish(stream *serverStream) {
 	s.closeDrainedLocked()
 	s.mu.Unlock()
 	s.release()
+	stream.opts.streamEnded(stream.metricsInfo(), stream.outcome())
 }
 
 // isClosed reports whether Shutdown has started.

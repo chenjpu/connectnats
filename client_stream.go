@@ -175,6 +175,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 	if err := stream.subscribe(ctx); err != nil {
 		return nil, err
 	}
+	t.opts.streamStarted(stream.metricsInfo())
 	stream.clock.start(time.Now())
 	// Registering before open is published lets the loop notice a server that
 	// never answers; the ping itself waits for ready (protocol.md §4.1).
@@ -267,6 +268,8 @@ func (s *clientStream) Send(msg any) error {
 		s.recordSendLocked(stats)
 		return nil
 	}
+	// The first message rode on open; later ones wait for ready and credit.
+	creditWaited := false
 	for {
 		if err := s.writeBlockerLocked(); err != nil {
 			s.stall.resetLocked()
@@ -281,6 +284,10 @@ func (s *clientStream) Send(msg any) error {
 			// the call context bound this wait, not WithSendStallTimeout.
 			s.cond.Wait()
 			continue
+		}
+		if !creditWaited {
+			s.opts.creditBlocked(s.metricsInfo())
+			creditWaited = true
 		}
 		if err := s.waitCreditLocked(); err != nil {
 			s.stall.resetLocked()
@@ -1056,7 +1063,33 @@ func (s *clientStream) cleanup() {
 	s.cleanupOnce.Do(func() {
 		s.cancel()
 		s.stopReader()
+		s.opts.streamEnded(s.metricsInfo(), s.outcome())
 	})
+}
+
+// metricsInfo is the immutable identity reported to Metrics callbacks.
+func (s *clientStream) metricsInfo() StreamMetrics {
+	return StreamMetrics{
+		StreamID:   s.streamID,
+		Procedure:  s.spec.Procedure,
+		StreamType: s.spec.StreamType,
+	}
+}
+
+// outcome is the terminal error reported to Metrics. It is nil for a clean end,
+// the terminal error otherwise, and Unknown for a stream released before it
+// reached any terminal state.
+func (s *clientStream) outcome() *connect.Error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case !s.terminal:
+		return errorf(connect.CodeUnknown, "stream closed before it terminated")
+	case s.terminalErr == nil:
+		return nil
+	default:
+		return connectErrorOf(s.terminalErr)
+	}
 }
 
 // keepaliveActivity reports when this side last published and last received a

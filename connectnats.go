@@ -75,6 +75,7 @@ type options struct {
 	maxConcurrent     int
 	sendStallTimeout  time.Duration
 	logger            *slog.Logger
+	metrics           Metrics
 }
 
 // newOptions applies opts on top of the defaults and validates the result.
@@ -333,6 +334,14 @@ func WithMaxConcurrentCalls(limit int) Option {
 // library's loggers are.
 func WithLogger(logger *slog.Logger) Option {
 	return optionFunc(func(settings *options) { settings.logger = logger })
+}
+
+// WithMetrics installs stream lifecycle callbacks. The zero Metrics value, the
+// default, disables them. The callbacks report started and ended streams, the
+// terminal code of each, and every Send that had to wait for the peer's
+// receive window.
+func WithMetrics(metrics Metrics) Option {
+	return optionFunc(func(settings *options) { settings.metrics = metrics })
 }
 
 // WithSendStallTimeout bounds how long a Send may wait for the peer's receive

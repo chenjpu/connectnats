@@ -77,6 +77,7 @@ type serverStream struct {
 	stall          sendStall
 	headersFlushed bool
 	endSent        bool
+	endErr         *connect.Error
 
 	// Termination. terminating is sticky and explains why the stream stopped;
 	// aborted means the peer is gone (cancel, deadline, shutdown, keepalive) so
@@ -532,10 +533,15 @@ func (s *serverStream) Send(msg any) error {
 	if err := s.writeBlockerLocked(); err != nil {
 		return err
 	}
+	waited := false
 	for !s.send.canSend() {
 		if err := s.writeBlockerLocked(); err != nil {
 			s.stall.resetLocked()
 			return err
+		}
+		if !waited {
+			s.opts.creditBlocked(s.metricsInfo())
+			waited = true
 		}
 		if err := s.waitCreditLocked(); err != nil {
 			s.stall.resetLocked()
@@ -757,6 +763,7 @@ func (s *serverStream) publishEndLocked(err *connect.Error, trailer *connect.Hea
 	publishErr := s.publishRawLocked(s.respInbox, frame, payload)
 	if publishErr == nil {
 		s.endSent = true
+		s.endErr = err
 	}
 	return publishErr
 }
@@ -781,6 +788,32 @@ func (s *serverStream) requestCoding() string {
 // frame.
 func (s *serverStream) keepaliveActivity() (sent, seen time.Time) {
 	return s.clock.load()
+}
+
+// metricsInfo is the immutable identity reported to Metrics callbacks.
+func (s *serverStream) metricsInfo() StreamMetrics {
+	return StreamMetrics{
+		StreamID:   s.streamID,
+		Procedure:  s.spec.Procedure,
+		StreamType: s.spec.StreamType,
+		Server:     true,
+	}
+}
+
+// outcome is the terminal error reported to Metrics: nil for a clean end, the
+// published error for a failed call, and Unavailable for a stream that never got
+// as far as writing an end frame.
+func (s *serverStream) outcome() *connect.Error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.endSent:
+		return s.endErr
+	case s.terminating != nil:
+		return contextError(s.terminating)
+	default:
+		return errorf(connect.CodeUnavailable, "stream closed before end")
+	}
 }
 
 // sendKeepalivePing publishes one ping frame. After the end frame nothing may
