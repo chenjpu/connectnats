@@ -29,8 +29,9 @@ import (
 // the caller passes one in and keeps ownership of it. A single Transport is
 // safe for concurrent use.
 type Transport struct {
-	conn *nats.Conn
-	opts *options
+	conn      *nats.Conn
+	opts      *options
+	keepalive *keepaliveLoop
 }
 
 var _ connect.Transport = (*Transport)(nil)
@@ -46,7 +47,11 @@ func NewTransport(conn *nats.Conn, options ...Option) (*Transport, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Transport{conn: conn, opts: opts}, nil
+	return &Transport{
+		conn:      conn,
+		opts:      opts,
+		keepalive: newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout),
+	}, nil
 }
 
 // NewClientStream opens a client stream for spec.

@@ -545,6 +545,10 @@ func TestBidiFinalizeOnce(t *testing.T) {
 // credit must stop when the call deadline passes, even though
 // WithSendStallTimeout is not implemented yet. The frames are hand-built so the
 // client cannot send a cancel first and turn the deadline into Canceled.
+//
+// M6-T7 changed the endpoint slightly: the server now reports its own deadline
+// with an end frame, because the peer is alive and a client that does not
+// enforce the deadline locally would otherwise hang.
 func TestBidiSendStallDeadline(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
@@ -587,8 +591,9 @@ func TestBidiSendStallDeadline(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("handler Send did not stop after the deadline")
 	}
-	// An expired call is an abort, so no end frame may follow (protocol.md
-	// §4.1 rule 7).
+	endErr, _ := call.expectEnd()
+	natstest.RequireCode(t, endErr, connect.CodeDeadlineExceeded)
+	// end is the last frame on the response inbox (protocol.md §4.1 rule 3).
 	call.expectSilence()
 }
 

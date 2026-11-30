@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"github.com/nats-io/nats.go"
@@ -84,6 +85,11 @@ type serverStream struct {
 
 	finishOnce  sync.Once
 	cleanupOnce sync.Once
+
+	// clock feeds the shared keepalive loop; keepalive is this stream's
+	// reservation in it.
+	clock     activityClock
+	keepalive *keepaliveEntry
 }
 
 // newServerStream builds the stream for a validated open frame. The message
@@ -158,6 +164,7 @@ func newServerStream(
 	for key, values := range req.requestHeader.All() {
 		stream.info.RequestHeader().SetValues(key, append([]string(nil), values...))
 	}
+	stream.clock.start(time.Now())
 	return stream
 }
 
@@ -194,6 +201,9 @@ func (s *serverStream) run() {
 		s.cleanup()
 		return
 	}
+	// Register after ready: the server must not ping before its first frame
+	// (protocol.md §4.1 rule 6 and §9).
+	s.keepalive = s.service.keepalive.register(s)
 
 	go s.watchContext()
 	go s.readLoop(frames)
@@ -220,10 +230,16 @@ func (s *serverStream) callServer() (err error) {
 	return s.service.server.Call(s.ctx, s.spec.Procedure, s.info, s)
 }
 
-// watchContext wakes blocked Send and Receive calls when the call context ends,
-// and records that no end frame should be sent.
+// watchContext wakes blocked Send and Receive calls when the call context ends.
+// A deadline that the client sent as Connect-Timeout-Ms ends the RPC with an
+// end frame (the peer is alive); peer cancellation and keepalive expiry stay
+// abortive and publish nothing.
 func (s *serverStream) watchContext() {
 	<-s.ctx.Done()
+	if errors.Is(s.ctx.Err(), context.DeadlineExceeded) {
+		s.timeout()
+		return
+	}
 	s.mu.Lock()
 	if !s.endSent && s.terminating == nil {
 		s.terminating = s.ctx.Err()
@@ -231,6 +247,20 @@ func (s *serverStream) watchContext() {
 	}
 	s.cond.Broadcast()
 	s.mu.Unlock()
+}
+
+// timeout finishes the call because the deadline the client asked for expired.
+// The end frame tells the client why even if it does not enforce the deadline
+// locally; the handler's blocked calls report the context error.
+func (s *serverStream) timeout() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.endSent || s.terminating != nil {
+		return
+	}
+	s.terminating = context.DeadlineExceeded
+	_ = s.publishEndLocked(errorf(connect.CodeDeadlineExceeded, "call deadline expired"), nil)
+	s.cond.Broadcast()
 }
 
 // readLoop consumes the request inbox. It keeps running while the handler
@@ -255,6 +285,7 @@ func (s *serverStream) readLoop(frames <-chan *nats.Msg) {
 // handleInbound processes one frame from the request inbox and reports whether
 // the reader should keep going.
 func (s *serverStream) handleInbound(msg *nats.Msg) bool {
+	s.clock.markSeen()
 	if s.sub != nil {
 		if dropped, err := s.sub.Dropped(); err == nil && dropped > 0 {
 			s.terminate(errorf(connect.CodeDataLoss, "NATS subscription dropped %d messages", dropped))
@@ -526,11 +557,14 @@ func (s *serverStream) Send(msg any) error {
 // writeBlockerLocked reports why the response direction cannot accept a write
 // yet, or nil when it can. The caller must hold mu.
 func (s *serverStream) writeBlockerLocked() error {
-	if s.endSent {
-		return io.EOF
-	}
+	// The abort reason is more useful than io.EOF when both apply: a handler
+	// blocked in Send should learn that the call was canceled, not just that
+	// the direction closed.
 	if s.terminating != nil {
 		return s.terminating
+	}
+	if s.endSent {
+		return io.EOF
 	}
 	if err := s.ctx.Err(); err != nil {
 		return err
@@ -586,6 +620,7 @@ func (s *serverStream) publishRawLocked(subject string, frame *frame, payload []
 		Data:    payload,
 	})
 	if err == nil {
+		s.clock.markSent()
 		return nil
 	}
 	switch {
@@ -599,8 +634,10 @@ func (s *serverStream) publishRawLocked(subject string, frame *frame, payload []
 }
 
 // terminate stops the stream because of a protocol or transport failure. The
-// handler context is canceled and the failure is reported to the peer in the
-// end frame.
+// handler context is canceled, blocked Send and Receive calls report the
+// failure, and finalize reports it to the peer in the end frame. Setting the
+// reason before canceling keeps watchContext from mistaking the failure for a
+// silent abort.
 func (s *serverStream) terminate(err error) {
 	s.mu.Lock()
 	if s.terminating == nil && !s.endSent {
@@ -682,6 +719,7 @@ func (s *serverStream) publishEndLocked(err *connect.Error, trailer *connect.Hea
 // cleanup releases the subscription and the call context exactly once.
 func (s *serverStream) cleanup() {
 	s.cleanupOnce.Do(func() {
+		unregisterKeepalive(s.keepalive)
 		if s.sub != nil {
 			_ = s.sub.Unsubscribe()
 		}
@@ -692,6 +730,39 @@ func (s *serverStream) cleanup() {
 // requestCoding returns the content coding of request payloads.
 func (s *serverStream) requestCoding() string {
 	return s.info.RequestEncoding
+}
+
+// keepaliveActivity reports when this side last published and last received a
+// frame.
+func (s *serverStream) keepaliveActivity() (sent, seen time.Time) {
+	return s.clock.load()
+}
+
+// sendKeepalivePing publishes one ping frame. After the end frame nothing may
+// follow, so a ping for a stream that is already finished only advances the
+// clock to keep the loop from retrying.
+func (s *serverStream) sendKeepalivePing() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.endSent {
+		s.clock.markSent()
+		return nil
+	}
+	return s.publishLocked(s.respInbox, newFrame(framePing), nil)
+}
+
+// keepaliveExpired releases the handler because the client stayed silent for
+// the whole timeout (protocol.md §9). No end frame is sent: the peer is
+// presumed dead, so publishing would only add traffic for nobody.
+func (s *serverStream) keepaliveExpired() {
+	s.mu.Lock()
+	if !s.endSent && s.terminating == nil {
+		s.terminating = context.Canceled
+		s.aborted = true
+		s.cancel()
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
 }
 
 // decodeMessage decompresses and size-checks one inbound message. It runs on

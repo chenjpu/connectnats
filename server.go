@@ -44,13 +44,14 @@ const mountFlushTimeout = 10 * time.Second
 // A Service never closes the NATS connection it was given: connections are
 // owned by the caller and may be shared with other users.
 type Service struct {
-	conn   *nats.Conn
-	server *connect.Server
-	opts   *options
-	routes map[string]connect.Spec
-	subs   []*nats.Subscription
-	sem    chan struct{}
-	wg     sync.WaitGroup
+	conn      *nats.Conn
+	server    *connect.Server
+	opts      *options
+	routes    map[string]connect.Spec
+	subs      []*nats.Subscription
+	sem       chan struct{}
+	keepalive *keepaliveLoop
+	wg        sync.WaitGroup
 
 	mu      sync.Mutex
 	streams map[*serverStream]struct{}
@@ -97,12 +98,13 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 	sort.Strings(services)
 
 	service := &Service{
-		conn:    conn,
-		server:  server,
-		opts:    opts,
-		routes:  routes,
-		sem:     make(chan struct{}, opts.maxConcurrent),
-		streams: make(map[*serverStream]struct{}),
+		conn:      conn,
+		server:    server,
+		opts:      opts,
+		routes:    routes,
+		sem:       make(chan struct{}, opts.maxConcurrent),
+		keepalive: newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout),
+		streams:   make(map[*serverStream]struct{}),
 	}
 	for _, name := range services {
 		subject := serviceSubject(opts.subjectPrefix, name)

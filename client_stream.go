@@ -121,6 +121,11 @@ type clientStream struct {
 	finishOnce      sync.Once
 	cleanupOnce     sync.Once
 	openingStopOnce sync.Once
+
+	// clock feeds the shared keepalive loop; keepalive is this stream's
+	// reservation in it.
+	clock     activityClock
+	keepalive *keepaliveEntry
 }
 
 // newClientStream builds the stream and subscribes to its response inbox. The
@@ -169,6 +174,10 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 	if err := stream.subscribe(ctx); err != nil {
 		return nil, err
 	}
+	stream.clock.start(time.Now())
+	// Registering before open is published lets the loop notice a server that
+	// never answers; the ping itself waits for ready (protocol.md §4.1).
+	stream.keepalive = t.keepalive.register(stream)
 	go stream.watchContext()
 	go stream.readLoop()
 	return stream, nil
@@ -551,6 +560,7 @@ func (s *clientStream) publishRawLocked(subject, reply string, frame *frame, pay
 		Data:    payload,
 	})
 	if err == nil {
+		s.clock.markSent()
 		return nil
 	}
 	switch {
@@ -623,6 +633,7 @@ func (s *clientStream) readLoop() {
 // handleInbound processes one frame from the response inbox and reports whether
 // the reader should keep going.
 func (s *clientStream) handleInbound(msg *nats.Msg) bool {
+	s.clock.markSeen()
 	if s.sub != nil {
 		if dropped, err := s.sub.Dropped(); err == nil && dropped > 0 {
 			s.abort(errorf(connect.CodeDataLoss, "NATS subscription dropped %d messages", dropped))
@@ -978,6 +989,7 @@ func (s *clientStream) settle() {
 // stream context, which Receive still needs while it drains pending messages.
 func (s *clientStream) stopReader() {
 	s.finishOnce.Do(func() {
+		unregisterKeepalive(s.keepalive)
 		if s.sub != nil {
 			_ = s.sub.Unsubscribe()
 		}
@@ -992,6 +1004,36 @@ func (s *clientStream) cleanup() {
 		s.cancel()
 		s.stopReader()
 	})
+}
+
+// keepaliveActivity reports when this side last published and last received a
+// frame.
+func (s *clientStream) keepaliveActivity() (sent, seen time.Time) {
+	return s.clock.load()
+}
+
+// sendKeepalivePing publishes one ping frame. Until ready, open is the only
+// frame the client may publish (protocol.md §4.1 rule 6), so the send clock
+// advances without a frame and pinging starts once the handshake completes.
+func (s *clientStream) sendKeepalivePing() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.terminal || !s.opened || !s.ready {
+		s.clock.markSent()
+		return nil
+	}
+	return s.publishLocked(newFrame(framePing), nil)
+}
+
+// keepaliveExpired stops the stream because the server stayed silent for the
+// whole timeout (protocol.md §9). The failure is sticky and is not io.EOF:
+// a missing peer must not look like a clean end.
+func (s *clientStream) keepaliveExpired() {
+	s.abort(errorf(
+		connect.CodeUnavailable,
+		"server sent no frame for %v",
+		s.opts.keepaliveTimeout,
+	))
 }
 
 // recordSendLocked records byte counts for the most recent Send.
