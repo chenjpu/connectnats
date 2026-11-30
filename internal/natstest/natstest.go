@@ -31,12 +31,22 @@ const readyTimeout = 10 * time.Second
 // RunServer starts a NATS server on a random loopback port and returns a
 // connected client. Everything is torn down when the test finishes.
 func RunServer(t testing.TB) (*nats.Conn, *server.Server) {
+	return RunServerWithOptions(t, nil)
+}
+
+// RunServerWithOptions is RunServer with a hook that adjusts the server options
+// before it starts, for tests that need a non-default limit. The hook runs after
+// the loopback defaults, so it may override them.
+func RunServerWithOptions(t testing.TB, configure func(*server.Options)) (*nats.Conn, *server.Server) {
 	t.Helper()
 	opts := &server.Options{
 		Host:   "127.0.0.1",
 		Port:   -1, // let the OS pick a free port
 		NoLog:  true,
 		NoSigs: true,
+	}
+	if configure != nil {
+		configure(opts)
 	}
 	srv, err := server.NewServer(opts)
 	if err != nil {
