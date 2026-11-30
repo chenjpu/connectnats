@@ -151,17 +151,12 @@ func (s *Service) reject(reply string, err error) {
 // slot taken fails immediately instead of queueing: a NATS callback has no
 // useful place to wait, and the client can retry.
 func (s *Service) acquire() bool {
-	select {
-	case s.sem <- struct{}{}:
-		return true
-	default:
-		return false
-	}
+	return s.sem.acquire()
 }
 
 // release returns a concurrency slot.
 func (s *Service) release() {
-	<-s.sem
+	s.sem.release()
 }
 
 // register adds stream to the active set. It reports false when the service is
@@ -184,7 +179,7 @@ func (s *Service) finish(stream *serverStream) {
 	s.closeDrainedLocked()
 	s.mu.Unlock()
 	s.release()
-	stream.opts.streamEnded(stream.metricsInfo(), stream.outcome())
+	stream.opts.streamEnded(stream.metricsEndInfo(), stream.outcome())
 }
 
 // isClosed reports whether Shutdown has started.

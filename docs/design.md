@@ -798,6 +798,9 @@ type StreamMetrics struct {
     Procedure  string
     StreamType connect.StreamType
     Server     bool // true = Service 侧，false = Transport 侧
+    // 仅 StreamEnded 有意义：流结束时应用尚未消费的消息数与线上 payload 字节数
+    PendingMessages int
+    PendingBytes    int
 }
 
 type Metrics struct {
@@ -811,6 +814,7 @@ func WithMetrics(Metrics) Option
 
 - `StreamStarted`/`StreamEnded` 成对出现，两侧各一次，共享同一个 `StreamID`，活跃流数即两者之差；
 - `StreamEnded` 的 `*connect.Error` 为 `nil` 表示正常结束，否则用 `connect.CodeOf` 分桶终止码；
+- `PendingMessages`/`PendingBytes` 只在 `StreamEnded` 有意义：报告流结束时仍未交给应用的消息数与线上 payload 字节（压缩后、不含 header）；`StreamStarted` 恒为 0，正常排空的流也为 0；
 - `CreditBlocked` 只在 `Send` 真正因对端窗口满而阻塞时触发，等待 `ready` 不算；回调在该 `Send` 返回前执行，但已在流锁之外；
 - 回调从流 goroutine 调用、可能并发，且**不在流锁内**，因此可以安全调用该流的 `Close`；仍必须快速、不可阻塞、不可调用会等待同一流进展的方法（如 `Receive`）；
 - `metrics_test.go` 覆盖成对回调、终止码传播、两侧的 credit 阻塞与回调重入。
@@ -855,7 +859,7 @@ func WithMetrics(Metrics) Option
 
 ### 12.3 资源边界
 
-- `WithMaxConcurrentCalls`：全局并发上限；
+- `WithMaxConcurrentCalls`：同时限制服务端并发处理数与客户端活跃流数，默认 1024，`0` = 不限；超限立即返回 `ResourceExhausted`，客户端在订阅前失败；预算开启时最坏内存 ≈ `streamMaxBytes × maxConcurrent`；
 - `WithReadMaxBytes`/`WithSendMaxBytes`：单消息上限。接收上限默认 4 MiB，与 connect 的 HTTP 传输一致，按解压后大小判断；发送上限默认 0（交给 NATS 的 `max_payload`），按上线字节判断（压缩后）。超限返回 `ResourceExhausted`；
 - `WithStreamMaxBytes`：每流**未消费**消息的 payload 字节上限（压缩后、不含 header），默认 0（关闭）；超限 `ResourceExhausted` 并停止读取。默认窗口 16 × 4 MiB 已给出约 64 MiB 上界，显式设置更小的值会在正常流控下失败；`WithWindow(0)` 时必须显式设置，否则配置校验失败；
 - `WithHeaderMaxBytes`：单帧 header 总字节（key 与 value 长度之和）上限，默认 64 KiB，`0` 关闭；服务端在 `open` 与后续请求帧上判定，客户端在响应帧上判定，超限 `ResourceExhausted`。trailer 在 `end` 的 payload 里，不受此预算限制；

@@ -450,6 +450,8 @@ connect 本身不做端到端流控（HTTP/2 的窗口在传输层，且对 RPC 
 - 默认关闭：默认 `window=16` 与 `WithReadMaxBytes` 的 4 MiB 已给出上界，显式设置更小的值会在正常流控下误杀 HTTP 传输能完成的流；
 - `window == 0` 时该预算 MUST 显式设置，否则 `NewTransport`/`Mount` 返回配置错误。
 
+每侧的活跃流数还受 `WithMaxConcurrentCalls` 约束（默认 1024，`0` = 不限）：客户端的 `NewClientStream` 在超限时立即返回 `ResourceExhausted`，不建订阅；预算开启时单 Transport 的内存上界约为 `WithStreamMaxBytes × WithMaxConcurrentCalls`。
+
 ---
 
 ## 9. 保活

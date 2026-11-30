@@ -49,7 +49,7 @@ type Service struct {
 	opts      *options
 	routes    map[string]connect.Spec
 	subs      []*nats.Subscription
-	sem       chan struct{}
+	sem       callLimiter
 	keepalive *keepaliveLoop
 
 	mu      sync.Mutex
@@ -106,7 +106,7 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		server:    server,
 		opts:      opts,
 		routes:    routes,
-		sem:       make(chan struct{}, opts.maxConcurrent),
+		sem:       newCallLimiter(opts.maxConcurrent),
 		keepalive: newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout),
 		streams:   make(map[*serverStream]struct{}),
 		drained:   make(chan struct{}),

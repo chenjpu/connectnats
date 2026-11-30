@@ -305,7 +305,7 @@ func TestMountRejectsInvalidOptions(t *testing.T) {
 		{"wildcard inbox prefix", WithInboxPrefix("_INBOX.*")},
 		{"negative window", WithWindow(-1)},
 		{"negative header limit", WithHeaderMaxBytes(-1)},
-		{"zero concurrency", WithMaxConcurrentCalls(0)},
+		{"negative concurrency", WithMaxConcurrentCalls(-1)},
 		{"unknown send codec", WithSendCodec("thrift")},
 		{"unknown send compression", WithSendCompression("snappy")},
 		{"no codecs", WithCodecs()},

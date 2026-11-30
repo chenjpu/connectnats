@@ -69,7 +69,7 @@ WithStreamMaxBytes(0)        // 0 = 关闭；WithWindow(0) 时必须显式设置
 WithWindow(16)
 WithReadBuffer(1024)     // 仅当 WithWindow(0) 时生效
 WithKeepalive(30*time.Second, 90*time.Second)
-WithMaxConcurrentCalls(1024)
+WithMaxConcurrentCalls(1024) // 服务端与客户端通用；0 = 不限
 WithSendStallTimeout(0) // 0 = 关闭
 WithLogger(nil)         // nil = 不输出日志
 WithMetrics(Metrics{})  // 零值 = 不回调

@@ -825,6 +825,18 @@ func (s *serverStream) metricsInfo() StreamMetrics {
 	}
 }
 
+// metricsEndInfo adds the requests that the handler left buffered. The stream
+// has finished when finish calls this, so the queue is final.
+func (s *serverStream) metricsEndInfo() StreamMetrics {
+	s.mu.Lock()
+	messages, bytes := len(s.pending), s.pendingBytes
+	s.mu.Unlock()
+	info := s.metricsInfo()
+	info.PendingMessages = messages
+	info.PendingBytes = bytes
+	return info
+}
+
 // outcome is the terminal error reported to Metrics: nil for a clean end, the
 // published error for a failed call, and Unavailable for a stream that never got
 // as far as writing an end frame.

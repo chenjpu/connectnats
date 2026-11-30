@@ -28,6 +28,13 @@ type StreamMetrics struct {
 	// Server reports which side ran the callback: true for a mounted service,
 	// false for a Transport.
 	Server bool
+	// PendingMessages and PendingBytes report what was still buffered and never
+	// consumed by the application when the stream ended. They are zero in
+	// StreamStarted, and zero in StreamEnded when the application drained the
+	// queue. PendingBytes counts payload as it arrived on the wire: compressed
+	// when the message was compressed, and without frame headers.
+	PendingMessages int
+	PendingBytes    int
 }
 
 // Metrics observes stream lifecycle counters. Every field is optional: a nil

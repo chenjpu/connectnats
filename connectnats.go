@@ -159,8 +159,8 @@ func (o *options) validate() error {
 			return errors.New("connectnats: keepalive timeout must exceed the interval")
 		}
 	}
-	if o.maxConcurrent < 1 {
-		return errors.New("connectnats: max concurrent calls must be positive")
+	if o.maxConcurrent < 0 {
+		return errors.New("connectnats: max concurrent calls must not be negative")
 	}
 	if o.sendStallTimeout < 0 {
 		return errors.New("connectnats: send stall timeout must not be negative")
@@ -345,9 +345,10 @@ func WithKeepalive(interval, timeout time.Duration) Option {
 	})
 }
 
-// WithMaxConcurrentCalls limits how many RPCs one mounted service handles at
-// once. Excess calls fail immediately with CodeResourceExhausted rather than
-// queueing. Default 1024.
+// WithMaxConcurrentCalls bounds how many RPCs one mounted service handles at
+// once and how many streams one Transport keeps open. Excess calls fail
+// immediately with CodeResourceExhausted rather than queueing. Default 1024;
+// zero disables the limit.
 func WithMaxConcurrentCalls(limit int) Option {
 	return optionFunc(func(settings *options) { settings.maxConcurrent = limit })
 }

@@ -107,6 +107,12 @@ type clientStream struct {
 	pendingBytes    int
 	budget          streamBudget
 	cardinalityDone bool
+	// finalPendingMessages and finalPendingBytes snapshot the queue before a
+	// termination path drops it, so StreamEnded can report what was never
+	// consumed. pendingCaptured guards the one-shot copy.
+	finalPendingMessages int
+	finalPendingBytes    int
+	pendingCaptured      bool
 	// singleErr is the sticky outcome of a client-streaming Receive once it
 	// failed. connecthttp's streaming client returns the same error from every
 	// Receive after the stream failed; a unary stream instead reports io.EOF.
@@ -124,6 +130,9 @@ type clientStream struct {
 	finishOnce      sync.Once
 	cleanupOnce     sync.Once
 	openingStopOnce sync.Once
+	// releaseSlot returns this stream's Transport concurrency slot; cleanup
+	// calls it exactly once.
+	releaseSlot func()
 
 	// clock feeds the shared keepalive loop; keepalive is this stream's
 	// reservation in it.
@@ -138,6 +147,13 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 	subject, err := subjectForProcedure(t.opts.subjectPrefix, spec.Procedure)
 	if err != nil {
 		return nil, err
+	}
+	if !t.sem.acquire() {
+		return nil, errorf(
+			connect.CodeResourceExhausted,
+			"transport is already running %d concurrent calls",
+			t.opts.maxConcurrent,
+		)
 	}
 	streamID := nuid.Next()
 	base := t.opts.inboxPrefix + "." + nuid.Next() + "." + streamID
@@ -159,6 +175,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		settled:        make(chan struct{}),
 		finished:       make(chan struct{}),
 		subGone:        make(chan struct{}),
+		releaseSlot:    t.sem.release,
 	}
 	stream.cond = sync.NewCond(&stream.mu)
 	if info, ok := connect.CallInfoForClientContext(ctx); ok && info != nil {
@@ -176,6 +193,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		stream.info = info
 	}
 	if err := stream.subscribe(ctx); err != nil {
+		t.sem.release()
 		return nil, err
 	}
 	t.opts.streamStarted(stream.metricsInfo())
@@ -420,6 +438,7 @@ func (s *clientStream) Close() error {
 		} else {
 			s.terminalErr = contextError(context.Canceled)
 		}
+		s.snapshotPendingLocked()
 		s.pending = nil
 		s.pendingBytes = 0
 	}
@@ -982,6 +1001,7 @@ func (s *clientStream) abort(err error) {
 	}
 	s.terminal = true
 	s.terminalErr = final
+	s.snapshotPendingLocked()
 	s.pending = nil
 	s.pendingBytes = 0
 	ready := s.ready
@@ -1017,6 +1037,7 @@ func (s *clientStream) onContextDone() {
 	}
 	s.terminal = true
 	s.terminalErr = contextError(ctxErr)
+	s.snapshotPendingLocked()
 	s.pending = nil
 	s.pendingBytes = 0
 	opened, ready := s.opened, s.ready
@@ -1091,7 +1112,10 @@ func (s *clientStream) cleanup() {
 	s.cleanupOnce.Do(func() {
 		s.cancel()
 		s.stopReader()
-		s.opts.streamEnded(s.metricsInfo(), s.outcome())
+		if s.releaseSlot != nil {
+			s.releaseSlot()
+		}
+		s.opts.streamEnded(s.metricsEndInfo(), s.outcome())
 	})
 }
 
@@ -1102,6 +1126,33 @@ func (s *clientStream) metricsInfo() StreamMetrics {
 		Procedure:  s.spec.Procedure,
 		StreamType: s.spec.StreamType,
 	}
+}
+
+// metricsEndInfo adds the buffered messages that the stream never delivered.
+// The termination paths drop the queue, so they snapshot it first; a clean end
+// that left messages queued has no snapshot and reads the live queue instead.
+func (s *clientStream) metricsEndInfo() StreamMetrics {
+	s.mu.Lock()
+	messages, bytes := s.finalPendingMessages, s.finalPendingBytes
+	if !s.pendingCaptured {
+		messages, bytes = len(s.pending), s.pendingBytes
+	}
+	s.mu.Unlock()
+	info := s.metricsInfo()
+	info.PendingMessages = messages
+	info.PendingBytes = bytes
+	return info
+}
+
+// snapshotPendingLocked records the queue size before a termination path drops
+// it. The caller must hold mu.
+func (s *clientStream) snapshotPendingLocked() {
+	if s.pendingCaptured {
+		return
+	}
+	s.pendingCaptured = true
+	s.finalPendingMessages = len(s.pending)
+	s.finalPendingBytes = s.pendingBytes
 }
 
 // outcome is the terminal error reported to Metrics. It is nil for a clean end,
