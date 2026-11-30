@@ -16,6 +16,9 @@ package connectnats
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"strconv"
 	"testing"
 
@@ -25,6 +28,11 @@ import (
 
 	"connectrpc.com/connectnats/internal/natstest"
 )
+
+// benchStreamMessages is the number of response messages one server-streaming
+// call sends in the window benchmarks. It stays below the default read buffer
+// so window=0 never turns the benchmark into a slow-consumer drop test.
+const benchStreamMessages = 1000
 
 // These benchmarks quantify the per-call inbox barrier that Q5a (client-side
 // inbox multiplexing) would remove. Every client stream currently pays a
@@ -39,13 +47,14 @@ import (
 // sequence with a demux on a subscription that already exists.
 
 // benchEcho mounts an echo service on a fresh NATS server and returns a client
-// for it.
-func benchEcho(b *testing.B) *connect.Client {
+// for it. The options apply to both sides, so a window setting is measured end
+// to end rather than only in one direction.
+func benchEcho(b *testing.B, options ...Option) *connect.Client {
 	b.Helper()
 	conn, _ := natstest.RunServer(b)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, ""))
-	service, err := Mount(conn, server)
+	service, err := Mount(conn, server, options...)
 	if err != nil {
 		b.Fatalf("Mount: %v", err)
 	}
@@ -54,7 +63,46 @@ func benchEcho(b *testing.B) *connect.Client {
 			b.Errorf("Shutdown: %v", err)
 		}
 	})
-	transport, err := NewTransport(conn)
+	transport, err := NewTransport(conn, options...)
+	if err != nil {
+		b.Fatalf("NewTransport: %v", err)
+	}
+	return connect.NewClient(transport)
+}
+
+// benchServerStream mounts a server-streaming method that sends count messages
+// per call and returns a client for it. Both sides share the window so the
+// benchmark measures one configuration end to end.
+func benchServerStream(b *testing.B, window, count int) *connect.Client {
+	b.Helper()
+	conn, _ := natstest.RunServer(b)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: serverStreamSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.Int32Value
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			for i := 0; i < count; i++ {
+				if err := stream.Send(&wrapperspb.Int32Value{Value: int32(i)}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+	options := []Option{WithWindow(window)}
+	service, err := Mount(conn, server, options...)
+	if err != nil {
+		b.Fatalf("Mount: %v", err)
+	}
+	b.Cleanup(func() {
+		if err := service.Shutdown(context.Background()); err != nil {
+			b.Errorf("Shutdown: %v", err)
+		}
+	})
+	transport, err := NewTransport(conn, options...)
 	if err != nil {
 		b.Fatalf("NewTransport: %v", err)
 	}
@@ -126,6 +174,66 @@ func BenchmarkSubscribeUnsubscribe(b *testing.B) {
 		}
 	}
 	_ = conn.Flush()
+}
+
+// BenchmarkUnaryWindow runs one unary RPC at each window size. A unary call
+// carries one message per direction, so the window should not matter; the table
+// is the baseline for the streaming benchmark below.
+func BenchmarkUnaryWindow(b *testing.B) {
+	for _, window := range []int{1, defaultWindow, 64, 0} {
+		window := window
+		b.Run(fmt.Sprintf("window=%d", window), func(b *testing.B) {
+			client := benchEcho(b, WithWindow(window))
+			spec := testSpec()
+			req := &wrapperspb.StringValue{Value: "ping"}
+			var res wrapperspb.StringValue
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := client.CallUnary(context.Background(), spec, req, &res); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkServerStreamWindow is M6-T11: a 1000-message server stream at window
+// 1, the default, 64, and unlimited. Small windows trade credit round trips for
+// bounded memory; unlimited is fastest but pushes the buffering into the
+// subscription channel.
+func BenchmarkServerStreamWindow(b *testing.B) {
+	for _, window := range []int{1, defaultWindow, 64, 0} {
+		window := window
+		b.Run(fmt.Sprintf("window=%d", window), func(b *testing.B) {
+			client := benchServerStream(b, window, benchStreamMessages)
+			spec := serverStreamSpec()
+			request := &wrapperspb.Int32Value{Value: benchStreamMessages}
+			var msg wrapperspb.Int32Value
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				stream, err := client.CallServerStream(context.Background(), spec, request)
+				if err != nil {
+					b.Fatal(err)
+				}
+				for j := 0; j < benchStreamMessages; j++ {
+					if err := stream.Receive(&msg); err != nil {
+						b.Fatalf("Receive %d: %v", j, err)
+					}
+				}
+				var extra wrapperspb.Int32Value
+				if err := stream.Receive(&extra); !errors.Is(err, io.EOF) {
+					b.Fatalf("Receive after end = %v, want io.EOF", err)
+				}
+				_ = stream.Close()
+			}
+			b.ReportMetric(
+				float64(b.N*benchStreamMessages)/b.Elapsed().Seconds(),
+				"msgs/s",
+			)
+		})
+	}
 }
 
 // BenchmarkInboxBarrier is the exact sequence a client stream runs before open:

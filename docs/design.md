@@ -645,14 +645,42 @@ handler 返回 → 发 `end` → 退订 `reqInbox`。客户端可能还有若干
 - 默认 `WithKeepalive(30s, 90s)`：30s 无出帧则发 `ping`，90s 无入帧则判定对端死亡；
 - 任一侧死亡（进程崩溃、网络断开且未重连）时，另一侧最多 90s 内释放 handler/流；
 - `WithKeepalive(0, 0)` 关闭；
-- 用**一个共享的 keepalive 循环 + 最小堆**管理所有流的 deadline，不要每流起一个 ticker goroutine；
-- 客户端 deadline 由 `Connect-Timeout-Ms` 传给服务端；服务端用 `context.WithTimeout` 派生 handler ctx；客户端侧仍以自己的 ctx 为准。
+- 用**一个共享的 keepalive 循环 + 最小堆**管理所有流的 deadline，不要每流起一个 ticker goroutine；循环随第一条流注册启动、随最后一条流注销退出；
+- 客户端 deadline 由 `Connect-Timeout-Ms` 传给服务端；服务端用 `context.WithTimeout` 派生 handler ctx；客户端侧仍以自己的 ctx 为准；
+- 终止原因决定是否发 `end`：deadline 到期由服务端发 `end`（`deadline_exceeded`），客户端则同时受本地 ctx 约束；对端保活判死、peer cancel、协议违规（丢帧/序号缺口/超窗）都是**中止**，不发任何终止帧。
 
 ### 8.4 重连
 
 - nats.go 自动重连并恢复订阅；断线期间发布的消息可能丢失；
-- 跨越重连的流通常会出现序号缺口 → `DataLoss`；
+- 跨越重连的流若序号出现缺口 → `DataLoss`；若服务端实例与流的订阅一并消失（重启）→ 客户端在保活超时内以 `Unavailable` 终止，不挂起；
+- `reconnect_test.go` 用固定端口重启进程内 nats-server 覆盖后一种情况：旧服务端连接 `NoReconnect`，客户端 `MaxReconnects(-1)` 并挂 `ReconnectHandler`，重连后仅靠保活超时结束流；
 - v1 不做断点续传；需要续传用 JetStream 或由应用重新开流。
+
+### 8.5 窗口调优实测（M6-T11）
+
+`transport_bench_test.go` 在进程内 NATS 上测量，服务端每次调用发 1000 条消息，两侧窗口相同；取 3 次运行的最小值（Windows/amd64，i7-13700F）。
+
+| 窗口 | 服务端流耗时 | 吞吐 | 内存/调用 | 分配/调用 |
+|---:|---:|---:|---:|---:|
+| 1 | 119.8ms | 8.3k msgs/s | 3.78MB | 43.1k |
+| 16（默认） | 15.7ms | 63.6k msgs/s | 2.16MB | 22.7k |
+| 64 | 8.0ms | 124.7k msgs/s | 2.02MB | 20.6k |
+| 0（不限） | 4.6ms | 218.2k msgs/s | 1.97MB | 19.8k |
+
+一元调用的窗口对照（每次调用 1 条消息）：
+
+| 窗口 | 耗时 | 内存/调用 |
+|---:|---:|---:|
+| 1 | 215µs | 24.9KB |
+| 16 | 258µs | 23.4KB |
+| 64 | 218µs | 24.3KB |
+| 0 | 298µs | 42.2KB |
+
+结论：
+
+- 小窗口的代价主要是 credit 往返：窗口 1 每条消息一次往返，吞吐只有窗口 64 的 1/15；窗口 16 借 `creditDue` 半窗阈值把往返压到约 1/8。
+- 一元 RPC 被 inbox 屏障（Q5a）主导，窗口差异落在噪声内；但 `WithWindow(0)` 会把订阅 channel 扩到 `readBuffer`（默认 1024），每次调用多约 18KB 内存，因此不适合高并发的一元场景。
+- 默认 16 是通用折中：内存有界、往返可接受。批量流式（生成大量响应）可提到 64；只有在可信内网、消费端确定跟得上时才用 0，否则溢出会按慢消费者判 `DataLoss`。
 
 ---
 
