@@ -2,9 +2,9 @@
 
 `connectnats` 是 [connect-go v2](https://connectrpc.com) 的 NATS 传输实现。它把每个 RPC 映射成一条由两个 NATS subject 组成的会话，使 connect 的生成代码、拦截器和 handler 可以直接跑在 NATS 之上，而不需要 `net/http`。
 
-> **状态：实现中（协议 Draft v0.2）**
+> **状态：v0.1.0（协议 Draft v0.2）**
 >
-> 已完成 M0（工程基线）、M1（wire 层：帧编解码、header 与元数据映射、subject 映射、end-stream message、压缩协商、序号/窗口/credit 的纯逻辑，含 fuzz 与基准）、M2（服务端骨架：`Mount`、按服务的 queue group 订阅、`open` 校验与派发、一元流的 `ServerStream`、并发信号量、panic 隔离、优雅退出）、M3（客户端传输层：`Transport`/`NewClientStream`、后台 reader、`ready` 握手与出站排队、503 状态消息、`opening` 取消宽限期，一元 RPC 端到端可用）、M4（服务端流与客户端流：多消息收发、`close-send`、两侧基数校验、提前错误、trailer 经 `end.metadata` 往返、N=1/1000 集成测试）、M5（双向流，experimental：并发 `Send`/`Receive`、10k 交错 echo、`CloseSend` 后继续接收、服务端先发/客户端先发、0/0 流、终止顺序与 `finalize` 单次）与 M6（流控与故障语义：窗口/credit 双侧限流、超窗与慢消费者判 `DataLoss`、每 Transport/Service 至多一个 goroutine 的共享 keepalive 循环、双侧超时判定、deadline 发 `end`、`Close` 取消传播、NATS 重启后以 `Unavailable` 终止）。M7 起见 [docs/development-plan.md](docs/development-plan.md)。
+> 已完成 M0–M8：wire 层（帧、header/元数据、subject、end-stream、压缩协商、序号/窗口/credit）、服务端与客户端传输、一元/服务端流/客户端流/双向流、流控与保活、运维与安全（`Shutdown`、并发上限、size 与 header 预算、subject 防注入、`ServerInfo`/`ClientInfo`、日志与指标）、与 `connectinprocess` 的契约测试，以及发布基准。v1 的已知限制见「非目标」。
 
 ## 为什么
 
@@ -30,7 +30,7 @@ connect-go v2 已经把 handler 与传输分离：
 
 完整设计见 [docs/design.md](docs/design.md)，线协议规范见 [docs/protocol.md](docs/protocol.md)。
 
-## 目标 API（草案）
+## API
 
 ```go
 import (
@@ -51,7 +51,7 @@ service, err := connectnats.Mount(conn, server, connectnats.WithQueueGroup("ping
 defer service.Shutdown(ctx)
 ```
 
-可用选项（草案）：
+可用选项：
 
 ```go
 WithSubjectPrefix("connect.rpc")
@@ -73,6 +73,8 @@ WithSendStallTimeout(0) // 0 = 关闭
 WithLogger(nil)         // nil = 不输出日志
 WithMetrics(Metrics{})  // 零值 = 不回调
 ```
+
+[`example_test.go`](example_test.go) 中的 `ExampleNewTransport`、`ExampleMount` 与 `ExampleWithMetrics` 展示客户端、服务端与指标接线，`go test` 会编译它们（示例假定 `nats.DefaultURL` 上有可用的 NATS）。
 
 ## 仓库结构
 
@@ -114,6 +116,7 @@ connectnats-go/
 ├── log_test.go         # WithLogger 的协议异常、丢帧与 panic 记录
 ├── metrics_test.go     # WithMetrics 的起止配对、终止码与 credit 阻塞
 ├── conformance_test.go # 与 connectinprocess 对跑的行为一致性用例
+├── example_test.go     # NewTransport / Mount / WithMetrics 的可编译示例
 ├── transport_bench_test.go # 发布基线：unary、bidi ping-pong、服务端流吞吐
 ├── cluster_test.go     # 双实例 queue group：unary 分摊、bidi 粘性
 ├── compression_test.go # 编码协商、控制帧明文与 compressMinBytes 两侧阈值
@@ -125,7 +128,7 @@ connectnats-go/
     └── decisions.md          # 设计决策记录
 ```
 
-M6 已落地：`keepalive.go` 的共享保活循环、窗口/credit 双侧限流与故障语义。后续里程碑见 [docs/development-plan.md](docs/development-plan.md)（M7 运维与安全、M8 契约测试与发布）。
+M0–M8 已落地。剩余或后续工作见 [docs/development-plan.md](docs/development-plan.md)。
 
 ## 非目标（v1）
 
@@ -136,7 +139,7 @@ M6 已落地：`keepalive.go` 的共享保活循环、窗口/credit 双侧限流
 
 ## 本地开发
 
-本仓库与 `connect-go` 是同级目录，设计阶段结束后在 `go.mod` 中加入：
+本仓库与 `connect-go` 是同级目录，开发期 `go.mod` 用 `replace` 指向本地 connect v2：
 
 ```
 require (
@@ -147,7 +150,7 @@ require (
 replace connectrpc.com/connect/v2 => ../connect-go
 ```
 
-发布前移除 `replace`。
+发布前移除 `replace`（M8-T6）。
 
 ## 文档
 

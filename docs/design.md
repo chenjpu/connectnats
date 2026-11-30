@@ -881,25 +881,28 @@ func WithMetrics(Metrics) Option
 
 ---
 
-## 14. API 草案
+## 14. API
 
 ```go
 package connectnats
 
 // 客户端
-func NewTransport(conn *nats.Conn, options ...Option) *Transport
+func NewTransport(conn *nats.Conn, options ...Option) (*Transport, error)
 func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (connect.ClientStream, error)
-func (t *Transport) Close() error
 
 // 服务端
 func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service, error)
 func (s *Service) Shutdown(ctx context.Context) error
 
-// TransportInfo
+// 可观测性
 type ClientInfo struct{ ... }
 type ServerInfo struct{ ... }
 func ClientInfoForContext(ctx context.Context) (*ClientInfo, bool)
 func ServerInfoForContext(ctx context.Context) (*ServerInfo, bool)
+
+// 指标
+type StreamMetrics struct{ ... }
+type Metrics struct{ ... }
 
 // 选项
 type Option interface{ apply(*options) }
@@ -925,7 +928,7 @@ func WithMetrics(Metrics) Option
 
 设计取舍：
 
-- `NewTransport` 返回具体类型 `*Transport`（而不是接口），便于 `Close` 与指标读取；它满足 `connect.Transport`。
+- `NewTransport` 返回具体类型 `*Transport, error`（而不是接口），便于类型断言与后续扩展；它满足 `connect.Transport`。`*nats.Conn` 的生命周期由调用方持有，`Transport` 没有 `Close`（ADR-022）。
 - `Option` 与 `connecthttp` 一样，客户端/服务端共用一套，另一侧忽略不相关项。
 - 服务端不接管 `*nats.Conn` 的生命周期。
 
