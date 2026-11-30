@@ -21,51 +21,80 @@ import (
 )
 
 // ServerInfo is the transport-specific information attached to a server-side
-// connect.CallInfo.TransportInfo.
+// connect.CallInfo.TransportInfo. It is a snapshot of what the open frame
+// carried: the service fixes it before the handler runs, and it never changes
+// afterwards, so handlers may read it without synchronization.
+//
+// NATS does not expose the publisher's address or identity, so there is no
+// peer address here; Connect-Stream is the handle that correlates logs across
+// both sides (protocol.md §3).
 type ServerInfo struct {
-	// Subject is the open subject the call arrived on.
+	// Subject is the open subject the call arrived on, such as
+	// "connect.rpc.acme.ping.v1.PingService.Ping".
 	Subject string
-	// RequestInbox is the client's request inbox.
-	RequestInbox string
-	// ResponseInbox is the client's response inbox.
-	ResponseInbox string
-	// StreamID is the Connect-Stream token, for logs and traces.
+	// RequestSubject is the inbox the client publishes later request frames
+	// on (Connect-Request-Subject). The service subscribes to it.
+	RequestSubject string
+	// ResponseSubject is the inbox the service publishes responses on, taken
+	// from the open message's reply subject.
+	ResponseSubject string
+	// StreamID is the Connect-Stream token supplied by the client. It is
+	// advisory: the transport does not trust it for routing, but it is the
+	// natural correlation key for server logs and traces.
 	StreamID string
-	// QueueGroup is the queue group the mounted service uses.
+	// QueueGroup is the queue group the mounted service uses for this call,
+	// or empty when the service does not load-balance.
 	QueueGroup string
 }
 
 // ClientInfo is the transport-specific information attached to a client-side
-// connect.CallInfo.TransportInfo.
+// connect.CallInfo.TransportInfo. The transport fills it when it opens the
+// stream, before the first frame is published, and it never changes afterwards.
 type ClientInfo struct {
-	// StreamID is the Connect-Stream token, for logs and traces.
+	// StreamID is the Connect-Stream token this transport generated for the
+	// call. It is shared with the server through the open frame.
 	StreamID string
-	// RequestSubject is the inbox the client publishes requests on.
+	// RequestSubject is the inbox the client publishes request frames on.
 	RequestSubject string
-	// ResponseSubject is the inbox the client subscribes to.
+	// ResponseSubject is the inbox the client subscribes to for responses.
 	ResponseSubject string
-	// ServerURL is the connected NATS server URL, with credentials redacted.
+	// ServerURL is the URL of the NATS server this transport was connected to
+	// when the stream opened, with any password redacted. It is a snapshot:
+	// after a reconnect it may name a server the call no longer uses.
 	ServerURL string
 }
 
 // ClientInfoForContext returns the [ClientInfo] of the current client-side
-// call. It reports false outside a call opened by a [Transport].
+// call. It reports false outside a call opened by a [Transport], including in
+// server handlers and in client interceptors that run before the transport
+// opens the stream.
+//
+// To read the info after a call returns, attach the CallInfo to the context
+// with [connect.NewClientContext] first, exactly as with
+// connecthttp.ClientInfoForContext.
 func ClientInfoForContext(ctx context.Context) (*ClientInfo, bool) {
 	info, ok := connect.CallInfoForClientContext(ctx)
 	if !ok {
 		return nil, false
 	}
 	client, ok := info.TransportInfo.(*ClientInfo)
-	return client, ok
+	if !ok || client == nil {
+		return nil, false
+	}
+	return client, true
 }
 
 // ServerInfoForContext returns the [ServerInfo] of the current server-side
-// call. It reports false outside a call dispatched by a mounted Service.
+// call. It reports false outside a call dispatched by a mounted [Service],
+// including in client interceptors and on the client side of an RPC.
 func ServerInfoForContext(ctx context.Context) (*ServerInfo, bool) {
 	info, ok := connect.CallInfoForServerContext(ctx)
 	if !ok {
 		return nil, false
 	}
 	server, ok := info.TransportInfo.(*ServerInfo)
-	return server, ok
+	if !ok || server == nil {
+		return nil, false
+	}
+	return server, true
 }

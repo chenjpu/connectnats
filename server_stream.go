@@ -155,11 +155,11 @@ func newServerStream(
 		RequestEncoding:  requestCoding,
 		ResponseEncoding: responseCoding,
 		TransportInfo: &ServerInfo{
-			Subject:       subject,
-			RequestInbox:  req.requestInbox,
-			ResponseInbox: respInbox,
-			StreamID:      req.streamID,
-			QueueGroup:    queueGroupFor(service.opts.queueGroup, req.service),
+			Subject:         subject,
+			RequestSubject:  req.requestInbox,
+			ResponseSubject: respInbox,
+			StreamID:        req.streamID,
+			QueueGroup:      queueGroupFor(service.opts.queueGroup, req.service),
 		},
 	}
 	for key, values := range req.requestHeader.All() {
