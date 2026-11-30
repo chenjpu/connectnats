@@ -139,18 +139,22 @@ M0–M8 已落地。剩余或后续工作见 [docs/development-plan.md](docs/dev
 
 ## 本地开发
 
-本仓库与 `connect-go` 是同级目录，开发期 `go.mod` 用 `replace` 指向本地 connect v2：
+本仓库与 `connect-go` 默认按模块依赖编译：
 
 ```
 require (
-    connectrpc.com/connect/v2 v2.x.y
+    connectrpc.com/connect/v2 v2.0.0
     github.com/nats-io/nats.go v1.56.0
 )
+```
 
+若要与本地 `connect-go` 联调，可临时追加：
+
+```
 replace connectrpc.com/connect/v2 => ../connect-go
 ```
 
-发布前移除 `replace`（M8-T6）。
+提交前移除 `replace`（M8-T6）。
 
 ## 文档
 
