@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | Draft v0.1 |
+| 状态 | Draft v0.2 |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -99,14 +99,14 @@
 
 ## ADR-006 `end` 载荷用 JSON，不用 proto
 
-**背景**：`end` 需要携带 `code`、`message`、`details`。
+**背景**：`end` 需要携带状态与 trailer。
 
-**决策**：v1 用 JSON；`Connect-Nats-Version` 为将来切换留口子。
+**决策**：v1 用 JSON，且直接采用 connect 协议的 end-stream message 形状；`Connect-Protocol-Version` 为将来切换留口子。形状细节见 ADR-017。
 
 **后果**：
 
 - `nats sub` / `nats req` 可直接观察，排障成本低。
-- 需要手写 `marshalStatus`/`unmarshalStatus`（约 60 行），但避免为状态定义一个 proto 并引入生成流程。
+- 需要手写 `encodeEndStream`/`decodeEndStream`（约 80 行），但避免为状态定义一个 proto 并引入生成流程。
 - 未知字段可忽略，向前兼容容易。
 
 **已否决**：内联 proto（需要 `.proto` + codegen，且对非 Go 实现的观察者不友好）；`code` 只放 header（details 无处安放）。
@@ -272,13 +272,119 @@
 
 ---
 
-## 待决
+## ADR-017 `end` 采用 connect 的 end-stream message
 
-| 编号 | 问题 | 影响 | 备注 |
+**背景**：原设计把状态放在 `end` 的 payload 顶层（`{code,message,details}`），trailer 放在 `Connect-Trailer-*` header。connect 已经为「流式响应的终止」定义了结构：`connectEndStreamMessage{ Error *connectWireError; Trailer http.Header }`（`connecthttp/protocol_connect.go:1322`），错误体为 `{code,message,details:[{type,value,debug}]}`。
+
+**决策**：`end` 的 payload 直接使用该结构：`{"error": {...}, "metadata": {...}}`。删除 `Connect-Trailer-*` 与 `Connect-Code`。
+
+**后果**：
+
+- trailer 不再受 header 字节预算限制，也不需要单独的帧或额外的前缀命名空间。
+- 状态与 trailer 在同一个原子帧里到达，因此「`Receive` 返回 `io.EOF` 时 trailer 一定可见」这条 connect 约定天然成立。
+- `debug` 是 `json.RawMessage` 语义（任意 JSON 值），不是 base64；`value` 是 raw-std base64。这与 connect 完全一致，也避免了我们自造编码。
+- 超限时只能整体降级（先丢 details，再退化为 `resource_exhausted`），因为 trailer 与状态在同一 payload 里；这是本协议唯一可能丢失 trailer 的路径，且对客户端可见。
+
+**已否决**：保留 `Connect-Trailer-*` header（trailer 大时会撞上 `max_payload` 或 header 预算，且需要两套解析路径）；沿用顶层 `{code,message,details}`（与 connect 的 end-stream message 形状不一致，跨语言实现要写两份）。
+
+---
+
+## ADR-018 Header 词表复用 connect 协议的名字
+
+**背景**：原设计新造了 `Connect-Nats-Version`、`Connect-Encoding`，而 connect 协议已有 `Connect-Protocol-Version`、`Connect-Content-Encoding`、`Connect-Accept-Encoding`、`Connect-Timeout-Ms`（`connecthttp/protocol_connect.go:42-46`）。
+
+**决策**：
+
+- `Connect-Nats-Version` → `Connect-Protocol-Version`，含义是「Connect-over-NATS 协议的版本」；`ready` 必须回显，与 connect 在响应上回显的做法一致。
+- `Connect-Encoding` → `Connect-Content-Encoding`，且改为**每方向协商一次**（`open` 声明请求编码，`ready` 声明响应编码），不再逐帧重复。
+- 保留 `Connect-Accept-Encoding`、`Connect-Timeout-Ms` 原名原义。
+- 新增 `Connect-Compressed`（bool）用于**每条消息**的压缩标志，等价于 connect envelope 的 flags 位，因为 NATS 的接收方无法从载荷长度反推是否压缩。
+
+**后果**：
+
+- 与 connect 的 header 词汇一一对应，跨语言实现可以直接复用文档与命名。
+- 版本号存在一处语义偏移：它不是 HTTP 上那个 Connect 协议版本，而是本传输的版本。已在 protocol.md §13 明确写出，避免误解。
+- 压缩从「逐帧声明算法」变成「一次协商 + 逐帧布尔位」，少了很多重复字节。
+
+**已否决**：保留自造名字（能让文档自洽，但每个实现者都要重新学一套词汇）；完全照搬 connect 的 `Connect-Content-Encoding` 语义却继续逐帧发送（纯冗余）。
+
+---
+
+## ADR-019 删除 `Half-Close` 与 `Code`，`ready` 之前只发 `open`
+
+**背景**：原设计在 `open` 上带 `Connect-Half-Close` 表示请求方向已结束，并在 `end` 上带 `Connect-Code` 做状态码镜像。
+
+**决策**：
+
+1. 删除 `Connect-Half-Close`：`close-send` 是唯一的请求方向结束信号。
+2. 删除 `Connect-Code`：状态码只在 `end` 的 payload 里。
+3. `open` 是唯一可以在 `ready` 之前发布的帧；`close-send`/`credit`/`ping` 必须排队到 `ready` 之后。
+
+**理由**：
+
+- `CallUnary` 与 `CallServerStream` 都是 `Send` 后立刻 `CloseSend`（`connect.go:244`、`:282`），所以 `close-send` 一定会来，`Half-Close` 提供的信息是冗余的，还会引入「header 说关了但帧又来了」的兼容分支。
+- 服务端本来就知道 `Spec.StreamType`：unary/server-stream 收到 1 条即可结束请求方向，因此不需要额外的提示。
+- 关键：`close-send` 若在 `ready` 之前发布，会因为服务端尚未订阅 `reqInbox` 而被静默丢弃。因此必须排队，这也顺带修正了原设计里一个真实的丢帧风险。
+
+**后果**：
+
+- 每次 unary 多一条极小的 `close-send` 消息（服务端忽略），换来四种流型完全一致的客户端状态机。
+- `opening` 阶段取消需要一小段宽限期（protocol.md §10.5）才能把 `cancel` 送达；否则服务端只能靠 keepalive 超时释放。
+
+**已否决**：unary 不发 `close-send`（省一条消息，但与 client-stream 的路径分叉，且在 unknown handler 场景下容易和服务端的流类型假设打架）。
+
+---
+
+## ADR-020 不做 goaway / 连接级 drain 广播
+
+**背景**：gRPC 的 GOAWAY 是连接级信号，携带 `last-stream-id`，客户端据此判断哪些流未被处理并安全重试。
+
+**决策**：v1 不引入 goaway 帧，也不发布实例级 drain 通告；优雅退出只用 `end` + `Unavailable`。
+
+**理由**：
+
+- NATS 没有 RPC 双方的共享连接，也没有可比较的流序，GOAWAY 的核心信息（`last-stream-id`）无法表达。
+- 发布者无法撤销已发出的 `PUB`，所以「别再发了」不可强制执行，只能当建议。
+- NATS 选实例由 queue group 完成，客户端收到 drain 通告也无法改变路由，反而可能在实例尚未退订时引发重试风暴。
+- 语义已被覆盖：`end` 能带任意 code，「没实例」由 503 映射为 `Unavailable`，重试决策交给 `Spec.IdempotencyLevel` 与用户侧的拦截器。
+
+**后果**：
+
+- 服务端无法诚实地区分「未派发就已拒绝」与「handler 执行到一半失败」；若将来确实需要机器可读的重试提示，优先用 `end` 的 header（如 `Connect-Retryable`）实现，而不是新增帧——新增帧在本协议里是破坏性变更（protocol.md §13）。
+- 若未来引入「客户端持有实例列表、直连 subject」模式，实例级 drain 通告才成为必需品，届时随新版本号一并引入。
+
+**已否决**：在 v1 埋一个 goaway 帧（要升版本或放宽「未知帧 = 错误」的规则，代价远超收益）。
+
+---
+
+## ADR-021 允许 `ready` 之前的 `end`（提前终止），并显式识别 NATS 状态消息
+
+**背景**：`open` 阶段有大量失败（版本不符、codec 不支持、subject 非法、并发超限、订阅失败）。这些失败都发生在服务端订阅 `reqInbox` 之前，「必须先发 `ready` 再发 `end`」不可行：`ready` 的语义是「我已经订阅好、可以收数据了」，对着一个不会派发的调用发 `ready` 是撒谎。
+
+**决策**：
+
+1. `end` 可以作为 `respInbox` 上的第一条帧，称为**提前终止**；客户端 MUST 接受。它仍是该 subject 上最后一条帧。
+2. 提前终止的 `end` 不压缩、不经过消息 codec（固定 JSON），否则「codec 不支持」将无法表达。
+3. nats-server 的 `Status: 503` 状态消息（无 `Connect-Frame`、空 payload）不是帧，接收方 MUST 先识别它并映射为 `Unavailable`。
+
+**后果**：
+
+- 「没有服务实例」这一最常见的部署错误有了正确的 code（`Unavailable`），而不是 `Internal`。
+- 客户端 reader 的状态机必须在 `ready` 之前也接受 `end`；实现上只是一个「终止不依赖 ready」的不变式，不增加帧。
+- 服务端不需要为失败路径伪造 `ready`，`ready` 的含义保持单一。
+
+**已否决**：失败时也先发一条 `ready` 再发 `end`（会让客户端误以为可以开始发送，且 `ready` 需携带无法协商的编码）；用新帧 `error` 表达早失败（新增帧是破坏性变更，见 protocol.md §13）。
+
+---
+
+## 待决问题
+
+| 编号 | 问题 | 影响 | 状态 |
 |---|---|---|---|
-| Q1 | 是否需要 `goaway` 帧 | 优雅退出时可让幂等调用主动重试 | 当前用 `end` + `Unavailable` 已可工作 |
-| Q2 | v1 是否加字节窗口 | 大消息 × 窗口的内存峰值 | 需要 connect 暴露字节级信息，或传输层自行统计 |
-| Q3 | 未知方法的 `Spec.StreamType` | 影响 unknown handler 可用的流形状 | 当前固定 `Bidi` |
-| Q4 | `Mount` 后动态注册 | 需要 `Service.Reload` | 见 ADR-014 |
-| Q5 | 单连接多路复用（一个通配 inbox） | 订阅数从 2×N 降到 1 | 需要「前缀注册」握手与服务端缓存 |
-| Q6 | 是否内置 unary 重试拦截器 | 幂等方法在 `Unavailable` 时可自动重试 | 只在 `IdempotencyLevel` 允许时；可能更适合放在用户侧 |
+| Q1 | 是否需要 `goaway` 帧 | 优雅退出时可让幂等调用主动重试 | **已关闭**：不做，见 ADR-020 |
+| Q2 | v1 是否加字节窗口 | 大消息 × 窗口的内存峰值 | 待决 |
+| Q3 | 未知方法的 `Spec.StreamType` | 影响 unknown handler 可用的流形状 | **已关闭**：`Server.Call` 对未知方法固定传 `StreamTypeBidi`（`connect.go:357`），传输层无法覆盖；改为在 reader 内按客户端声明的 `Connect-Stream-Type` 判定请求方向结束，见 protocol.md §5.3 |
+| Q4 | `Mount` 后动态注册 | 需要 `Service.Reload` | 待决，见 ADR-014 |
+| Q5 | 单连接多路复用（一个通配 inbox） | 订阅数从 2×N 降到 1 | 待决；需要「前缀注册」握手与服务端缓存 |
+| Q6 | 是否内置 unary 重试拦截器 | 幂等方法在 `Unavailable` 时可自动重试 | 待决；只在 `IdempotencyLevel` 允许时，可能更适合放在用户侧 |
+| Q7 | 是否引入 `Connect-Retryable` header | 让服务端诚实表达「未派发就已拒绝」 | 待决；只在「尚未派发」时置位，`handler` 执行过则绝不置位。作为可选 header 属于兼容变更，可留到 M7 |

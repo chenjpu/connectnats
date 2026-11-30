@@ -26,5 +26,6 @@
 // per-RPC subjects, which keeps a stream pinned to the instance that accepted
 // it. Unary, server-streaming, client-streaming, and bidirectional-streaming
 // RPCs share the same framing, flow-control, deadline, and cancellation
-// machinery.
+// machinery. Termination uses connect's own end-stream message shape, carrying
+// the error verdict and the response trailer in a single frame.
 package connectnats

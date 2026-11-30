@@ -2,7 +2,7 @@
 
 `connectnats` 是 [connect-go v2](https://connectrpc.com) 的 NATS 传输实现。它把每个 RPC 映射成一条由两个 NATS subject 组成的会话，使 connect 的生成代码、拦截器和 handler 可以直接跑在 NATS 之上，而不需要 `net/http`。
 
-> **状态：设计阶段（Draft v0.1）**
+> **状态：设计阶段（Draft v0.2）**
 > 仓库当前只有设计文档与项目骨架，没有实现代码。实现计划见 [docs/development-plan.md](docs/development-plan.md)。
 
 ## 为什么
@@ -12,14 +12,17 @@ connect-go v2 已经把 handler 与传输分离：
 - 客户端通过 `connect.Transport.NewClientStream` 获取 `connect.ClientStream`；
 - 服务端由传输层枚举 `connect.Server.Specs()` 安装路由，并在收到调用时执行 `connect.Server.Call`。
 
-这意味着第三方可以新增传输而不改生成代码。NATS 是云原生场景里常见的事件/消息总线，具备 subject 路由、queue group 负载均衡、请求/响应和集群能力，很适合用来承载 RPC。本项目要解决的是 NATS 与 connect 流语义之间的差距：没有半关闭、没有端到端流控、at-most-once、单条消息上限 1MB。
+这意味着第三方可以新增传输而不改生成代码。NATS 是云原生场景里常见的事件/消息总线，具备 subject 路由、queue group 负载均衡、请求/响应和集群能力，很适合用来承载 RPC。本项目要解决的是 NATS 与 connect 流语义之间的差距：没有请求方向结束信号、没有端到端流控、at-most-once、单条消息上限 1MB。
+
+设计准则只有一条：**以 connect 自身的语义为基准**。协议里凡 connect 已经定义的（流生命周期、三组 header、错误模型、codec 与压缩协商、end-stream message），一律复用其语义与词汇；connect 没有的（`ready`、credit 窗口、序号、`cancel`、`ping`），才补充，并逐条说明「NATS 缺什么」。
 
 ## 设计要点
 
 - **每个 RPC 两个 subject**：`reqInbox`（C→S）与 `respInbox`（S→C），每个方向只有一个发布者，天然有序且流粘性稳定。
 - **open 走 procedure subject**：`<prefix>.<service>.<method>`，queue group 只在“选择实例”时生效。
 - **自建帧协议**：`open / ready / headers / msg / close-send / end / cancel / credit / ping`。
-- **显式 `ready` 握手**：服务端订阅好 `reqInbox` 后客户端才发后续数据，消除 NATS 的“无订阅即丢弃”竞态。
+- **显式 `ready` 握手**：服务端订阅好 `reqInbox` 后客户端才发后续数据，消除 NATS 的“无订阅即丢弃”竞态；`open` 是 `ready` 之前唯一允许发布的帧。
+- **终止即 connect 的 end-stream message**：`end` 的 payload 是 `{"error": …, "metadata": …}`，状态码与 trailer 一次到达，不再有 `Connect-Code` / `Connect-Trailer-*`。
 - **双向 credit 窗口**：端到端背压；窗口被违反时由 NATS 的慢消费者检测兜底并暴露为 `DataLoss`。
 - **一元、服务端流、客户端流、双向流**共用同一套机制；bidi 在 v1 中提供，标记 experimental。
 - **诚实的语义**：core NATS 是 at-most-once，序号缺口会映射为 `DataLoss`，不做静默重试。
@@ -61,6 +64,7 @@ WithCompressMinBytes(1024)
 WithReadMaxBytes(0)
 WithSendMaxBytes(0)
 WithWindow(16)
+WithReadBuffer(1024)     // 仅当 WithWindow(0) 时生效
 WithKeepalive(30*time.Second, 90*time.Second)
 WithMaxConcurrentCalls(1024)
 WithSendStallTimeout(0) // 0 = 关闭
@@ -91,7 +95,8 @@ server.go             # Mount、Service、Shutdown
 server_stream.go      # 服务端流
 wire.go               # 帧编解码
 subject.go            # procedure ↔ subject 映射与校验
-status.go             # end 载荷
+status.go             # end-stream message 编解码（error + metadata）
+compression.go        # 编码协商与逐消息压缩标志
 credit.go             # credit 窗口
 keepalive.go          # 共享保活循环
 internal/natstest/    # 进程内 NATS 测试辅助

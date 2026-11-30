@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | Draft v0.1 |
+| 状态 | Draft v0.2（语义基准切换到 connect） |
 | 目标版本 | `v0.1.0`（实验性，bidi 标记 experimental） |
 | 依据 | [design.md](design.md)、[protocol.md](protocol.md)、[decisions.md](decisions.md) |
 | 用法 | 每个任务都有唯一 ID 与验收标准；PR 标题引用任务 ID（如 `M3-T2: client unary send/receive`） |
@@ -40,6 +40,7 @@
 | goroutine | 每个流最多 1 个 reader + 1 个 handler goroutine；所有 goroutine 必须能被 `Close`/`Shutdown` 终止；测试用 `goleak.VerifyTestMain` |
 | 并发 | 每个流一把 `sync.Mutex` + `sync.Cond`（或 channel 通知）；不要用 `time.Sleep` 轮询 |
 | 命名 | 与 `connecthttp` 对齐：`NewTransport`、`Mount`、`Service`、`Option`、`WithXxx` |
+| 协议词汇 | 只使用 connect 已定义的名称（`Connect-Protocol-Version`、`Connect-Content-Encoding`、`Connect-Accept-Encoding`、`Connect-Timeout-Ms`、end-stream message）；新增词汇必须能说清「NATS 缺什么」，并写进 design.md |
 | 注释 | 导出的标识符必须有 doc comment，说明流语义与阻塞条件 |
 | 提交粒度 | 一个 PR 一个任务或一组强相关任务；diff 目标 ≤ 600 行 |
 
@@ -50,11 +51,11 @@
 | ID | 名称 | 目标 | 退出条件 |
 |---|---|---|---|
 | M0 | 工程基线 | 模块、依赖、CI、测试辅助 | `go build ./...` + `go test ./...` 在 CI 通过 |
-| M1 | Wire 层 | 帧编解码、subject 映射、status、序号/窗口纯逻辑 | 单元测试覆盖 §14 全部检查项 |
+| M1 | Wire 层 | 帧编解码、subject 映射、end-stream message、压缩协商、序号/窗口纯逻辑 | 单元测试覆盖 §14 全部检查项 |
 | M2 | 服务端骨架 + 一元 | `Mount`、dispatch、`ServerStream`（unary）、panic 兜底 | 用裸 NATS 发布驱动的 unary 测试通过 |
 | M3 | 客户端 + 一元端到端 | `NewTransport`、`ClientStream`（unary）、后台 reader | unary 端到端测试通过（含错误、header、trailer） |
 | M4 | 服务端流 + 客户端流 | 多消息收发、`close-send`、基数校验 | 两种流型的集成测试通过（窗口先关闭） |
-| M5 | 双向流 | 半关闭、并发收发、终止顺序 | `PingService.CumSum` 全场景测试通过 |
+| M5 | 双向流 | 请求方向结束、并发收发、终止顺序 | `PingService.CumSum` 全场景测试通过 |
 | M6 | 流控 / 保活 / 故障 | credit 窗口、ping、`DataLoss`、重连、慢消费者 | 故障注入测试全绿；无静默丢消息 |
 | M7 | 运维与安全 | `Shutdown`、并发上限、size 限制、subject 校验、可观测性 | 安全用例 + 优雅退出用例通过 |
 | M8 | 契约对齐与发布 | 契约测试、基准、文档、`v0.1.0` | 发布清单全部勾选 |
@@ -86,14 +87,15 @@
 |---|---|---|---|
 | M1-T1 | 帧常量与类型 | `wire.go`：`frameOpen`…`framePing`、`parseFrame`、`writeFrame` | 未知帧名返回 `Internal`；缺 `Connect-Frame` 返回 `Internal` |
 | M1-T2 | header 读写原语 | `header.go`：`setInt`/`getInt`/`setBool`/`getBool`/`setList`/`getList`，canonicalize | 拒绝负数、溢出、前导零、`0/1` 之外的 bool；表驱动测试 |
-| M1-T3 | 用户元数据映射 | `metadata.go`：`Connect-Req/Res/Trailer-<Key>` ↔ `connect.Header` | 多值保序；`-Bin` 往返；CR/LF 拒绝；非法 key 丢弃 |
+| M1-T3 | 用户元数据映射 | `metadata.go`：`Connect-Req/Res-<Key>` ↔ `connect.Header`；方向校验 | 多值保序；`-Bin` 往返；CR/LF 拒绝；非法 key 丢弃；`reqInbox` 上出现 `Connect-Res-*`（或反之）→ `Internal` |
 | M1-T4 | canonicalize 冲突检测 | 同上 | 两个 key canonicalize 后相同 → `Internal` |
 | M1-T5 | subject 映射 | `subject.go`：`SubjectForProcedure`、`ServiceSubject`、`ValidateInbox` | 表驱动：合法/非法 procedure、通配符、空白、token 数、后缀 |
-| M1-T6 | 状态载荷编解码 | `status.go`：`marshalStatus(*connect.Error) ([]byte, error)`、`unmarshalStatus([]byte) error` | 成功省略 payload；未知 code → `Unknown`；未知字段忽略；details 往返；超限退化 |
+| M1-T6 | 终止载荷编解码 | `status.go`：`encodeEndStream(*connect.Error, *connect.Header) ([]byte, error)`、`decodeEndStream([]byte) (*connect.Error, connect.Header, error)` | 形状为 `{"error":…,"metadata":…}`；成功省略 payload；未知 code → `Unknown` 且保留 message/details；`value` base64 / `debug` JSON 往返；metadata 多值与 `-Bin` 往返；超限两步降级 |
 | M1-T7 | 序号/窗口计算 | `flow.go`：`windowState`（sent/consumed/recvTotal/lastCredited） | 纯逻辑单测：`sent-consumed<=w`、credit 触发阈值、`max` 合并幂等 |
-| M1-T8 | 帧头校验组合 | `wire.go`：`validateOpenHeaders` 按 protocol.md §11 顺序 | 每种失败码各一条用例 |
-| M1-T9 | Fuzz | `wire_fuzz_test.go`：`FuzzParseFrame`、`FuzzUnmarshalStatus` | 30s fuzz 无 panic、无 OOM（header 长度受限） |
-| M1-T10 | Benchmark 基线 | `wire_bench_test.go` | `go test -bench` 记录基线，作为 M8 回归对比 |
+| M1-T8 | 帧头校验组合 | `wire.go`：`validateOpenHeaders` 按 protocol.md §11 的 13 步顺序 | 每种失败码各一条用例；service 不匹配 → 静默丢弃标记 |
+| M1-T9 | Fuzz | `wire_fuzz_test.go`：`FuzzParseFrame`、`FuzzDecodeEndStream` | 30s fuzz 无 panic、无 OOM（header 长度受限） |
+| M1-T10 | 压缩协商原语 | `compression.go`：解析 `Connect-Content-Encoding`/`Connect-Accept-Encoding`，选择响应编码，校验 `Connect-Compressed` 一致性 | 编码为 `identity` 却带 `Connect-Compressed: 1` → `Internal`；不可满足的 Accept 列表 → `Unimplemented` |
+| M1-T11 | Benchmark 基线 | `wire_bench_test.go` | `go test -bench` 记录基线，作为 M8 回归对比 |
 
 **M1 完成标志**：protocol.md §14 的清单每一条都有对应测试用例。
 
@@ -106,11 +108,11 @@
 | M2-T1 | `Option` 与共享配置 | `connectnats.go`：`options` 结构、`WithSubjectPrefix`、`WithInboxPrefix`、`WithQueueGroup`、`WithWindow`、`WithMaxConcurrentCalls` | 默认值有单测；非法值（空前缀、含通配符）在 `Mount`/`NewTransport` 返回错误 |
 | M2-T2 | `Mount` 与服务路由表 | `server.go`：遍历 `server.Specs()`，按 service 分组，`QueueSubscribe(serviceSubject, queueGroup, cb)` | 两个服务 → 两个订阅；同一服务多方法 → 一个订阅；订阅失败整体回滚 |
 | M2-T3 | `Service` 生命周期 | `server.go`：`Service`、活跃流注册表、`Shutdown(ctx)` 骨架（先只退订） | 退订后新 `open` 得到 503 → 客户端 `Unavailable`（M3 验证） |
-| M2-T4 | `open` 解析与派发 | `server_dispatch.go`：按 protocol.md §11 校验，未知方法走 `Server.Call` | 每种失败码用例；未知 procedure 命中 `SetUnknownHandler`；service 不匹配 → 静默丢弃（无 `end`、不占并发名额） |
+| M2-T4 | `open` 解析与派发 | `server_dispatch.go`：按 protocol.md §11 校验；构造 `*connect.CallInfo`（`Spec`/`Protocol`/`Codec`/编码/`TransportInfo`）并调 `server.Call(ctx, procedure, info, stream)` | 每种失败码用例；未知 procedure 命中 `SetUnknownHandler`；service 不匹配 → 静默丢弃（无 `end`、不占并发名额）；`info.Spec.Procedure == procedure`；`ready` 之前的失败只发一条 `end`（提前终止），且不建 `reqInbox` 订阅 |
 | M2-T5 | 并发信号量 | `server_dispatch.go` | 超限时立即发 `end` + `ResourceExhausted`，且不建订阅 |
 | M2-T6 | `reqInbox` 订阅 | `server_stream.go`：`ChanSubscribe`，容量 `window+controlSlack` | 订阅先于 `ready`；订阅失败 → `end`+`Unavailable` |
-| M2-T7 | `serverStream` 骨架（unary） | `server_stream.go`：`Receive`（预取消息 + 基数校验）、`SendHeaders`、`Send`、`finalize` | 0 条/2 条请求 → `Unimplemented`；`Send` 自动 flush header |
-| M2-T8 | panic 与 scrub | `server_stream.go` + `internal/status.go`：`recover`、`scrubHandlerError` 复刻 | panic → 客户端 `Internal` 且 message 不含 panic 文本？——见下方注 |
+| M2-T7 | `serverStream` 骨架（unary） | `server_stream.go`：`Receive`（预取消息 + 基数校验）、`SendHeaders`、`Send`、`finalize`；reader 侧 `singleRequest` 标志（未注册方法用客户端声明的流类型） | 0 条/2 条请求 → `Unimplemented`；`Send` 自动 flush header；handler 从不调用 `Receive` 时 cardinality 判定仍生效 |
+| M2-T8 | panic 与 scrub | `server_stream.go` + `errors.go`：`recover`、`scrubHandlerError` 复刻（ADR-010） | panic → 客户端 `Internal`，message 为固定文案（不含 panic 值），原始值只进本地日志 |
 | M2-T9 | 测试驱动：裸 NATS 发布 open | `server_test.go`：手写 open 帧 + 手动订阅 respInbox 断言 | 服务端可独立于客户端实现被测试 |
 
 > 注：connect 的 `scrubHandlerError` 对普通 error 返回 `Unknown` 且 **空 message**；对 panic 建议映射为 `Internal` 且 message 固定为 `"panic in server"`（不带原始 panic 值），原始值只进本地日志。这样既不泄露内部信息，也便于排障。
@@ -122,15 +124,18 @@
 | ID | 任务 | 产出 | 验收 |
 |---|---|---|---|
 | M3-T1 | `NewTransport` + `Transport` | `transport.go`：持有 `*nats.Conn`、`options`、keepalive 循环引用（M6 填充） | `var _ connect.Transport = (*Transport)(nil)` |
-| M3-T2 | `NewClientStream` 骨架 | `client_stream.go`：生成两个 inbox、`ChanSubscribe(respInbox)`、构造 `CallInfo`（`Protocol="nats"`、`Spec`） | 订阅先于 open；订阅失败返回 `*connect.Error{Unavailable}` |
-| M3-T3 | open 发布 | `client_stream.go`：`publishOpen(hasMessage)`，`Reply=respInbox` | `ErrNoResponders`/503 → `Unavailable`（需要 `nats.RequestMsg` 或对 `Reply` 的 503 帧做专门处理；见 M3-T8） |
+| M3-T2 | `NewClientStream` 骨架 | `client_stream.go`：生成两个 inbox、`ChanSubscribe(respInbox)`、用 `connect.CallInfoForClientContext(ctx)` 取 `CallInfo` 并填 `Protocol="nats"`、`Spec`、编码与 `TransportInfo` | 订阅先于 open；订阅失败返回 `*connect.Error{Unavailable}`；ctx 无 `CallInfo` 时不 panic |
+| M3-T3 | open 发布 | `client_stream.go`：`publishOpen(hasMessage)`，用 `PublishMsg` + `Reply=respInbox`（**不用** `nats.Request*`，它只等一条响应） | 无订阅者时由 503 状态消息（§3.1）映射为 `Unavailable`，不依赖 `Request` 的返回值 |
 | M3-T4 | 后台 reader | `client_stream.go`：`ready`/`headers`/`msg`/`credit`/`ping`/`end` 分发 | 未知帧 → `Internal`；序号缺口 → `DataLoss`；`end` 记录终止态 |
-| M3-T5 | `Receive`（unary 基数校验） | `client_stream.go` | 0 条 → `Unimplemented("unary stream has zero messages")`；2 条 → `multiple messages`；`end` 后返回 `io.EOF` |
-| M3-T6 | `SendHeaders` / `Send` / `CloseSend` 幂等 | `client_stream.go` | 重复调用返回 nil；`Send` 在 `end` 后返回 `io.EOF` |
+| M3-T5 | `Receive`（unary 基数校验） | `client_stream.go` | 0 条 → `Unimplemented("unary stream has zero messages")`；2 条 → `multiple messages`；`end` 后返回 `io.EOF`；**首次 `Receive` 也会触发 `open`**（connect 契约） |
+| M3-T6 | `SendHeaders` / `Send` / `CloseSend` 幂等 | `client_stream.go` | 重复调用返回 nil；`Send` 在 `end` 后返回 `io.EOF`；header 在 open 发布后被冻结 |
 | M3-T7 | `Close` 与资源释放 | `client_stream.go` | 幂等；可并发于 `Receive`；退订两个 inbox；`goleak` 通过 |
-| M3-T8 | 503 / no-responders 映射 | `client_stream.go` | 无服务实例时 `Receive` → `Unavailable`；测试用未挂载的 subject 触发 |
-| M3-T9 | unary 端到端测试 | `client_test.go` | 成功、错误带 details、header 往返、trailer、0/2 条响应、deadline、取消 |
+| M3-T8 | 503 / no-responders 与状态消息 | `client_stream.go` | 无服务实例时收到 `Status: 503` 状态消息（无 `Connect-Frame`）→ `Unavailable`，不得判 `Internal`；其他 `Status` → `Unavailable`；测试用未挂载的 subject 触发 |
+| M3-T9 | unary 端到端测试 | `client_test.go` | 成功、错误带 details、header 往返、trailer 往返、0/2 条响应、deadline、取消 |
 | M3-T10 | `ClientInfo` 与 `TransportInfo` | `observability.go` | `ClientInfoForContext` 可用；字段在 `Receive` 后可见 |
+| M3-T11 | `ready` 之前的出站排队 | `client_stream.go`：`outbox` 队列 + `flushOutbox` | `CallUnary` 路径下 `close-send` 一定在 `ready` 之后发布（用服务端订阅时序断言）；`credit`/`ping` 同样排队 |
+| M3-T12 | `opening` 阶段取消（protocol.md §10.5） | `client_stream.go` | 宽限期内收到 `ready` 则发 `cancel`；超期则退订并返回 `Canceled`；服务端 handler 不会悬挂 |
+| M3-T13 | 提前终止（`end` 先于 `ready`） | `client_stream.go` | 版本不符 / codec 不支持 / 并发超限时 `Receive` 直接返回对应错误；reader 不要求先见到 `ready`；`ready` 之后的帧被丢弃 |
 
 ---
 
@@ -142,11 +147,12 @@
 | M4-T2 | 服务端 `SendHeaders` 语义 | `server_stream.go` | 只发一次；`Send` 自动 flush；`headers` 帧可单独发送 |
 | M4-T3 | 客户端 `Receive` 循环 | `client_stream.go` | N 条后 `io.EOF`；`ReceiveStats` 正确 |
 | M4-T4 | 客户端流的 `close-send` | `client_stream.go` + `server_stream.go` | 服务端 `Receive` 在 `close-send` 后返回 `io.EOF`（粘性） |
-| M4-T5 | 服务端 `Receive` 循环与预取 | `server_stream.go` | 预取消息只返回一次；`Half-Close=1` 时预取后直接 EOF |
+| M4-T5 | 服务端 `Receive` 循环与预取 | `server_stream.go` | 预取消息只返回一次；reader 在 single-request RPC（注册表 `unary`/`server`，或未知方法由客户端声明）收到第 1 条即标记 rxEOF，不等 `close-send`；随后的 `close-send` 被忽略，再来的 `msg` 判 `Internal` |
 | M4-T6 | 服务端流提前错误 | `server_stream.go` | 发 N 条后返回 `NotFound`：客户端先收 N 条再收错误 |
 | M4-T7 | 客户端流提前结束 | `client_stream.go` | 服务端返回错误后，客户端 `Send` → `io.EOF`，`Receive` → 该错误 |
 | M4-T8 | 客户端流的响应基数校验 | `client_stream.go` | 0 条响应 → `Unimplemented`；2 条 → `Unimplemented` |
-| M4-T9 | 集成测试 | `stream_test.go` | 服务端流 N=1/1000；客户端流 N=1/1000；中途错误；中途取消 |
+| M4-T9 | trailer 往返 | 两侧 `end` 编解码 | `ResponseTrailer` 多值、`-Bin`、空值在 `Receive` 返回 `io.EOF` 之前可见；header 里不再出现 `Connect-Trailer-*` |
+| M4-T10 | 集成测试 | `stream_test.go` | 服务端流 N=1/1000；客户端流 N=1/1000；中途错误；中途取消 |
 
 > 本阶段 `WithWindow(0)`（不限）为主，channel 容量由 `WithReadBuffer` 固定（默认 1024）。credit 在 M6 打开，避免两个变量同时引入。
 
@@ -191,7 +197,7 @@
 
 | ID | 任务 | 产出 | 验收 |
 |---|---|---|---|
-| M7-T1 | `Service.Shutdown` 完整实现 | `server.go` | 退订 → 活跃流 `end`+`Unavailable` → 取消 ctx → 等 `ctx`；期间不 panic、不泄漏 |
+| M7-T1 | `Service.Shutdown` 完整实现 | `server.go` | 退订 → 活跃流 `end`+`Unavailable` → 取消 ctx → 等 `ctx`；期间不 panic、不泄漏；**不发任何 drain 广播**（无 goaway，见 ADR-020） |
 | M7-T2 | 并发上限与拒绝语义 | `server.go` | 超限请求立即 `ResourceExhausted`，不建订阅 |
 | M7-T3 | size 限制 | `connectnats.go`、两侧 | `WithReadMaxBytes`/`WithSendMaxBytes` 生效；超限 `ResourceExhausted`；`max_payload` 预检 |
 | M7-T4 | header 总量限制 | 两侧 | `open` header 超限 → `ResourceExhausted` |
@@ -201,6 +207,7 @@
 | M7-T8 | `WithLogger` | `connectnats.go` | 协议异常与 panic 有日志；日志字段含 `stream`、`procedure`、`subject` |
 | M7-T9 | 两个实例 + queue group | `cluster_test.go` | 1000 次 unary 分布在两个实例；单条 bidi 全程只落一个实例 |
 | M7-T10 | 优雅退出测试 | `shutdown_test.go` | `Shutdown` 期间的进行中调用返回 `Unavailable`，客户端重试成功 |
+| M7-T11 | 压缩端到端 | 两侧 + `connectgzip` | `open`/`ready` 协商出 gzip；只压缩 `msg` 与带消息的 `open`；`headers`/`end` 保持明文；`compressMinBytes` 生效 |
 
 ---
 
@@ -235,10 +242,12 @@
 | U8 | handler panic | `Internal`，进程不崩 |
 | U9 | 服务端返回 0 条响应 | `Unimplemented("unary stream has zero messages")` |
 | U10 | 服务端返回 2 条响应 | `Unimplemented("unary stream has multiple messages")` |
-| U11 | 请求 0 条（`Half-Close=1` 且无消息） | 服务端 `Unimplemented` |
+| U11 | 请求 0 条（`Has-Message=0` 且 `close-send`） | 服务端 `Unimplemented` |
 | U12 | 请求 2 条 | 服务端 `Unimplemented` |
 | U13 | 未知 procedure | unknown handler 或 `Unimplemented` |
 | U14 | 两个实例 | 负载分散到两者 |
+| U15 | 客户端只调用 `Receive`（不 `Send`） | 仍然完成 open，服务端正常派发 |
+| U16 | 响应 trailer 多值 + `-Bin` | `Receive` 返回 EOF 后全部可见，且 header 中无 `Connect-Trailer-*` |
 
 ### 13.2 服务端流
 
@@ -291,12 +300,20 @@
 | F8 | 未知 codec | `Unimplemented` |
 | F9 | 消息超过 `max_payload` | `ResourceExhausted` |
 | F10 | `end` 负载非法 JSON | `Internal` |
-| F11 | `end` 未知 code（如 `code_99`） | `Unknown` |
+| F11 | `end` 未知 code（如 `code_99`） | `Unknown`，但 message/details 保留 |
 | F12 | 重复 `ready` | `Internal` |
 | F13 | header 含 CR/LF | `InvalidArgument` |
 | F14 | 服务端 `Shutdown` 期间调用 | `Unavailable` |
 | F15 | 并发超过上限 | `ResourceExhausted` |
 | F16 | 前缀重叠的两个服务同时挂载 | `open` 只被正确的服务处理一次，另一订阅静默丢弃 |
+| F17 | 缺 `Connect-Protocol-Version` | `InvalidArgument` |
+| F18 | `Connect-Protocol-Version: 2` | `Unimplemented` |
+| F19 | `Connect-Compressed: 1` 但编码为 `identity` | `Internal` |
+| F20 | `reqInbox` 上出现 `Connect-Res-*` | `Internal` |
+| F21 | `end` 超限（错误 details 巨大） | 先丢 details；仍超限则 `resource_exhausted` 且无 metadata |
+| F22 | 无服务实例（`Status: 503` 状态消息） | `Unavailable`，不判 `Internal` |
+| F23 | 版本不符时 `end` 先于 `ready` 到达 | `Receive` 返回 `Unimplemented`，reader 不卡在等 `ready` |
+| F24 | 非 503 的 `Status` 状态消息（如 `Status: 408`） | `Unavailable`，日志含 `Status`/`Description` |
 
 ### 13.6 基础设施测试
 
@@ -305,7 +322,7 @@
 | I1 | 1000 个并发空闲流：goroutine 数、内存、订阅数在预期内 |
 | I2 | `goleak`：每种流型正常结束/取消后无残留 goroutine |
 | I3 | `-race`：全部集成测试 |
-| I4 | fuzz：`FuzzParseFrame`、`FuzzUnmarshalStatus` 各 30s |
+| I4 | fuzz：`FuzzParseFrame`、`FuzzDecodeEndStream` 各 30s |
 
 ---
 
@@ -377,12 +394,12 @@ go test -run Example ./...        # 文档示例可编译
 | 里程碑 | 任务数 | 已完成 | 备注 |
 |---|---|---|---|
 | M0 | 8 | 0 | |
-| M1 | 10 | 0 | |
+| M1 | 11 | 0 | wire 层含压缩协商与 end-stream message |
 | M2 | 9 | 0 | |
-| M3 | 10 | 0 | |
-| M4 | 9 | 0 | |
+| M3 | 13 | 0 | 含 ready 之前排队、opening 取消宽限期、提前终止 |
+| M4 | 10 | 0 | 含 trailer 经 `end.metadata` 往返 |
 | M5 | 10 | 0 | bidi experimental |
 | M6 | 11 | 0 | |
-| M7 | 10 | 0 | |
+| M7 | 11 | 0 | |
 | M8 | 8 | 0 | |
-| 合计 | 85 | 0 | |
+| 合计 | 91 | 0 | |

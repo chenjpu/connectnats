@@ -2,8 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | Draft v0.1（设计阶段） |
+| 状态 | Draft v0.2（设计阶段） |
 | 适用版本 | connect-go v2（`connectrpc.com/connect/v2`）、nats.go v1.56+ |
+| 语义基准 | connect 协议与服务端/客户端契约；不引入 connect 之外的概念 |
 | 关联文档 | [protocol.md](protocol.md)、[development-plan.md](development-plan.md)、[decisions.md](decisions.md) |
 
 ---
@@ -32,7 +33,7 @@ connect-go v2 把 handler 与传输解耦：
 ### 1.2 目标
 
 1. 支持一元、服务端流、客户端流；**双向流在 v1 中提供，标记 experimental**。
-2. 与 connect 的流语义完全对齐：`io.EOF`、半关闭、终止错误、header/trailer、一元基数校验、remote error scrub、`CallInfo` 字段。
+2. 与 connect 的流语义完全对齐：`io.EOF`、`CloseSend`（请求方向半关闭）、终止错误、header/trailer、一元基数校验、remote error scrub、`CallInfo` 字段。
 3. 多实例：queue group 负载均衡，单条流严格粘性。
 4. 端到端背压：credit 窗口，不依赖 NATS 的 pending 限制。
 5. 可运维：deadline、取消、保活、优雅退出、错误码映射、可观测性。
@@ -56,7 +57,8 @@ connect-go v2 把 handler 与传输解耦：
 | `Transport.NewClientStream(ctx, spec) (ClientStream, error)` | `connect.go` 的 `Transport` | 每次 RPC 打开一个客户端半边，传输层自建会话 |
 | `ClientStream`：`SendHeaders/Send/CloseSend/Receive/Close` | `connect.go` | 支持半关闭、幂等 `Close`、`Receive` 到 `io.EOF` 释放资源 |
 | `ServerStream`：`Receive/SendHeaders/Send`，**没有 `Close`** | `connect.go` | 服务端以 handler 返回作为 RPC 结束，传输层收尾 |
-| `Server.Call` 同步执行 handler | `connect.go` | 传输层构建 `ServerStream` 并调用；`Call` 不负责协议收尾 |
+| `Server.Call(ctx, procedure, info, stream)` 同步执行 handler | `connect.go:348` | 传输层构造 `*CallInfo`（含 `Spec`）并传入；`Call` 把 `CallInfo` 挂到 ctx，不负责协议收尾 |
+| 客户端 `CallInfo` 只能从 ctx 取 | `connect.go:1092`、`connectinprocess/stream.go:196` | `NewClientStream` 没有 `CallInfo` 参数，用 `CallInfoForClientContext` 取出后填字段 |
 | `Server.Specs()` 枚举已注册方法 | `connect.go` | 传输层据此安装路由 |
 | 单方向同一时刻只允许一个活跃 `Send`/`Receive`，两个方向可并发 | `connect.go` | 允许“后台 reader + 前台 Send”的并发模型 |
 | `Server.Call` 用注册时的 `method.Spec` 调 handler | `connect.go` | 传输层的 Spec 主要影响 `CallInfo` 与流形状 |
@@ -163,6 +165,8 @@ respInbox:  _INBOX.<nuid>.<token>.resp
 
 - 去掉 procedure 的前导 `/`，把第一个 `/` 之前的部分作为服务 token，之后的部分作为方法 token；
 - service 与 method 不得为空，不得包含空白、`*`、`>`；
+- 方法部分中的 `/` 替换为 `.`（保护 subject 层级），且**原始方法部分不得含 `.`**：`/a/B.c` 与 `/a/B/c` 不会撞车，服务端在**同一 service 内**可反解；
+- 跨 service 的重叠无法靠编码消除（`prefix.a.B.c` 既可能是 service `a.B` + method `c`，也可能是 service `a` + method `B.c`），因此服务端 MUST 同时校验「procedure 的 service 等于订阅所属 service」（不符则静默丢弃）与「收到的 subject 等于由 `Connect-Procedure` 正向计算的结果」（不符则 `InvalidArgument`）；
 - 服务端路由键是完整 subject，服务子树是 `<prefix>.<service>.>`；
 - **不要**为每个方法单独订阅再加一个通配订阅：NATS 没有最长匹配，同一条消息会被两个订阅同时收到，导致重复调用。
 - service 名本身含 `.`，所以 `connect.rpc.connect.ping.>` 也会收到 `connect.rpc.connect.ping.v1.PingService.Ping`。当两个前缀重叠的服务同时挂载时，一条 `open` 会被两个订阅各投递一次。因此服务端 MUST 校验 `Connect-Procedure` 的 service 与当前订阅所属 service 相同，不一致时**静默丢弃**（不回复、不占并发名额）。不能回 `Unimplemented`：真正的实例也会收到同一条 `open`，两个 `end` 会让客户端提前终止。详见 protocol.md §2.2.1。
@@ -171,59 +175,71 @@ respInbox:  _INBOX.<nuid>.<token>.resp
 
 | `Connect-Frame` | 方向 | 说明 |
 |---|---|---|
-| `open` | C→S | 首帧，承载元数据；payload 可选携带第一条请求消息 |
-| `ready` | S→C | 服务端已订阅 `reqInbox`；携带服务端接收窗口与选定 codec |
-| `headers` | S→C | 只发响应头（对应 `SendHeaders`） |
+| `open` | C→S | 首帧，承载元数据；payload 可选携带第一条请求消息。`ready` 之前唯一允许发布的帧 |
+| `ready` | S→C | 服务端已订阅 `reqInbox`；携带选定 codec、响应编码与服务端接收窗口 |
+| `headers` | 双向 | 只发一组 header，无消息（对应 `SendHeaders`） |
 | `msg` | 双向 | 一条 codec 编码后的消息，带 `Connect-Seq` |
-| `close-send` | C→S | 客户端半关闭（只关闭数据方向） |
-| `end` | S→C | 终止帧：状态 + trailer；payload 是状态 JSON |
+| `close-send` | C→S | 请求方向结束（对应 connect 的 `CloseSend`） |
+| `end` | S→C | 终止帧；payload 是 connect 的 end-stream message（error + metadata） |
 | `cancel` | C→S | 客户端放弃整个 RPC；服务端取消 handler ctx |
 | `credit` | 双向 | 累计已消费条数，做窗口补充 |
 | `ping` | 双向 | 保活；收到任意帧即刷新 `lastSeen` |
+
+`open` 是唯一可以在 `ready` 之前出现在线路上（且只在 procedure subject 上）的帧。`CallUnary` 与 `CallServerStream` 都在 `Send` 之后立刻 `CloseSend`（`connect.go:244`、`:282`），此时 `ready` 还没到，`close-send` MUST 排队到 `ready` 之后再发布；否则服务端尚未订阅 `reqInbox`，该帧会被 NATS 静默丢弃。
 
 ### 4.3 Header 命名空间
 
 | Header | 出现帧 | 语义 |
 |---|---|---|
-| `Connect-Nats-Version` | open | 协议版本，v1 = `1` |
+| `Connect-Protocol-Version` | open（必需）/ready（回显） | Connect-over-NATS 协议版本，v1 = `1` |
 | `Connect-Stream` | open | 流 ID（NUID/随机串） |
 | `Connect-Procedure` | open | 完整 procedure（冗余，便于排障） |
-| `Connect-Stream-Type` | open | `unary/server/client/bidi`（防御性校验） |
+| `Connect-Stream-Type` | open | `unary/server/client/bidi`；注册表冲突时以注册表为准，未知方法时供传输层 reader 判定请求方向何时结束（protocol.md §5.3） |
 | `Connect-Codec` | open/ready | `proto` / `json` |
-| `Connect-Encoding` | msg/headers/end | `identity` / `gzip` / ... |
+| `Connect-Content-Encoding` | open/ready | 该方向消息载荷的压缩算法，`identity` 表示不压缩 |
 | `Connect-Accept-Encoding` | open | 客户端可接受的响应编码 |
+| `Connect-Compressed` | open/msg | 该帧 payload 是否已压缩（等价于 connect envelope 的 flags 位） |
 | `Connect-Timeout-Ms` | open | 剩余预算（相对时长，避免时钟偏差） |
 | `Connect-Has-Message` | open | payload 是否是第一条请求消息 |
-| `Connect-Half-Close` | open | 请求方向是否已结束 |
 | `Connect-Request-Subject` | open | `reqInbox`；**服务端必须校验** |
 | `Connect-Window` | open/ready | 该方向的接收窗口（消息条数） |
 | `Connect-Seq` | msg | 该方向单调递增序号，从 1 开始 |
 | `Connect-Consumed` | 任意帧 | 该方向累计已消费条数（单调） |
-| `Connect-Code` | end | 状态码 token（仅镜像，权威值在 payload） |
-| `Connect-Req-<Key>` / `Connect-Res-<Key>` / `Connect-Trailer-<Key>` | 各帧 | 用户 metadata |
+| `Connect-Req-<Key>` / `Connect-Res-<Key>` | 各帧 | 用户 metadata（request header / response header） |
 | 以 `-Bin` 结尾的 key | 各帧 | base64（RawStdEncoding，与 connect 一致） |
 
+- 词汇表刻意复用 connect 协议已有的名字：`Connect-Protocol-Version`、`Connect-Content-Encoding`、`Connect-Accept-Encoding`、`Connect-Timeout-Ms` 与 `connecthttp/protocol_connect.go:42-46` 完全一致。
+- **不存在** `Connect-Trailer-*`（trailer 随 `end` 的 `metadata` 走）与 `Connect-Code`（状态码在 `end` 的 payload 里），避免同一个语义出现两个来源。
 - 用户 header 与保留 header 通过前缀隔离，用户即使设置 `Connect-Frame` 也只会变成 `Connect-Req-Connect-Frame`。
 - `nats.Header` 大小写敏感，写入/读出都统一 `textproto.CanonicalMIMEHeaderKey`。
 - header 值不能含 `\r`/`\n`；发送前校验，失败返回 `InvalidArgument`。
 
 ### 4.4 状态载荷（end）
 
-v1 用 JSON，便于 `nats` CLI 直接查看；`Connect-Nats-Version` 为将来切 proto 留口子：
+`end` 直接采用 connect 协议的 end-stream message（`connecthttp/protocol_connect.go:1322` 的 `connectEndStreamMessage`），不另造格式：
 
 ```json
 {
-  "code": "not_found",
-  "message": "user 42",
-  "details": [
-    {"type": "google.rpc.RetryInfo", "value": "<base64>", "debug": "<base64>"}
-  ]
+  "error": {
+    "code": "not_found",
+    "message": "user 42",
+    "details": [
+      {"type": "google.rpc.RetryInfo", "value": "CgIIPA", "debug": {"attempt": 1}}
+    ]
+  },
+  "metadata": {
+    "X-Trace-Id": ["abc123"]
+  }
 }
 ```
 
-- `code` 为空表示成功。
-- `details` 对应 `connect.ErrorDetail{Type, Value, Debug}`。
-- trailer 仍放在 `end` 的 `Connect-Trailer-*` header 里。
+- `error` 缺省或 `null` 表示成功；零长度 payload 等价于「成功、无 trailer」。
+- `error.details[].value` 是 raw-std base64；`debug` 是任意 JSON 值（**不是** base64）。
+- `metadata` 就是 `CallInfo.ResponseTrailer()`，因此 trailer 不受 header 预算限制，也不需要单独的帧。
+- `error.code` 未知时保留 `message`/`details`，code 落到 `Unknown`（与 connect 的宽松反序列化一致）。
+- 超限降级顺序：先去 `details`，仍超限则整体替换为 `{"error":{"code":"resource_exhausted"}}`。
+- 服务端可以在 `ready` 之前就发 `end`（提前终止，如版本不符、codec 不支持、并发超限）；客户端必须接受，此时没有 `ready`。
+- 没有订阅者时 nats-server 会回一条 `Status: 503` 状态消息（不是帧），映射为 `Unavailable`。
 
 ### 4.5 四种 RPC 的时序
 
@@ -232,16 +248,18 @@ v1 用 JSON，便于 `nats` CLI 直接查看；`Connect-Nats-Version` 为将来�
 ```
 client                                  NATS                                 server
   SUB respInbox
-  PUB open (Reply=respInbox, HasMsg=1, HalfClose=1, Window=16)
-        payload = req  ────────────────────────────────────────────────────>
-                                                                         SUB reqInbox
-                                        <────────────────────────────────  ready
-                                                                         Server.Call
-                                        <────────────────────────────────  msg(seq=1, res headers)
-                                        <────────────────────────────────  end(trailers, ok)
+  PUB open (Reply=respInbox, HasMsg=1, Window=16)  payload=req ───────────>
+                                                                      SUB reqInbox
+                                       <───────────────────────────────  ready
+  PUB close-send ──────────────────────────────────────────────────────>
+                                                                      Server.Call
+                                       <───────────────────────────────  msg(seq=1, res headers)
+                                       <───────────────────────────────  end(error 缺省, metadata)
   Receive→res, Receive→io.EOF
-  UNSUB respInbox / reqInbox                                                   UNSUB reqInbox
+  UNSUB respInbox / reqInbox                                              UNSUB reqInbox
 ```
+
+`close-send` 在 `ready` 之后才发布。unary 的服务端不必等它（`Spec.StreamType`，未知方法时用客户端声明的 `Connect-Stream-Type`，已经说明只有一条请求），收到第 1 条即可把请求方向视为结束；随后到达的 `close-send` 被忽略。这样四种流型的客户端状态机完全一致，代价只是每次 unary 多一条极小的消息。
 
 **服务端流**：同一元，只是服务端连续发 `msg(seq=1..N)`；客户端在 `Receive` 返回后补 credit。
 
@@ -250,8 +268,8 @@ client                                  NATS                                 ser
 ```
 client                                          server
  SUB respInbox
- PUB open (HasMsg=0/1, HalfClose=0)  ─────────> SUB reqInbox
-                                     <───────── ready(window=16)
+ PUB open (HasMsg=0/1)  ─────────────────────> SUB reqInbox
+                                     <───────── ready(window=16, content-encoding)
  PUB msg(seq=1..N)  ──────────────────────────> reader 入队；handler Receive()
                                      <───────── credit(Consumed=k)
  PUB close-send  ─────────────────────────────> Receive → io.EOF
@@ -260,7 +278,7 @@ client                                          server
  Receive→res, Receive→io.EOF
 ```
 
-**双向流**：两个方向同时跑上面的发送/接收循环；`close-send` 只关闭 C→S 方向，服务端仍可继续 `Send`；服务端以返回结束整个 RPC。详见 §7。
+**双向流**：两个方向同时跑上面的发送/接收循环；`close-send` 只结束请求方向，服务端仍可继续 `Send`；服务端以返回结束整个 RPC。详见 §7。
 
 ---
 
@@ -286,7 +304,7 @@ func (t *Transport) Close() error
 type clientStream struct {
     t    *Transport
     spec connect.Spec
-    info *connect.CallInfo
+    info *connect.CallInfo // 取自 ctx：connect.CallInfoForClientContext(ctx)
 
     reqSubject  string
     respSubject string
@@ -302,7 +320,8 @@ type clientStream struct {
     opened     bool
     ready      bool
     sendClosed bool
-    endErr     error // 终止错误；nil 表示 io.EOF
+    outbox     []*nats.Msg // ready 之前只能发 open，其余帧在此排队
+    endErr     error       // 终止错误；nil 表示 io.EOF
     aborted    bool
 
     sent     int // 已发布 msg 数
@@ -310,30 +329,33 @@ type clientStream struct {
     window   int
     credited int // 已上报的消费数
 
+    seq     int         // 已收到的最大序号
     pending []frameData // reader 已收取、尚未交给 Receive 的消息
 }
 ```
+
+> `Transport.NewClientStream` 的签名只有 `(ctx, spec)`，`CallInfo` 不在参数里：MUST 用 `connect.CallInfoForClientContext(ctx)` 取出（与 `connectinprocess/stream.go:196` 相同），然后把 `Spec`、`Protocol`、`Codec`、`RequestEncoding`、`ResponseEncoding`、`TransportInfo` 填进去。ctx 里没有 `CallInfo` 时（用户直接使用 `Transport`）各字段留空，不得 panic。
 
 ### 5.2 状态机
 
 | 状态 | 进入条件 | `Send` | `Receive` | `CloseSend` | `Close` / ctx |
 |---|---|---|---|---|---|
 | `new` | 构造 | 发 open（带本条消息） | 发 open（无消息）后等待 | 发 open（无消息），记录待发 | 本地清理 |
-| `opening` | open 已发、未 `ready` | 阻塞等 `ready`（首条已随 open 发出的除外） | 阻塞 | 记录，待 `ready` 后发 | 尽力发 `cancel` |
-| `open` | 收到 `ready` | 受 credit 约束发 `msg` | 从 pending 取 | 发 `close-send` → `half-closed` | 发 `cancel` + 退订 |
-| `half-closed` | `close-send` 已发 | `io.EOF` | 继续收（并继续补 credit） | no-op | 发 `cancel` + 退订 |
+| `opening` | open 已发、未 `ready` | 阻塞等 `ready`（首条已随 open 发出的除外） | 阻塞 | 记录，待 `ready` 后发 | 按 §10.5 的宽限期处理，见 §10.5 |
+| `open` | 收到 `ready` | 受 credit 约束发 `msg` | 从 pending 取 | 发 `close-send` → `send-closed` | 发 `cancel` + 退订 |
+| `send-closed` | `close-send` 已发 | `io.EOF` | 继续收（并继续补 credit） | no-op | 发 `cancel` + 退订 |
 | `ended` | 收到 `end` | `io.EOF` | 耗尽 pending 后返回 `endErr`/`io.EOF` | no-op | no-op |
-| `aborted` | cancel/ctx/协议错 | 返回终止错误 | 丢弃 pending，返回终止错误 | no-op | no-op |
+| `aborted` | cancel/ctx/协议错/keepalive | 返回终止错误（不是 `io.EOF`） | 丢弃 pending，返回终止错误 | no-op | no-op |
 
 ### 5.3 操作语义
 
 | 操作 | 行为 |
 |---|---|
-| `SendHeaders` | 首次调用发布 `open`（无 payload，`HalfClose=0`）；之后幂等返回 nil |
-| `Send` | 未 open：发布 `open` 并把本条消息放进 payload（`HasMsg=1`）；已 open 未 ready：阻塞等 ready；已半关闭或收到 `end`：`io.EOF`；窗口满：阻塞等 credit |
-| `CloseSend` | 发送一次 `close-send`；幂等；若已 terminal 则 no-op；在 `opening` 时延迟到 `ready` 之后 |
-| `Receive` | 取一条 `msg` 解码；到达 `end` 时返回 `endErr` 或 `io.EOF`；一元/客户端流做“恰好一条”校验 |
-| `Close` | `cancel()` + `cancel` 帧（若已 open 且未 terminal）+ `sub.Unsubscribe()`；幂等；唤醒 pending 调用 |
+| `SendHeaders` | 首次调用发布 `open`（无 payload）；之后幂等返回 nil。header 在 open 发布后即视为冻结（connect 约定） |
+| `Send` | 未 open：发布 `open` 并把本条消息放进 payload（`HasMsg=1`）；已 open 未 ready：阻塞等 ready；已 `send-closed`：`io.EOF`；收到远端 `end`：`io.EOF`；本地已 aborted：返回终止错误；窗口满：阻塞等 credit |
+| `CloseSend` | 发一次 `close-send`（未 ready 时排队）；幂等；已 terminal 则 no-op。unary/server-stream 同样会发，服务端忽略即可，保持四种流型一致 |
+| `Receive` | 首次调用也会触发 `open`（connect 契约：第一个 `Send` **或** `Receive` 都会 flush 请求头并开流，`connect.go:437` 起）；取一条 `msg` 解码；到达 `end` 时先把 `metadata` 写入 trailer，再返回 `endErr` 或 `io.EOF`；一元/客户端流做「恰好一条」校验 |
+| `Close` | `cancel()` + 若已 ready 则发 `cancel` + 退订；未 ready 时按 §10.5；幂等；唤醒 pending 调用 |
 | 并发 | `Send` 与 `Receive` 可并发；`Send` 自身串行化；`Close` 可并发于 `Receive` |
 
 **一元/客户端流的响应基数校验**（对齐 connecthttp）：
@@ -357,14 +379,20 @@ type clientStream struct {
 for msg := range frames:
     refresh lastSeen
     if sub.Dropped() > 0: fail(DataLoss); return
+    if msg has no Connect-Frame and has Status: fail(Unavailable); return   // NATS 503 状态消息
     switch frame:
-      ready:   window = ...; codec = ...; ready = true; broadcast
-      headers: copy to CallInfo.ResponseHeader()
+      ready:   window, codec, responseEncoding = parse(); ready = true
+               copy Connect-Res-* to CallInfo.ResponseHeader()
+               flush outbox (close-send / credit / ping 按序发布); broadcast
+      headers: copy Connect-Res-* to CallInfo.ResponseHeader()
       msg:     if seq != lastSeq+1: fail(DataLoss); return
-               lastSeq = seq; pending.push(data); maybeCredit()
+               lastSeq = seq
+               pending.push(decompress-if-flagged(data)); maybeCredit()
       credit:  consumed = max(consumed, n); broadcast
-      ping:    // no-op
-      end:     endErr = decodeStatus(); stop keepalive; broadcast; return
+      ping:    // no-op，仅刷新 lastSeen
+      end:     err, trailer = decodeEndStreamMessage(payload)
+               info.ResponseTrailer() = trailer
+               endErr = err; stop keepalive; broadcast; return      // 允许 ready 之前到达（提前终止）
       default: fail(Internal); return
 ```
 
@@ -397,27 +425,29 @@ func (s *Service) Shutdown(ctx context.Context) error
 - 遍历 `server.Specs()`，按“服务子树”分组；
 - 每个服务一个 `QueueSubscribe(serviceSubject, queueGroup, callback)`；
 - 进程内维护 `map[fullSubject]connect.Spec`；
-- 未知方法：构造 `Spec{Procedure: ..., StreamType: StreamTypeBidi}`，交给 `Server.Call`（与 connecthttp 的 unknown 处理一致）；
+- 未知方法：直接交给 `Server.Call`。core 会以 `Spec{Procedure, StreamType: StreamTypeBidi}` 调用 unknown handler（`connect.go:357`），这个 `Spec` 无法被传输层覆盖；因此需要「按客户端声明决定请求方向何时结束」的是**传输层自己的 reader**（见 §6.3），而不是 unknown handler 拿到的 `Spec`；
 - `Mount` 是同步安装：任一订阅失败立即返回错误；`Server.Register` 之后不得再变更注册表。
 
 ### 6.2 dispatch
 
 NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重活或阻塞：
 
-1. 解析 `open`，校验版本/流类型/subject 前缀/service 归属（不一致则静默丢弃）；
-2. 查路由表取 `Spec`；
+1. 解析 `open`，校验 `Connect-Protocol-Version`、流类型、subject 前缀、service 归属（不一致则静默丢弃）；
+2. 查路由表取 `Spec`（未注册时用 open subject 对应的 `Spec` 占位，`StreamType` 取客户端声明值）；
 3. 用信号量限制并发（`WithMaxConcurrentCalls`）；超限直接回 `end` + `ResourceExhausted`；
 4. `ChanSubscribe(reqInbox, capacity=window+controlSlack)`；
-5. 起一个 goroutine：先发 `ready`，再 `server.Call(...)`；
+5. 起一个 goroutine：先发 `ready`（含 codec、响应编码、服务端窗口），再构造 `*connect.CallInfo{Spec: spec, Protocol: "nats", Codec: ..., RequestEncoding: ..., ResponseEncoding: ..., TransportInfo: &ServerInfo{...}}`，调 `server.Call(ctx, spec.Procedure, info, stream)`；
 6. handler 返回后走统一 `finalize(err)`：发 `end`、退订、取消 ctx、释放信号量、注销 keepalive。
+
+> `Server.Call` 的签名是 `Call(ctx, procedure string, info *CallInfo, stream ServerStream) error`（`connect.go:348`）——不接收 `Spec`，`CallInfo` 由传输层构造。`Procedure` 必须与 `CallInfo.Spec.Procedure` 一致。
 
 ### 6.3 ServerStream
 
 | 成员 | 行为 |
 |---|---|
-| `Receive` | 先返回 open 里的预取消息（若有）；之后从 reqInbox 通道取 `msg` 解码；`close-send` → `io.EOF`；`cancel` → ctx 错误；一元/服务端流额外做“0 条/多条”校验 |
+| `Receive` | 先返回 open 里的预取消息（若有）；之后从内部队列取 `msg` 解码；队列已 EOF 则返回 `io.EOF`；已 terminating 则返回终止错误。**请求方向何时结束由 reader 判定**（下表），`Receive` 只消费结论 |
 | `SendHeaders` | 若尚未发送过任何响应帧，发 `headers` 帧；之后幂等 |
-| `Send` | 首次自动 flush 响应头；等 credit；发布 `msg`（带 seq）；更新 `SendStats` |
+| `Send` | 首次自动 flush 响应头；等 credit；按响应编码压缩（必要时带 `Connect-Compressed`）；发布 `msg`（带 seq）；更新 `SendStats` |
 | 结束 | 由 handler 返回触发，不是由 stream 触发 |
 
 **后台 reader 同样必需**：服务端流式 handler 通常不调用 `Receive`，但客户端的 `cancel`/`ping`/`credit` 仍要处理。reader 负责：
@@ -426,35 +456,43 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 - `ping` → 刷新 `lastSeen`；
 - `cancel` → 取消 handler ctx；
 - `close-send` → 标记 rxEOF；
+- `msg` → 入队；若该 RPC 是 **single-request**（注册表为 `unary`/`server`，或未知方法时客户端声明为 `unary`/`server`）且这是第 1 条，则同时标记 rxEOF，随后的 `close-send` 被忽略；若在 rxEOF 之后仍收到 `msg`，判 `Internal`；
 - 序号缺口 / `sub.Dropped() > 0` → `finalize(DataLoss)`。
+
+> 把 cardinality 判断放在 reader 而不是 `Receive` 里，是因为 handler 可能一次都不调用 `Receive`（服务端流、bidi 的纯发送场景）。`connecthttp` 的 `singleRequest` 同样是 transport 侧的控制位（`connecthttp/server_stream.go:122`）。
 
 ### 6.4 finalize
 
 `finalize` 用 `sync.Once` 保证只发一次 `end`：
 
-1. 若已被取消：不发 `end`；
-2. 否则 `scrubHandlerError(err)`，序列化为状态；
+1. 若已被取消（收到 `cancel`、ctx 到期、keepalive 判定对端死亡）：不发 `end`；
+2. 否则 `scrubHandlerError(err)`，与 `CallInfo.ResponseTrailer()` 一起序列化为 end-stream message；
 3. 先 flush 响应头（若还没发过）；
-4. 发布 `end`（带 trailer）；
+4. 发布 `end`（payload 里带 `error` 与 `metadata`）；
 5. 退订 reqInbox、停止 keepalive、取消 ctx、释放并发名额。
 
 **panic**：dispatch goroutine 内 `recover`，映射为 `CodeInternal`，本地日志保留堆栈。NATS 回调没有 net/http 那样的兜底，不 recover 会直接崩进程。
 
-**scrub**：复制 `connecthttp/error.go` 的 `scrubHandlerError` 逻辑（约 20 行），后续可考虑向 core 提一个导出 helper：
+**scrub**：复制 `connecthttp/error.go:109` 的 `scrubHandlerError` 逻辑（约 20 行），后续可考虑向 core 提一个导出 helper：
 
-- 本地 `*connect.Error`：保留 code/message/details；
+- 本地 `*connect.Error`（`!IsRemote()`）：保留 code/message/details；
 - remote error：`Internal` 且 message 为空；
-- `context.Canceled` / `context.DeadlineExceeded`：保留对应 code；
-- 其他：`Unknown` 且 message 为空。
+- `context.Canceled` → `Canceled`；`context.DeadlineExceeded` / `os.ErrDeadlineExceeded` → `DeadlineExceeded`；
+- 其他：`Unknown` 且 message 为空；
+- 原始 error 一律用 `WithCause` 挂在新错误上，只留本地（cause 不上线）。
+
+对称地，客户端从 `end` 解出的错误 MUST 调 `WithRemote()`（`connect.go:1068`），否则用户侧拦截器再次 scrub 时会把服务端错误当成本地 handler 错误，message 与 details 被抹掉。
 
 ### 6.5 优雅退出
 
 `Service.Shutdown(ctx)`：
 
 1. 退订所有 procedure 订阅（新 open 会得到 503 → `Unavailable`）；
-2. 对活跃流发 `end` + `Unavailable`（可选先发自定义 `goaway` 让客户端重试）；
+2. 对活跃流发 `end` + `Unavailable`；
 3. 取消所有 handler ctx，等待 `ctx` 到期；
 4. 不主动关闭用户传入的 `*nats.Conn`（连接所有权归调用方）。
+
+不做连接级的 drain 广播（即 gRPC 的 GOAWAY 类信号）：NATS 没有共享连接、没有流序，发布者也无法据此改变路由；`Unavailable` 就是唯一的重试信号。见 decisions.md ADR-020。
 
 ---
 
@@ -471,14 +509,15 @@ bidi 复用两-subject 会话：`reqInbox` 与 `respInbox` 方向独立，客户
 
 生成代码完全不变：`PingService.CumSum` 的客户端/服务端 wrapper 只暴露 `SendHeaders/Send/CloseSend/Receive/Close` 与 `Receive/SendHeaders/Send`。
 
-### 7.2 半关闭语义
+### 7.2 请求方向结束（`close-send`）
 
-> **不变式**：`close-send` 只关闭**数据方向**，不关闭 subject，也不停止 credit/ping。客户端在 `CloseSend` 之后仍然要为自己收到的服务端消息继续补 credit，否则服务端的 `Send` 会在窗口耗尽后永久阻塞。
+> **不变式**：`close-send` 只结束**请求方向**，不关闭 subject，也不停止 credit/ping。客户端在 `CloseSend` 之后仍然要为自己收到的服务端消息继续补 credit，否则服务端的 `Send` 会在窗口耗尽后永久阻塞。
 
 - `close-send` 之后客户端不再发 `msg`，但继续发 `credit`/`ping`/`cancel`；
 - 服务端收到 `close-send` 后 `Receive` 返回 `io.EOF`（先耗尽已入队请求），但仍可 `Send`；
 - 服务端不退订 `reqInbox`，直到 `finalize`；
-- `close-send` 后再收到 `msg` 视为协议错误（`Internal`）。
+- `close-send` 后再收到 `msg` 视为协议错误（`Internal`）；
+- `ready` 之前不发布 `close-send`：它必须排队到 `ready` 之后（见 §4.2 的说明）。
 
 ### 7.3 服务端状态机（bidi）
 
@@ -532,7 +571,7 @@ bidi 的 credit 帧如果每条消息都单独发，会把消息数翻倍。规�
 - 客户端慢：服务端的 `Send` 被挡住，服务端流式 handler 自然减速；
 - 只有对端无视 credit 时才会触发 NATS 的 channel 满 → 丢消息 → `sub.Dropped() > 0` → `DataLoss`。
 
-### 7.6 服务端没有半关闭
+### 7.6 服务端没有 `CloseSend`
 
 `connect.ServerStream` 没有 `CloseSend`，所以：
 
@@ -556,11 +595,13 @@ handler 返回 → 发 `end` → 退订 `reqInbox`。客户端可能还有若干
 | 维度 | connecthttp | connectnats |
 |---|---|---|
 | bidi 前提 | HTTP/2 全双工 | 无额外前提，NATS 天然全双工 |
-| 半关闭 | HTTP/2 流半关闭 | 显式 `close-send` 帧 |
-| 流控 | HTTP/2 窗口 | 自建 credit 窗口 |
+| 请求方向结束 | HTTP/2 END_STREAM（由 `CloseSend` 触发） | 显式 `close-send` 帧（同样由 `CloseSend` 触发） |
+| 流控 | HTTP/2 窗口 | 自建 credit 窗口（消息条数） |
 | 多路复用 | 每 RPC 一条 HTTP 流 | 每 RPC 两个 subject，共享连接 |
 | 背压单位 | 字节 | 消息条数（v1），字节窗口为扩展 |
 | 丢消息 | 连接错误 | 序号缺口 → `DataLoss` |
+| 状态与 trailer | HTTP 状态 + trailer header / end-stream message | `end` 的 end-stream message（两者合一） |
+| 编码协商 | `Content-Type` + `Connect-Content-Encoding` | `open`/`ready` 上的同名 header |
 
 ---
 
@@ -571,7 +612,7 @@ handler 返回 → 发 `end` → 退订 `reqInbox`。客户端可能还有若干
 - `open` 带客户端接收窗口 `Connect-Window`；`ready` 带服务端接收窗口。
 - 两侧窗口独立，允许非对称配置。
 - 发送方维护 `sent` 与 `consumed`，仅当 `sent - consumed < window` 时才允许 `Send`，否则阻塞。
-- 接收方每消费一条（`Receive` 从 pending 取走）就推进 `Connect-Consumed`（累计值，单调、幂等）。
+- 接收方每消费一条（`Receive` 从 pending 取走）就推进本地 `recvTotal`；按 protocol.md §8.3 的阈值发布 `Connect-Consumed`（累计值，单调、幂等，可挂在任意出站帧上）。
 - 默认窗口 16；`WithWindow` 可调。
 
 ### 8.2 与 NATS pending 限制的关系
@@ -607,9 +648,12 @@ handler 返回 → 发 `end` → 退订 `reqInbox`。客户端可能还有若干
 | `nats.ErrHeadersNotSupported` | `Unimplemented`（部署/版本问题） |
 | `nats.ErrConnectionClosed` / `ErrConnectionDraining` / 重连缓冲溢出 | `Unavailable` |
 | `sub.Dropped() > 0` 或 `Connect-Seq` 缺口 | `DataLoss` |
-| 帧格式错误、缺必需 header | `Internal` |
-| 未知 `Connect-Nats-Version` | `Unimplemented` |
-| 未知 codec / 压缩算法 | `Unimplemented` |
+| 帧格式错误、缺必需 header、`Connect-Compressed` 与编码矛盾、metadata 方向串台 | `Internal` |
+| `Connect-Protocol-Version` 缺失或不可解析 | `InvalidArgument`（与 connect 一致） |
+| `Connect-Protocol-Version` 不是本实现支持的版本 | `Unimplemented`（NATS 无法做内容协商降级） |
+| 未知 codec | `Unimplemented` |
+| 不支持的 `Connect-Content-Encoding` / `Connect-Accept-Encoding` | `Unimplemented` |
+| `end` 的 `error.code` 未知 | `Unknown`，保留 message/details |
 | 非法 header（含 CR/LF、非法 subject） | `InvalidArgument` |
 | 客户端 ctx 取消 | `Canceled`（本地） |
 | 客户端 deadline | `DeadlineExceeded`（本地） |
@@ -618,11 +662,12 @@ handler 返回 → 发 `end` → 退订 `reqInbox`。客户端可能还有若干
 | handler remote error | `Internal`，空 message |
 | handler `*connect.Error` | 原样 |
 | server 并发超限 | `ResourceExhausted` |
+| `end` 序列化超过 `max_payload` | `ResourceExhausted`（按 protocol.md §7.2 两步降级：先丢 details，仍超限则退化为不带 metadata 的 `resource_exhausted`） |
 | 客户端消失/keepalive 超时 | 服务端本地 `Canceled`，无需回帧 |
 
-### 9.2 状态载荷
+### 9.2 终止载荷
 
-见 [protocol.md](protocol.md) 的 Status 一节。`end` 的 payload 超过 `max_payload` 时，退化为不带 details 的 `ResourceExhausted`，details 只写本地日志。
+`end` 的 payload 就是 connect 的 end-stream message：`{"error": {...}, "metadata": {...}}`。规范见 [protocol.md](protocol.md) §7。超限时的降级顺序（先丢 `details`，再整体降级为 `resource_exhausted`）也在那里定义，实现不得自行发挥。
 
 ### 9.3 客户端错误标记
 
@@ -636,18 +681,21 @@ handler 返回 → 发 `end` → 退订 `reqInbox`。客户端可能还有若干
 |---|---|
 | `Send` 在服务端结束后返回 `io.EOF` | reader 收到 `end` 时置 terminal 并唤醒 `Send` |
 | `Receive` 读到 `io.EOF` 释放资源 | `end` 时退订、停 keepalive、释放 pending |
+| 首个 `Send` **或** `Receive` 都会 flush 请求头并开流 | `new` 状态的两个入口都调用 `publishOpen` |
 | 终止错误 sticky | `endErr` 只写一次，后续 `Receive` 返回同一错误 |
 | `Close` 幂等、可并发于 `Receive` | `sync.Once` + `cancel()` 先于退订 |
-| `SendHeaders` 幂等 | `opened` 标志 |
+| `SendHeaders` 幂等，且 header 在 flush 后冻结 | `opened` 标志 + 发布前快照 header |
 | header 只在首帧发送一次 | `headersSent` 标志 |
 | `CallInfo.ResponseHeader` 在首帧后可用 | `ready`/首个 `msg`/`headers` 时写入 |
-| `CallInfo.ResponseTrailer` 在 EOF 后可用 | `end` 帧写入 |
+| `CallInfo.ResponseTrailer` 在 EOF 时可用 | `end` 的 `metadata` 在 `Receive` 返回 `io.EOF` **之前**写入 |
+| `CallInfo.Codec` / `RequestEncoding` / `ResponseEncoding` | 反映 `open`/`ready` 的协商结果，`identity` 也显式写入 |
 | `SendStats`/`ReceiveStats` | marshal/unmarshal 前后记录未压缩/压缩大小 |
 | `CallInfo.Protocol` | `"nats"` |
+| `CallInfo` 的来源 | 客户端：`connect.CallInfoForClientContext(ctx)`；服务端：传输层构造后作为 `Server.Call(ctx, procedure, info, stream)` 的参数传入（`connect.go:348`） |
 | `CallInfo.PeerAddr` | 空（NATS 不暴露发布者地址），细节放 `TransportInfo` |
-| unary 0/2 条消息 | 客户端与服务端各自做基数校验 |
-| handler panic | recover → `Internal` |
-| remote error 不转发 | `scrubHandlerError` |
+| unary 0/2 条消息 | 客户端与服务端各自做基数校验，错误文案与 `connecthttp` 一致 |
+| handler panic | recover → `Internal`，message 不含 panic 值 |
+| remote error 不转发 | `scrubHandlerError`；客户端从 `end` 解出的错误 `WithRemote()` |
 | 拦截器/otelconnect | 全部通过 `CallInfo` 的 header 工作，无需感知 NATS |
 
 ---
@@ -685,11 +733,12 @@ func ServerInfoForContext(ctx context.Context) (*ServerInfo, bool)
 
 ### 12.1 subject 校验（必须）
 
-服务端收到 `open` 后必须校验：
+服务端收到 `open` 后必须校验（完整 13 步顺序见 [protocol.md](protocol.md) §11，subject 细则见 §2.3）：
 
-- `Connect-Request-Subject` 必须以配置的 inbox 前缀开头；
-- 不得包含 `*`、`>`、空白；
-- `msg.Reply`（respInbox）同样校验。
+- `Connect-Request-Subject` 必须以配置的 inbox 前缀开头；`msg.Reply`（respInbox）同样；
+- 两者都不得包含 `*`、`>`、空白、`/`，不得以 `.` 结尾；
+- 去掉 inbox 前缀后至少要有 2 个 token（`<nuid>.<stream>`），且最后一个 token 与方向一致（`.req` / `.resp`）；
+- `reqInbox` 与 `respInbox` 必须不同。
 
 否则恶意客户端可以让服务端订阅 `>`（相当于订阅全量消息），或让服务端向 `$SYS.>` 发布。这是 NATS 传输特有的注入面。
 
@@ -715,11 +764,11 @@ func ServerInfoForContext(ctx context.Context) (*ServerInfo, bool)
 
 ## 13. 扩展方向
 
-1. **chunk 帧**：`Connect-Msg-ID`、`Connect-Chunk-Index`、`Connect-Chunk-Count`，接收侧按 `readMaxBytes` 重组；用于突破 `max_payload`。
+1. **chunk 帧**：`Connect-Msg-Id`、`Connect-Chunk-Index`、`Connect-Chunk-Count`，接收侧按 `readMaxBytes` 重组；用于突破 `max_payload`。
 2. **JetStream 模式**：
    - 只把 C→S 方向持久化（unary、客户端流、可恢复上传）；
    - 用 `Connect-Stream` + `Connect-Seq` 做去重窗口；
-   - 增加 `Connect-Resume-From` 与 `ack` 帧；
+   - 增加 `Connect-Resume-From` 与 `ack` 帧（新增帧属于破坏性变更，需提升 `Connect-Protocol-Version`，见 protocol.md §13）；
    - 代价是每流 consumer、清理策略（max age）与吞吐下降，建议独立开关。
 3. **单连接多路复用**：客户端用一个 `<inboxPrefix>.<nuid>.>` 通配订阅 + token 分发，避免每流一个订阅；服务端可按客户端前缀缓存订阅（需要额外的“前缀注册”握手）。
 4. **NATS micro 发现**：只发布 `$SRV` 元数据，供监控/发现，不参与数据面。
@@ -760,6 +809,7 @@ func WithCompressMinBytes(int) Option
 func WithReadMaxBytes(int) Option
 func WithSendMaxBytes(int) Option
 func WithWindow(int) Option
+func WithReadBuffer(int) Option
 func WithKeepalive(interval, timeout time.Duration) Option
 func WithMaxConcurrentCalls(int) Option
 func WithSendStallTimeout(time.Duration) Option
@@ -804,7 +854,7 @@ func WithSendStallTimeout(time.Duration) Option
 | 无端到端流控（若实现错误） | 慢消费者丢消息/内存膨胀 | credit + channel 容量 + `Dropped()` 检测 |
 | per-stream 订阅成本 | 大量并发流时内存/订阅数上升 | 用 `ChanSubscribe` 小 channel；后续单连接多路复用 |
 | `allow_responses` 默认只允许 1 条响应 | 流式部署失败 | 文档 + 启动时检测/告警（可选） |
-| 服务端无半关闭 | 某些 bidi 业务无法表达 | 文档说明；消息层表达或拆流 |
+| `ServerStream` 没有 `CloseSend` | 某些 bidi 业务无法表达“先停止发送、继续接收” | 文档说明；消息层表达或拆流 |
 | 重连导致流中断 | 长连接 bidi 不可用 | 明确 v1 不支持续传；应用重开流 |
 | 大消息超过 1 MiB | 调用失败 | `ResourceExhausted` + 文档；chunk 扩展 |
 | `nats.Header` 大小写敏感 | metadata 丢失/重复 | 统一 canonicalize + 测试 |
@@ -814,15 +864,16 @@ func WithSendStallTimeout(time.Duration) Option
 
 ## 17. 开放问题
 
-尚未定稿的取舍集中记录在 [decisions.md](decisions.md) 的「待决」一节，避免两处漂移：
+尚未定稿的取舍集中记录在 [decisions.md](decisions.md) 的「待决问题」一节，避免两处漂移：
 
-| 编号 | 问题 |
-|---|---|
-| Q1 | 是否需要 `goaway` 帧（优雅退出时引导客户端重试） |
-| Q2 | v1 是否引入字节窗口，还是仅消息窗口 |
-| Q3 | 未知方法的 `Spec.StreamType` 是否允许客户端声明（当前固定 `Bidi`） |
-| Q4 | `Mount` 之后如何支持动态注册（`Service.Reload`） |
-| Q5 | 是否做单连接多路复用（一个通配 inbox 降低订阅数） |
-| Q6 | 是否内置 unary 重试拦截器（仅当 `IdempotencyLevel` 允许） |
+| 编号 | 问题 | 状态 |
+|---|---|---|
+| Q1 | 是否需要 `goaway` 帧（优雅退出时引导客户端重试） | 已关闭：不做，见 ADR-020 |
+| Q2 | v1 是否引入字节窗口，还是仅消息窗口 | 待决 |
+| Q3 | 未知方法的 `Spec.StreamType` 是否允许客户端声明 | 已关闭：core 固定 `Bidi`，改由传输层 reader 按声明值判定（protocol.md §5.3） |
+| Q4 | `Mount` 之后如何支持动态注册（`Service.Reload`） | 待决 |
+| Q5 | 是否做单连接多路复用（一个通配 inbox 降低订阅数） | 待决 |
+| Q6 | 是否内置 unary 重试拦截器（仅当 `IdempotencyLevel` 允许） | 待决 |
+| Q7 | 是否引入 `Connect-Retryable` header（仅未派发时置位） | 待决 |
 
-已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-016。
+已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-021。

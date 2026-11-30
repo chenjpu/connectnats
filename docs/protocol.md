@@ -2,12 +2,14 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | Draft v0.1（规范性文档） |
-| 协议版本 | `1`（`Connect-Nats-Version: 1`） |
-| 依赖 | connect-go v2 的 `connect.Spec` / `connect.Code` 语义；nats.go v1.56+ 的 header 支持 |
-| 关联文档 | [design.md](design.md)、[development-plan.md](development-plan.md) |
+| 状态 | Draft v0.2（规范性文档） |
+| 协议版本 | `1`（`Connect-Protocol-Version: 1`） |
+| 语义基准 | connect-go v2 的 `connect.Spec` / `connect.ClientStream` / `connect.ServerStream` / `connect.CallInfo` / `connect.Error` |
+| 关联文档 | [design.md](design.md)、[development-plan.md](development-plan.md)、[decisions.md](decisions.md) |
 
 本文中的 **MUST**、**MUST NOT**、**SHOULD**、**MAY** 按 RFC 2119 解释。
+
+> **设计准则**：本协议不定义 connect 没有的概念。凡 connect 已经定义的（流生命周期、三组 header、错误模型、codec 与压缩协商），一律照搬其语义与词汇；凡是 connect 没有的（`ready`、credit 窗口、序号、`cancel`、`ping`），都必须在文中注明「NATS 缺少 X，因此补充 Y」，不得借用其他 RPC 框架的概念。
 
 ---
 
@@ -20,7 +22,8 @@
 | `reqInbox` | 单个 RPC 内客户端发布、服务端订阅的 subject |
 | `respInbox` | 单个 RPC 内服务端发布、客户端订阅的 subject |
 | C→S / S→C | 客户端到服务端 / 服务端到客户端 |
-| 数据方向 | 只承载 `msg` 帧的语义方向；由 `close-send` 关闭 |
+| 数据方向 | 只承载 `msg` 帧的语义方向；由 `close-send` 结束 |
+| 控制帧 | 不带用户消息的帧：`ready`、`headers`、`close-send`、`end`、`cancel`、`credit`、`ping` |
 | 帧 | 一条 NATS 消息，header 至少含 `Connect-Frame` |
 | 窗口 | 接收方允许在途未消费的消息条数 |
 
@@ -46,12 +49,15 @@ respInbox    : <inboxPrefix>.<nuid>.<streamToken>.resp
 
 - `subjectPrefix` 默认 `connect.rpc`，可配置，MUST 不含通配符与空白。
 - `serviceToken` = procedure 去掉前导 `/` 后、第一个 `/` 之前的部分。
-- `methodToken` = 第一个 `/` 之后的部分。
-- procedure 中出现第二个 `/` 时，`methodToken` 为其后全部内容，且 `/` MUST 被替换为 `.`（保护 subject 层级）。
+- `methodToken` = 第一个 `/` 之后的部分，将其中的每个 `/` 替换为 `.`（保护 subject 层级）；**原始方法部分 MUST NOT 含 `.`**（替换产生的 `.` 不受此限）。
 - `serviceToken`、`methodToken` MUST 非空，MUST NOT 含空白、`*`、`>`。
 - `inboxPrefix` 默认 `_INBOX`。
 - `streamToken` 为 22 字符以上的不可预测随机串（推荐 NUID 或 16 字节 base32）。
 - `nuid` 为该连接级随机串，可由 `nats.Conn.NewInbox()` 派生，仅用于让同一客户端的 inbox 聚在同一子树，便于 ACL 收窄。
+
+> 为什么 method 里不允许 `.`：protobuf 生成代码的 method 名恒为单个标识符，不含 `.` 也不含 `/`。禁止 `.` 消除了**同一 service 内**的碰撞——否则 `/a/B.c`（method `B.c`）与 `/a/B/c`（method `B/c`）会落到同一个 subject 上，服务端拿到 `prefix.a.B.c` 时无法知道客户端想调哪个方法。
+>
+> 跨 service 的重叠无法靠编码消除（service 名本身含 `.`，`prefix.a.B.c` 既可以理解为 service `a.B` + method `c`，也可以理解为 service `a` + method `B.c`）。协议用两项校验共同消歧：**subject 必须等于由 `Connect-Procedure` 正向计算的结果**（§11 第 6 步），且 **procedure 的 service 必须等于当前订阅所属 service**（§11 第 5 步）。两项同时成立时，只有一种解释能通过；其余解释要么静默丢弃（service 不符），要么 `InvalidArgument`（subject 不符）。
 
 示例：
 
@@ -62,6 +68,15 @@ service sub connect.rpc.connect.ping.v1.PingService.>
 reqInbox    _INBOX.A1B2C3.<streamToken>.req
 respInbox   _INBOX.A1B2C3.<streamToken>.resp
 ```
+
+非常规但合法的 procedure（method 内含 `/`）：
+
+```
+procedure   /acme.Admin/Users/List
+open        connect.rpc.acme.Admin.Users.List
+```
+
+> `/acme.Admin/Users.List` 是非法 procedure：method 部分含 `.`，与上例产生同一 subject。
 
 ### 2.2 订阅规则
 
@@ -80,7 +95,14 @@ service 名本身含 `.`（如 `connect.ping.v1.PingService`），因此订阅 `
 - 不相等时 MUST **静默丢弃**：不回复 `end`、不占用并发名额、不建立订阅、不计为协议错误（可加计数指标）；
 - 之所以不能回复 `Unimplemented`：真正的实例也会收到同一条 `open`，两个 `end` 竞争会让客户端提前终止。静默丢弃是唯一安全的选择。
 
-这项校验同时也把「procedure 与 subject 不一致」的伪造请求挡在路由之外。
+区分两种「不一致」：
+
+| 情形 | 处理 |
+|---|---|
+| service 与订阅不符（跨订阅投递，§2.2.1 本节的场景） | 静默丢弃 |
+| service 与订阅相符，但收到的 subject 不等于由完整 procedure 正向计算的 subject（§2.1） | `InvalidArgument` 终止（同一订阅内的伪造/实现错误） |
+
+第二种必须回错，而不是丢弃：这条 `open` 只被当前服务收到，没有别的实例会处理它，静默丢弃会让客户端白等一个 keepalive 周期。
 
 ### 2.3 服务端对 subject 的校验（安全）
 
@@ -103,7 +125,7 @@ service 名本身含 `.`（如 `connect.ping.v1.PingService`），因此订阅 `
 ```
 header:
   Connect-Frame: <frame-name>
-  Connect-Nats-Version: 1              # 仅 open 必需
+  Connect-Protocol-Version: 1          # open 必需，ready 回显
   ...（见 §5）
 payload:
   由 Connect-Frame 决定（见 §4）
@@ -115,45 +137,77 @@ payload:
 - header 名 MUST 只含 ASCII 可见字符；以 `-Bin` 结尾的 key 的值 MUST 是 base64（见 §6.3）。
 - 单条帧（含 header 与 payload）MUST 小于等于服务端的 `max_payload`。超限的发送 MUST 在本地失败为 `ResourceExhausted`，而不是交给 NATS 报 `ErrMaxPayload`。
 
+### 3.1 NATS 状态消息不是帧
+
+当 `open` 的 subject 上没有任何订阅者时，nats-server 会向 `Reply`（即 `respInbox`）投递一条 **状态消息**：只有 header（`Status: 503`、`Description: No Responders`）、没有 payload、没有 `Connect-Frame`。这是 NATS 协议层的能力，不是本协议定义的帧。
+
+- 接收方 MUST 在解析帧之前先识别状态消息；识别条件是「无 `Connect-Frame` 且存在 `Status`」。
+- `Status: 503` → 本地终止为 `Unavailable`（与 connect 在 HTTP 上映射 503 的做法一致）。
+- 其他 `Status` → 终止为 `Unavailable`，并把 `Status`/`Description` 写入日志。
+- 状态消息 MUST NOT 被当作协议错误（`Internal`），否则「没有服务实例」这一最常见部署情况会变成难排查的错误。
+- 该行为依赖客户端连接开启 `no_responders`（nats.go 在服务器支持 header 时默认开启）。若连接关闭了它，`open` 只会静默无响应，由 §9 的 keepalive 超时兜底。
+
 ---
 
 ## 4. 帧
+
+### 4.0 为什么需要这些帧与 header
+
+本协议的每个「connect 没有」的元素，都对应 NATS 缺失的一项能力。除此之外不得新增：
+
+| 本协议的补充 | NATS 缺什么 | connect 上由什么承担 |
+|---|---|---|
+| `ready` 帧 | 没有「订阅已建立」的确认，发布到无人订阅的 subject 会被静默丢弃 | HTTP 的请求已送达服务端，无需握手 |
+| `close-send` 帧 | 没有半关闭 | HTTP/2 的 `END_STREAM`（由 `CloseSend` 触发） |
+| `cancel` 帧 | 没有流级取消信号 | HTTP/2 的 `RST_STREAM`；`Close` 只需断开请求 |
+| `end` 帧 | 没有「响应结束 + 状态 + trailer」的原子载体 | HTTP 状态行 + trailer header / end-stream message |
+| `ping` 帧 + keepalive 超时 | 没有订阅者消失通知，发布者无法感知对端死亡 | TCP/HTTP/2 连接断开可被观测 |
+| `Connect-Window` + `credit` 帧 | 没有端到端流控（订阅 pending 不是协议） | HTTP/2 流量窗口 |
+| `Connect-Seq` | core NATS 是 at-most-once，且没有消息序号 | HTTP/2 的有序可靠流 |
+| `Connect-Has-Message` | 一条空 payload 无法区分「零字节消息」与「没有消息」 | envelope 的长度前缀 |
+| `Connect-Compressed` | 没有 envelope 头可放逐消息 flags 位 | envelope 的 flags 字节 |
+| `end.metadata` | 没有 trailer 通道 | trailer header / end-stream message |
 
 ### 4.1 帧清单
 
 | `Connect-Frame` | 方向 | payload | 说明 |
 |---|---|---|---|
-| `open` | C→S | 可选：一条编码后的请求消息 | 会话首帧；唯一走 open subject 的帧 |
-| `ready` | S→C | 空 | 服务端已订阅 `reqInbox`，可以开始发数据 |
-| `headers` | 双向 | 空 | 只发布 header，无消息 |
-| `msg` | 双向 | 一条编码后的消息 | 必须带 `Connect-Seq` |
-| `close-send` | C→S | 空 | 关闭 C→S 数据方向 |
-| `end` | S→C | 状态 JSON（§7） | 终止帧，`respInbox` 上的最后一条 |
+| `open` | C→S | 可选：一条请求消息 | 会话首帧；唯一走 open subject 的帧 |
+| `ready` | S→C | 空 | 服务端已订阅 `reqInbox`；携带响应编码与接收窗口 |
+| `headers` | 双向 | 空 | 只发布一组 header，无消息（对应 `SendHeaders`） |
+| `msg` | 双向 | 一条请求/响应消息 | 必须带 `Connect-Seq` |
+| `close-send` | C→S | 空 | 请求方向结束（对应 `CloseSend`） |
+| `end` | S→C | end-stream message（§7） | 终止帧，`respInbox` 上的最后一条 |
 | `cancel` | C→S | 空 | 客户端放弃整个 RPC，`reqInbox` 上的最后一条 |
 | `credit` | 双向 | 空 | 携带 `Connect-Consumed` |
-| `ping` | 双向 | 空 | 保活，无响应要求 |
+| `ping` | 双向 | 空 | 保活；NATS 无连接级存活通知，因此显式化 |
+
+`end` 的载荷形状直接采用 connect 协议的 **end-stream message**（`connecthttp/protocol_connect.go` 的 `connectEndStreamMessage`），不另造格式。
 
 规则：
 
-1. `open` MUST 是 `reqInbox` 上第一条被发送的帧，且在 open subject 上只出现一次。
-2. `ready` MUST 是 `respInbox` 上第一条帧。
+1. `open` MUST 是该流发布的第一条帧，且 MUST 只在 open subject 上出现一次（`reqInbox`/`respInbox` 上永远不会出现 `open`）。
+2. `ready` MUST 是 `respInbox` 上第一条帧，**除非**服务端在 `ready` 之前就判定该调用失败（§11 中除第 5 步「静默丢弃」之外的任何失败）：此时 `end` 是该 `respInbox` 上第一条也是唯一一条帧，称为**提前终止**。
 3. `end` MUST 是 `respInbox` 上最后一条帧；发出后服务端 MUST NOT 再发布任何帧到该 `respInbox`。
 4. `cancel` MUST 是 `reqInbox` 上最后一条帧；发出后客户端 MUST NOT 再发布任何帧到该 `reqInbox`。
 5. `end` 与 `cancel` 互斥：客户端收到 `end` 后 MUST NOT 再发 `cancel`（实现 MAY 静默丢弃）。
-6. `msg` MUST NOT 出现在 `ready` 之前（`respInbox`）或 `open` 之后由服务端确认订阅之前（`reqInbox`）。
-7. 未知的 `Connect-Frame` 值 MUST 被判为协议错误（`Internal`）。
-8. 任何缺少 `Connect-Frame` 的帧 MUST 被判为协议错误（`Internal`）。
+6. **`open` 是客户端唯一可以在 `ready` 之前发布的帧。** 其余所有帧（`msg`/`close-send`/`cancel`/`credit`/`ping`）MUST 在收到 `ready` 之后才发布，否则可能因服务端尚未订阅 `reqInbox` 而被 NATS 静默丢弃。
+7. 客户端 MUST 接受提前终止：在 `ready` 之前收到 `end` 时，直接按该 `end` 的 `error` 终止（`error` 缺省表示成功终止，行为与正常收到 `end` 一致，由基数校验决定最终错误）。提前终止之后收到的任何帧 MUST 被丢弃。
+8. 未知的 `Connect-Frame` 值 MUST 被判为协议错误（`Internal`）。
+9. 任何缺少 `Connect-Frame` 的帧 MUST 被判为协议错误（`Internal`），但 §3.1 的 NATS 状态消息除外。
+
+> 规则 6 是 unary 场景下的一条易错点：`CallUnary` 会在 `Send` 之后立刻调用 `CloseSend`（`connect.go:244`），此时 `ready` 尚未到达。传输层 MUST 把 `close-send` 排队到 `ready` 之后再发布，而不是直接 `Publish`。
 
 ### 4.2 各帧的必需与可选 header
 
 | 帧 | 必需 | 可选 |
 |---|---|---|
-| `open` | `Connect-Frame`、`Connect-Nats-Version`、`Connect-Stream`、`Connect-Procedure`、`Connect-Stream-Type`、`Connect-Codec`、`Connect-Request-Subject`、`Connect-Window` | `Connect-Encoding`、`Connect-Accept-Encoding`、`Connect-Timeout-Ms`、`Connect-Has-Message`、`Connect-Half-Close`、`Connect-Req-*` |
-| `ready` | `Connect-Frame`、`Connect-Codec`、`Connect-Window` | `Connect-Encoding`、`Connect-Res-*` |
-| `headers` | `Connect-Frame` | `Connect-Encoding`、`Connect-Consumed`、`Connect-Res-*` / `Connect-Req-*` |
-| `msg` | `Connect-Frame`、`Connect-Seq` | `Connect-Encoding`、`Connect-Consumed`、`Connect-Res-*` / `Connect-Req-*` |
+| `open` | `Connect-Frame`、`Connect-Protocol-Version`、`Connect-Stream`、`Connect-Procedure`、`Connect-Stream-Type`、`Connect-Codec`、`Connect-Request-Subject`、`Connect-Window` | `Connect-Content-Encoding`、`Connect-Accept-Encoding`、`Connect-Timeout-Ms`、`Connect-Has-Message`、`Connect-Compressed`、`Connect-Req-*` |
+| `ready` | `Connect-Frame`、`Connect-Protocol-Version`、`Connect-Codec`、`Connect-Content-Encoding`、`Connect-Window` | `Connect-Res-*` |
+| `headers` | `Connect-Frame` | `Connect-Consumed`、`Connect-Req-*` / `Connect-Res-*` |
+| `msg` | `Connect-Frame`、`Connect-Seq` | `Connect-Compressed`、`Connect-Consumed`、`Connect-Req-*` / `Connect-Res-*` |
 | `close-send` | `Connect-Frame` | `Connect-Consumed` |
-| `end` | `Connect-Frame` | `Connect-Code`、`Connect-Encoding`、`Connect-Trailer-*` |
+| `end` | `Connect-Frame` | — |
 | `cancel` | `Connect-Frame` | — |
 | `credit` | `Connect-Frame`、`Connect-Consumed` | — |
 | `ping` | `Connect-Frame` | `Connect-Consumed` |
@@ -167,30 +221,36 @@ payload:
 | Header | 类型 | 帧 | 语义 |
 |---|---|---|---|
 | `Connect-Frame` | token | 全部 | 帧名 |
-| `Connect-Nats-Version` | int | `open` | 协议版本，本文为 `1` |
-| `Connect-Stream` | token | `open` | 流 ID，用于日志/追踪；同一 `respInbox` 内的后续帧 MAY 省略 |
+| `Connect-Protocol-Version` | int | `open`（必需）、`ready`（回显） | Connect-over-NATS 协议版本，本文为 `1` |
+| `Connect-Stream` | token | `open` | 流 ID，用于日志/追踪；后续帧 MAY 省略 |
 | `Connect-Procedure` | string | `open` | 完整 procedure，含前导 `/`；服务端 MUST 校验与订阅路由一致 |
 | `Connect-Stream-Type` | token | `open` | `unary` / `server` / `client` / `bidi` |
 | `Connect-Codec` | token | `open`、`ready` | 消息编码：`proto`、`json` 等 |
-| `Connect-Encoding` | token | `open`、`ready`、`headers`、`msg`、`end` | 载荷压缩：`identity` 或压缩器名 |
+| `Connect-Content-Encoding` | token | `open`、`ready` | 该方向消息载荷的压缩算法；`identity` 表示不压缩 |
 | `Connect-Accept-Encoding` | list | `open` | 客户端可接受的响应压缩，逗号分隔，按偏好降序 |
+| `Connect-Compressed` | bool | `open`、`msg` | `1` 表示该帧 payload 已按本方向的 `Connect-Content-Encoding` 压缩 |
 | `Connect-Timeout-Ms` | int | `open` | 客户端剩余预算（毫秒）；`0` 或缺省表示无 deadline |
 | `Connect-Has-Message` | bool | `open` | `1` 表示 payload 是第一条请求消息 |
-| `Connect-Half-Close` | bool | `open` | `1` 表示 C→S 数据方向在 `open` 后即关闭 |
 | `Connect-Request-Subject` | subject | `open` | `reqInbox` |
 | `Connect-Window` | int | `open`、`ready` | 该发送方的接收窗口（消息条数），`0` 表示不限 |
 | `Connect-Seq` | int | `msg` | 该方向的消息序号，首个数据消息为 `1`，严格递增 1 |
 | `Connect-Consumed` | int | 任意 | 该方向累计已消费的消息条数，单调不减 |
-| `Connect-Code` | token | `end` | 状态码镜像（权威值在 payload） |
-| `Connect-Req-<Key>` | string | `open`、`msg`、`headers` | 请求元数据 |
-| `Connect-Res-<Key>` | string | `ready`、`msg`、`headers` | 响应头 |
-| `Connect-Trailer-<Key>` | string | `end` | 响应 trailer |
+| `Connect-Req-<Key>` | string | `open`、`msg`、`headers` | 请求元数据（→ `CallInfo.RequestHeader`） |
+| `Connect-Res-<Key>` | string | `ready`、`msg`、`headers` | 响应头（→ `CallInfo.ResponseHeader`） |
 
+- 响应 trailer **不占用 header**：它随 `end` 的 `metadata` 字段传递（§7.3）。
+- 状态码 **不占用 header**：它是 `end` payload 的一部分（§7.1）。
 - `bool` 只接受 `0` / `1`；其他值 MUST 判为协议错误。
 - `list` 的值 MUST 用 `,` 分隔，元素不得含逗号与空白；接收方 MUST trim 后忽略空元素。
 - 数值 header 超过 `int64` 可表示范围时 MUST 判为协议错误。
 - `Connect-Window` 小于 `1` 且不为 `0` 时 MUST 判为协议错误。
 - `Connect-Seq` MUST 从 `1` 开始；服务端与客户端各自维护独立计数。
+- 接收方 MUST 忽略未知的 `Connect-*` header（`Connect-Frame` 除外），以便向前兼容。
+
+词表来源：本协议只有流式形态，因此 `Connect-Protocol-Version`、`Connect-Content-Encoding`、`Connect-Accept-Encoding`、`Connect-Timeout-Ms` 直接取 connect 的 **streaming** header 常量（`connecthttp/protocol_connect.go:42-45`）。两处差异必须解释清楚：
+
+- connect 用 `Content-Type: application/connect+<codec>` 承载编码名；NATS 没有 `Content-Type`，因此拆出 `Connect-Codec: <codec>`。
+- connect 用 envelope 的 flags 位（`0b1`）标记单条消息是否压缩；NATS payload 前面没有 envelope 头，因此改为 header `Connect-Compressed: 1`（§5.4）。
 
 ### 5.2 序号与 `open` 内嵌消息
 
@@ -205,13 +265,28 @@ close-send
 
 `open` 不带消息时，首个 `msg` 的 `Connect-Seq` 为 `1`。
 
-`open` 带消息时，`Connect-Has-Message: 1` 与 payload 必须同时出现；只出现其一是协议错误。
+`open` 带消息时，`Connect-Has-Message: 1` 与 payload 必须同时出现；只出现其一是协议错误。注意 `Connect-Has-Message` 不能用「payload 是否为空」替代：一个零值 protobuf 消息编码后长度就是 0 字节。connect 用 envelope 的长度前缀区分这两种情况（§4.0），NATS 一条消息就是一帧、没有额外 framing，因此必须用显式布尔位。
 
 ### 5.3 `Connect-Stream-Type` 的权威性
 
-- 服务端 MUST 以自身注册表（`Server.Specs()`）中的 `StreamType` 为权威。
-- `Connect-Stream-Type` 仅用于排障与拒绝明显非法请求：若与注册表冲突，服务端 MUST 用注册表的值继续，SHOULD 记录一条警告。
-- 未知 procedure 走 unknown handler 时，服务端按 `StreamTypeBidi` 构造 `Spec`，此时 `Connect-Stream-Type` 不产生约束。
+- 服务端 MUST 以自身注册表（`Server.Specs()`）中的 `StreamType` 为权威；`Connect-Stream-Type` 只用于排障与「未知 procedure」这一条路径。
+- 若两者冲突，服务端 MUST 用注册表的值继续，SHOULD 记录一条警告。
+- 未知 procedure 时，`Server.Call` 会以 `Spec{Procedure, StreamType: StreamTypeBidi}` 调用 unknown handler（`connect.go:357`），传输层无法改变这个 `Spec`。但传输层**自己**的「请求方向何时结束」判定 MUST 使用客户端声明的 `Connect-Stream-Type`（缺省或非法时为 `bidi`）：
+  - 声明为 `unary` / `server`：收到第 1 条请求即视为请求方向结束，不等 `close-send`；
+  - 声明为 `client` / `bidi`：只由 `close-send` 结束。
+
+  否则客户端按 unary 语义只发一条请求、不发 `close-send`，服务端按 `bidi` 处理会永久等待请求方向结束。
+
+### 5.4 压缩协商
+
+connect 的压缩是「每条流协商一次编码，每条消息决定是否压缩」。本协议照搬这两层：
+
+1. `open` MAY 带 `Connect-Content-Encoding`（请求编码，缺省 `identity`）与 `Connect-Accept-Encoding`（响应编码偏好列表）。
+2. `ready` MUST 带 `Connect-Content-Encoding`，其值 MUST 属于客户端提供的列表，或为 `identity`。该值用作 **所有** S→C 消息的编码。
+3. 只有带用户消息的帧（`open` 携带消息时、`msg`）可以压缩；控制帧与 `end` MUST NOT 压缩，保证 `nats sub` 可直接读取终止状态。
+4. `Connect-Compressed: 1` 表示该帧 payload 已压缩。编码为 `identity` 时该 header MUST NOT 出现；出现即判 `Internal`。编码非 `identity` 时该 header 缺省表示该帧未压缩（对应 connect 的 `compressMinBytes` 行为）。
+5. 压缩/解压失败 MUST 判为 `Internal`（与 `connecthttp` 的 codec/compression 错误一致）。
+6. `CallInfo.Codec`、`RequestEncoding`、`ResponseEncoding` MUST 反映协商结果，`identity` 也要显式写入。
 
 ---
 
@@ -220,11 +295,11 @@ close-send
 ### 6.1 命名空间
 
 ```
-Connect-Req-<Key>      →  CallInfo.RequestHeader()["<key>"]
-Connect-Res-<Key>      →  CallInfo.ResponseHeader()["<key>"]
-Connect-Trailer-<Key>  →  CallInfo.ResponseTrailer()["<key>"]
+Connect-Req-<Key>  →  CallInfo.RequestHeader()["<key>"]
+Connect-Res-<Key>  →  CallInfo.ResponseHeader()["<key>"]
 ```
 
+- 方向即语义：`reqInbox` 上的 `Connect-Req-*` 只会是请求头，`respInbox` 上的 `Connect-Res-*` 只会是响应头。反向出现（如 `reqInbox` 上出现 `Connect-Res-*`）MUST 判为协议错误（`Internal`），这能抓到实现里的方向串台。
 - `<Key>` MUST 满足 HTTP header 名语法（`textproto.CanonicalMIMEHeaderKey` 后与原值可比较的 ASCII token）。
 - 映射时 MUST 去掉前缀，并把剩余部分 canonicalize 后再写入 `connect.Header`。因此 `Connect-Req-X-Trace-Id` 与 `Connect-Req-x-trace-id` 落到同一个 `connect.Header` key。
 - 用户即使设置名为 `Connect-Frame` 的 header，也会因为前缀规则变成 `Connect-Req-Connect-Frame`，不会与协议冲突。
@@ -255,48 +330,73 @@ Connect-Req-Cookie: b=2
 
 ---
 
-## 7. 状态载荷（`end` 帧）
+## 7. 终止载荷（`end` 帧）
 
 ### 7.1 结构
 
-`end` 的 payload 是一个 UTF-8 JSON 对象；payload 为空等价于「成功、无 trailer」。
+`end` 承载 connect 协议的 **end-stream message**：
 
 ```json
 {
-  "code": "not_found",
-  "message": "user 42",
-  "details": [
-    {
-      "type": "google.rpc.RetryInfo",
-      "value": "CgIIPA",
-      "debug": "eyJhdHRlbXB0IjoxfQ"
-    }
-  ]
+  "error": {
+    "code": "not_found",
+    "message": "user 42",
+    "details": [
+      {
+        "type": "google.rpc.RetryInfo",
+        "value": "CgIIPA",
+        "debug": {"attempt": 1}
+      }
+    ]
+  },
+  "metadata": {
+    "X-Trace-Id": ["abc123"],
+    "X-Blob-Bin": ["3q2-7w"]
+  }
 }
 ```
 
 | 字段 | 类型 | 必需 | 语义 |
 |---|---|---|---|
-| `code` | string | 否 | `connect.Code` 的小写 token；缺省或 `""` 表示成功 |
-| `message` | string | 否 | 错误消息 |
-| `details` | array | 否 | 错误详情 |
+| `error` | object | 否 | 缺省或 `null` 表示成功 |
+| `error.code` | string | 否 | `connect.Code` 的小写 token；缺省表示 `unknown` |
+| `error.message` | string | 否 | 错误消息 |
+| `error.details` | array | 否 | 错误详情 |
+| `metadata` | object | 否 | 响应 trailer，`name → [values]` |
 
-`details[]`：
+`error.details[]`：
 
 | 字段 | 类型 | 语义 |
 |---|---|---|
 | `type` | string | 类型名，对应 `connect.ErrorDetail.Type` |
-| `value` | string | base64（无 padding）编码的字节，对应 `.Value` |
-| `debug` | string | base64 编码的字节，对应 `.Debug` |
+| `value` | string | base64（raw-std，无 padding）编码的字节，对应 `.Value` |
+| `debug` | any | 任意 JSON 值，对应 `.Debug`（Go 侧 `[]byte`）；**不是** base64。发送方 MUST 只在内容为合法 JSON 时携带，否则省略 |
+
+payload 为空（零长度）等价于「成功、无 trailer」，用于省略成功路径的字节数。
 
 ### 7.2 规则
 
-1. `code` 未知或无法解析时，接收方 MUST 使用 `CodeUnknown`，不得使用 `CodeInternal`（对端可能更新）。
-2. `end` 的 `Connect-Code` 仅作镜像，便于 `nats` CLI 观察；接收方 MUST 以 payload 为准。
-3. 服务端 MUST 先对 handler 错误做 scrub（见 design.md §6.4），再序列化；MUST NOT 把本地错误的 message 直接透出给非本进程的调用方。
-4. 序列化后超过 `max_payload` 时，服务端 MUST 退化为不带 `details` 的最小状态；若仍超限（极端情况），改为 `ResourceExhausted` 且 `message` 为空。
-5. 成功时服务端 MAY 省略 payload（零长度），等价于 `{"code":""}`。
+1. `error.code` 未知或无法解析时，接收方 MUST 把 code 视为未设置并落到 `CodeUnknown`（对端可能更新），MUST NOT 判为 `Internal`，也 MUST NOT 丢弃 `message`/`details`。
+2. `error` 存在但 `code` 缺省时，同样是 `CodeUnknown`，并保留 `message`。
+3. 客户端从 `end` 解出的错误 MUST 标记 `WithRemote()`（`connect.go:1068`），这样拦截器再次 scrub 时不会把它当成本地 handler 的错误外泄。
+4. 服务端 MUST 先对 handler 错误做 scrub（见 design.md §6.4），再序列化；MUST NOT 把本地错误的 message 原样透出给非本进程的调用方。
+5. 若序列化结果超过 `max_payload`，服务端 MUST 按以下顺序降级，并在本地日志记录完整内容：
+   1. 去掉 `error.details`；
+   2. 仍超限则整体替换为 `{"error":{"code":"resource_exhausted"}}`（**不带** `metadata`）。
+   这是本协议中唯一可能丢失 trailer 的情况，且对客户端可见（`code` 变成 `resource_exhausted`）。
 6. 接收方 MUST NOT 因为 payload 中的未知 JSON 字段而失败（向前兼容）。
+7. `metadata` 的 key MUST 已 canonicalize；`-Bin` 后缀的值 MUST 是 base64（同 §6.3）。
+8. `end` 的 payload MUST NOT 经过消息 codec（不是 proto/json codec 的输出），也 MUST NOT 压缩。它是固定的 JSON 形状，这样即使 codec 协商失败（§11 第 8 步）也能把错误表达出来。
+
+### 7.3 trailer 映射
+
+| `end.metadata` | `CallInfo.ResponseTrailer()` |
+|---|---|
+| `{"X-Trace-Id": ["a","b"]}` | `SetValues("X-Trace-Id", ["a","b"])` |
+
+- 客户端 MUST 在 `Receive` 返回 `io.EOF` **之前**把 `metadata` 写入 `ResponseTrailer`，因为 connect 约定「读到 `io.EOF` 后 trailer 可用」（`connect.go:437` 起）。
+- 服务端在 handler 返回后读取 `CallInfo.ResponseTrailer()` 并序列化；之后的修改 MUST 被忽略。
+- trailer 不参与压缩，也不进入 header，因此不受 header 总字节预算限制。
 
 ---
 
@@ -304,11 +404,15 @@ Connect-Req-Cookie: b=2
 
 ### 8.1 序号
 
+connect 没有序号，因为它假设传输是可靠有序的；core NATS 是 at-most-once 且不携带序号，因此本协议自行补充一个只用于**检测**的序号。
+
 - 每个数据方向独立计数，`msg` 的 `Connect-Seq` 必须严格等于「上一条 + 1」。
 - 接收方 MUST 在以下情况判定为 `DataLoss` 并终止：`Connect-Seq` 与期望不符；或 `subscription.Dropped() > 0`。
 - 序号不承载重传语义；v1 无重传。
 
 ### 8.2 窗口
+
+connect 本身不做端到端流控（HTTP/2 的窗口在传输层，且对 RPC 层不可见）；NATS 的 `pending` 限制只在**本地**丢弃消息、不会通知对端，因此本协议必须补充应用层窗口。
 
 - `open` 的 `Connect-Window` 声明 **客户端** 能缓冲多少条 S→C 未消费消息。
 - `ready` 的 `Connect-Window` 声明 **服务端** 能缓冲多少条 C→S 未消费消息。
@@ -323,7 +427,7 @@ Connect-Req-Cookie: b=2
 - 发送时机：
   - 若 `recvTotal - lastSent >= max(1, window/2)`，立即发独立 `credit` 帧；
   - 否则 SHOULD 把当前 `recvTotal` 挂到下一个出站帧（`msg`/`headers`/`close-send`/`ping`）上。
-- 接收方 MUST NOT 让 `pending` 队列长度超过自己声明的窗口；若因对端违规而超出，MUST 丢帧并判 `DataLoss`（或 `ResourceExhausted`，实现可配置，但 MUST 终止流）。
+- 接收方 MUST NOT 让 `pending` 队列长度超过自己声明的窗口；若因对端违规而超出，MUST 终止为 `DataLoss`（`ResourceExhausted` 不会用于流量违约，以免同一现象出现两个 code）。
 
 ### 8.4 内存不变式
 
@@ -338,12 +442,15 @@ Connect-Req-Cookie: b=2
 
 ## 9. 保活
 
+NATS 不提供「订阅者消失」的通知，发布者无法感知对端死亡，因此本协议显式化存活信号。
+
 - 任一侧在 `keepaliveInterval` 内没有发布任何帧时，MUST 发一条 `ping`（可携带当前 `Connect-Consumed`）。
 - 任一侧在 `keepaliveTimeout` 内没有收到任何帧时，MUST 中止该流：
-  - 客户端：`Receive` 返回 `Unavailable`，`Send` 返回 `io.EOF`；
+  - 客户端：`Receive` 返回 `Unavailable`；终止是粘性的，`Send` 也返回同一个 `Unavailable`（不是 `io.EOF`，否则调用方会把「对端失联」误当正常结束）；
   - 服务端：取消 handler ctx（`context.Canceled`），不发布 `end`（对端已被判死）。
 - 默认 `keepaliveInterval = 30s`、`keepaliveTimeout = 90s`；`(0, 0)` 表示关闭。
 - `ping` 不需要响应；它只用于刷新对端的 `lastSeen`。因此保活是单向可判定的：只要对端活着，它就会在 interval 内发点东西。
+- `ping` 仍然受 §4 规则 6 约束：`ready` 之前不发布。
 
 ---
 
@@ -351,38 +458,42 @@ Connect-Req-Cookie: b=2
 
 记号：`→` 为 C→S，`←` 为 S→C。
 
+任何流型都可能在 `ready` 之前收到 `end`（§4.1 的提前终止）。客户端必须在发布 `open` 之前就订阅好 `respInbox`，并在 reader 里把这种 `end` 与正常 `end` 同等处理——区别只在于它之前没有 `ready`，因此 `CallInfo.ResponseEncoding`/`Codec` 保持未协商状态。
+
 ### 10.1 Unary
 
 ```
 client: SUB respInbox
-client: → open   Reply=respInbox  Has-Message=1  Half-Close=1  Window=Wc
-                                         payload = req
+client: → open   Reply=respInbox  Has-Message=1  Window=Wc   payload=req
 server: SUB reqInbox
-server: ← ready  Window=Ws
-server: ← msg    Seq=1   (响应头随此帧)
-server: ← end    (trailer)
+server: ← ready  Window=Ws  Content-Encoding=...
+client: → close-send                    ← 由 open 之后的 CloseSend 排队而来
+server: ← msg    Seq=1  (响应头随此帧)
+server: ← end    (error 缺省, 无 trailer)
 client: Receive → res ；Receive → io.EOF
 ```
 
-- 服务端 MUST 恰好发布 1 条 `msg`；0 条或多条时，客户端按 connect 语义报 `Unimplemented`（"unary stream has zero/multiple messages"）。
-- 服务端 `Receive` MUST 恰好读到 1 条；0 条或多条时，服务端 `finalize` 为 `Unimplemented`。
+- 服务端 MUST 恰好发布 1 条 `msg`；0 条或多条时，客户端按 connect 语义报 `Unimplemented`（`"unary stream has zero messages"` / `"unary stream has multiple messages"`）。
+- 服务端 `Receive` MUST 恰好读到 1 条；0 条或多条时，服务端 `finalize` 为 `Unimplemented`。因为 `Spec.StreamType` 是 unary，服务端在收到第 1 条后即可把请求方向视为结束，**不必等待** `close-send`；随后到达的 `close-send` MUST 被忽略。
 - 客户端在 `end` 之后 MUST 退订两个 inbox。
 
 ### 10.2 服务端流
 
 ```
-client: → open   Has-Message=1  Half-Close=1
+client: → open   Has-Message=1
 server: ← ready
+client: → close-send
 server: ← msg Seq=1..N   (每 N 条等待 credit)
 server: ← end
 ```
 
+- 与 unary 相同：`StreamType` 为 server-stream 时，服务端收到 1 条请求后即视为请求结束。
 - `Close`（客户端提前放弃）时 MUST 发 `cancel`。
 
 ### 10.3 客户端流
 
 ```
-client: → open   Has-Message=0  Half-Close=0
+client: → open   Has-Message=0
 server: ← ready
 client: → msg Seq=1..N
 client: → close-send
@@ -390,24 +501,36 @@ server: ← msg Seq=1        (唯一响应)
 server: ← end
 ```
 
-- 服务端 `Receive` 在 `close-send` 之前返回 `io.EOF` 是**错误**的；只有 `close-send`（或 `Half-Close=1`）才产生 `io.EOF`。
+- 服务端 `Receive` 在 `close-send` 之前返回 `io.EOF` 是**错误**的：`StreamType` 为 client-stream 时，只有 `close-send` 才结束请求方向。
 - 服务端需要提前结束时可返回错误；客户端 `Send` 之后 MUST 仍能通过 `Receive` 拿到该错误。
-- 客户端 MUST 恰好发布 0 或 1 条 `msg`… 注意：这是 **S→C** 方向，因此唯一响应是 1 条 `msg`；0 条按 `Unimplemented` 处理。
+- 响应侧仍是「0 或 1 条 `msg`」：0 条按 `Unimplemented` 处理。
 
 ### 10.4 双向流
 
 ```
-client: → open   Has-Message=0/1  Half-Close=0
+client: → open   Has-Message=0/1
 server: ← ready
 client: → msg Seq=1..      server: ← msg Seq=1..
 client: → close-send                （服务端仍可继续 ←）
 server: ← end
 ```
 
-- `close-send` 只关闭 C→S 数据方向；客户端 MUST 继续处理 `msg`/`credit`/`ping`，并继续为收到的消息补 credit。
+- `close-send` 只结束请求方向；客户端 MUST 继续处理 `msg`/`credit`/`ping`，并继续为收到的消息补 credit。
 - 服务端收到 `close-send` 后 MUST 保持 `reqInbox` 订阅直到 `finalize`，以便接收 `credit`/`ping`/`cancel`。
 - 服务端在 `close-send` 之后收到 `msg` MUST 判为协议错误（`Internal`）。
 - `end` 是唯一结束整个 RPC 的帧。
+
+### 10.5 客户端在 `opening` 阶段取消
+
+`ready` 到达之前客户端只能发布 `open`，因此「取消」无法立刻通知服务端（此时服务端可能尚未订阅 `reqInbox`）。
+
+规则：
+
+1. 客户端在 `opening` 阶段被取消时 MUST 保持 `respInbox` 订阅一小段宽限期（默认 `min(keepaliveInterval, 5s)`）。
+2. 若宽限期内收到 `ready`，MUST 立即发布 `cancel`，然后退订。
+3. 若宽限期结束仍未收到 `ready`，MUST 直接退订并返回本地 `context.Canceled`；服务端最终由 keepalive 超时释放 handler。
+
+这条规则是 §4 规则 6 的直接后果，必须与「`ready` 之前不发任何帧」一起实现，否则会出现「取消丢了、handler 还在跑」的静默泄漏。
 
 ---
 
@@ -418,16 +541,26 @@ server: ← end
 | 序号 | 检查 | 失败码 |
 |---|---|---|
 | 1 | 帧可解析、含 `Connect-Frame` | `Internal` |
-| 2 | `Connect-Nats-Version == 1` | `Unimplemented` |
-| 3 | `Connect-Procedure` 的 service 与当前订阅所属 service 相同 | 静默丢弃（不回 `end`，见 §2.2.1） |
-| 4 | `Connect-Procedure` 的方法存在于路由表（否则走 unknown handler） | —（走 unknown handler） |
-| 5 | subject 校验（§2.3） | `Internal` |
-| 6 | `Connect-Codec` 在支持列表内 | `Unimplemented` |
-| 7 | `Connect-Encoding` 与 `Accept-Encoding` 可满足 | `Unimplemented` |
-| 8 | `Connect-Window` 合法 | `InvalidArgument` |
-| 9 | `Has-Message` / payload 一致 | `Internal` |
-| 10 | 并发信号量可获取 | `ResourceExhausted` |
-| 11 | `reqInbox` 订阅成功 | `Unavailable` |
+| 2 | `Connect-Protocol-Version` 存在且可解析为整数 | `InvalidArgument` |
+| 3 | `Connect-Protocol-Version == 1` | `Unimplemented` |
+| 4 | `Connect-Procedure` 存在、以 `/` 开头、可拆成非空 service/method，且 method 不含 `.` | `InvalidArgument` |
+| 5 | `Connect-Procedure` 的 service 与当前订阅所属 service 相同 | 静默丢弃（不回 `end`，见 §2.2.1） |
+| 6 | 收到的 subject 等于由 `Connect-Procedure` 正向计算的 `<subjectPrefix>.<serviceToken>.<methodToken>`（§2.1） | `InvalidArgument` |
+| 7 | subject 校验（§2.3） | `Internal` |
+| 8 | `Connect-Codec` 在支持列表内 | `Unimplemented` |
+| 9 | `Connect-Content-Encoding` / `Connect-Accept-Encoding` 可满足（§5.4） | `Unimplemented` |
+| 10 | `Connect-Window` 合法 | `InvalidArgument` |
+| 11 | `Connect-Has-Message` / payload 一致；`Connect-Compressed` 与编码一致 | `Internal` |
+| 12 | 并发信号量可获取 | `ResourceExhausted` |
+| 13 | `reqInbox` 订阅成功 | `Unavailable` |
+
+> 第 2、3 行的拆分是对 connect 的一处有意扩展：connect 对「缺 header」和「版本不符」都返回 `InvalidArgument`（`connecthttp/protocol_connect.go:1497`）。NATS 没有 HTTP 内容协商可做降级，因此需要把「服务端根本不认识这个版本」区分出来，让客户端有机会换实现或换版本。
+
+除第 5 步外，任一失败都发生在 `ready` 之前，因此发布的 `end` 属于 §4.1 的**提前终止**：它不是 `ready` 的后续，而是 `respInbox` 上的第一条帧。客户端仍然能收到它，因为它在发布 `open` 之前就已经订阅了 `respInbox`（§10.1）。
+
+通过全部检查之后：已知方法按注册表派发；未知方法走 unknown handler，core 传入的 `Spec.StreamType` 固定为 `bidi`（§5.3），但传输层 reader 仍按客户端声明值判定请求方向何时结束。
+
+这也意味着 `end` 的编码 MUST 不依赖任何协商结果（不压缩、不需要 `ready` 中的 codec），只用 §7 的 JSON 形状。否则「codec 不支持」这类错误将无法表达。
 
 `end` 之后服务端 MUST NOT 为该 `respInbox` 保留任何订阅或 goroutine。
 
@@ -438,7 +571,10 @@ server: ← end
 | 情况 | 判定方 | 结果 |
 |---|---|---|
 | 未知 `Connect-Frame` | 双方 | `Internal`，本地终止 |
-| 缺 `Connect-Frame` | 双方 | `Internal` |
+| 缺 `Connect-Frame` | 双方 | `Internal`（NATS 状态消息除外，见 §3.1） |
+| NATS 状态消息 `Status: 503` | 客户端 | `Unavailable` |
+| NATS 状态消息，其他 `Status` | 客户端 | `Unavailable`，记录 `Status`/`Description` |
+| `ready` 之前收到 `end` | 客户端 | 接受（提前终止），按 payload 的 `error` 终止 |
 | `ready` 重复出现 | 客户端 | `Internal` |
 | `msg` 在 `ready` 之前出现 | 客户端 | `Internal` |
 | `Connect-Seq` 跳号 | 双方 | `DataLoss` |
@@ -447,37 +583,47 @@ server: ← end
 | `close-send` 之后收到 `msg` | 服务端 | `Internal` |
 | `cancel` 之后收到任何帧 | 服务端 | 忽略并计数 |
 | `end` 负载非法 JSON | 客户端 | `Internal` |
-| `end` 负载 `code` 未知 | 客户端 | `Unknown` |
+| `end` 负载 `error.code` 未知 | 客户端 | `Unknown`（保留 message/details） |
+| `Connect-Compressed: 1` 但编码为 `identity` | 双方 | `Internal` |
+| 压缩/解压失败 | 双方 | `Internal` |
+| `reqInbox` 上出现 `Connect-Res-*`（或反之） | 双方 | `Internal` |
 | header 值含 CR/LF | 接收方 | `InvalidArgument` |
 
 终止后的行为：
 
-- 客户端：`Receive` 返回终止错误（粘性）；`Send` 返回 `io.EOF`；资源在首次终止时释放一次。
+- 客户端：`Receive` 返回终止错误（粘性）；`Send` 的返回值取决于终止来源——远端 `end` 之后返回 `io.EOF`（connect 约定），本地检测到的故障（`DataLoss`、keepalive 超时、ctx 取消）返回同一个终止错误；资源在首次终止时释放一次。
 - 服务端：`Receive` 返回终止错误；`Send` 返回终止错误；`finalize` 只执行一次。
 
 ---
 
 ## 13. 版本演进
 
-1. 破坏性变更 MUST 提升 `Connect-Nats-Version`。
+1. 破坏性变更 MUST 提升 `Connect-Protocol-Version`。该版本号描述的是「Connect-over-NATS」这一协议的版本，不是 Connect 协议本身的版本，也不与 HTTP 上的 `Connect-Protocol-Version` 互相约束。沿用同名是因为两者都表示「本次交互所用的 Connect 系线协议版本」；本协议只跑在 NATS subject 空间上，与 HTTP 上的 Connect 报文互不交集，因此同名不会产生跨传输的歧义。
 2. 新增 **可选 header** 属于兼容变更；接收方 MUST 忽略未知的 `Connect-*` header（`Connect-Frame` 除外）。
 3. 新增 **帧名** 不属于兼容变更：v1 接收方 MUST 把未知 `Connect-Frame` 判为 `Internal`。因此新帧必须通过提升版本号引入，而不是「忽略即兼容」。
-4. 新增 `Stream-Type` 值属于兼容变更；接收方按注册表权威处理。
+4. 新增 `Stream-Type` 值属于兼容变更；接收方按注册表权威处理（§5.3）。
 5. `end` 的 JSON 允许新增字段；接收方 MUST 忽略未知字段。
-6. 未来若把 `end` 切换为 proto，MUST 通过 `Connect-Encoding` 或新版本号表达，不得静默改变解读方式。
+6. `end` 的顶层结构（`error` / `metadata`）与 connect 的 end-stream message 一致，因此**不得**在本协议内改名或重排语义；若要换编码，MUST 提升版本号。
 
 ---
 
 ## 14. 一致性检查清单（实现自测）
 
 - [ ] `open` 内嵌消息占用 `Seq=1`，后续帧从 `2` 开始。
-- [ ] `ready` 之前不发送任何 `msg`。
+- [ ] `ready` 之前只允许 `open`，`close-send`/`credit`/`ping` 均排队到 `ready` 之后。
+- [ ] `open` 内嵌消息时 `Connect-Has-Message: 1` 与 payload 同时存在；空消息不被误判为「无消息」。
 - [ ] `end` 是 `respInbox` 的最后一条，`cancel` 是 `reqInbox` 的最后一条。
+- [ ] `end` 的 `metadata` 在 `Receive` 返回 `io.EOF` 之前写入 `ResponseTrailer`。
+- [ ] `end` 的 `error.code` 未知时保留 message/details 并落到 `Unknown`。
+- [ ] 客户端从 `end` 解出的错误标记了 `WithRemote()`。
 - [ ] `Connect-Consumed` 单调不减，丢一帧不会导致永久卡死。
 - [ ] `sent - consumed <= peerWindow` 在发送前校验。
 - [ ] header 名 canonicalize 后再比较；CR/LF 在发送前拒绝。
-- [ ] `-Bin` 值使用 `connect.EncodeBinaryHeader`。
+- [ ] `-Bin` 值使用 `connect.EncodeBinaryHeader`；`error.details[].debug` 是 JSON 值而非 base64。
 - [ ] `Connect-Window`/`Connect-Seq`/`Connect-Consumed` 的数值解析拒绝负数与溢出。
 - [ ] 服务端对 `reqInbox`/`respInbox` 做前缀与通配符校验。
-- [ ] 未知 `code` 映射为 `Unknown`。
+- [ ] 控制帧与 `end` 不压缩；`Connect-Compressed` 只在编码非 `identity` 时出现。
+- [ ] `end` 的 JSON 不经过消息 codec，因此 codec 协商失败时错误仍能表达。
+- [ ] `ready` 之前的 `end`（提前终止）被当作正常终止处理，reader 不会卡在等 `ready`。
+- [ ] `Status` 状态消息（尤其 `503`）在解析帧之前被识别，映射为 `Unavailable`。
 - [ ] 所有帧都检查 `subscription.Dropped()`。
