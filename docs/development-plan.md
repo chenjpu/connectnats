@@ -173,7 +173,7 @@
 > M5-T7 的原始设想不可行：core 的 ping 生成代码在 `connectrpc.com/connect/v2/internal/gen` 下，Go 的 internal 规则禁止 `connectnats` 模块导入。`bidi_test.go` 改为手写同语义的 CumSum handler（`wrapperspb.Int32Value` 累加回显），测的仍是传输层。
 | M5-T8 | 服务端先发 / 客户端先发 | `bidi_test.go` | 两种顺序都能工作（`SendHeaders` 后直接 `Receive`） |
 | M5-T9 | 0/0 流 | `bidi_test.go` | 立即 `CloseSend` → 服务端 EOF → 客户端 EOF |
-| M5-T10 | 死锁文档与 `WithSendStallTimeout` 骨架 | `connectnats.go`（选项）、doc comment | 选项存在且默认 0；测试验证 ctx 超时路径 |
+| M5-T10 | 死锁文档与 `WithSendStallTimeout` 骨架 | `connectnats.go`（选项）、doc comment | 选项存在且默认 0；测试验证 ctx 超时路径。**后续已接线**：两侧 `Send` 等待 credit 超过 d 返回 `ResourceExhausted`（`stall.go`、`stall_test.go`） |
 
 ---
 

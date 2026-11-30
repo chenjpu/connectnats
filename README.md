@@ -90,12 +90,14 @@ connectnats-go/
 ├── compression.go      # 编码协商
 ├── flow.go             # 序号与窗口/credit 的纯逻辑
 ├── keepalive.go        # 共享保活循环：最小堆 + 单 ticker，每 Transport/Service 一个
+├── stall.go            # WithSendStallTimeout：等待 credit 的超时状态
 ├── errors.go           # 错误映射与 scrub
 ├── observability.go    # CallInfo 辅助：ServerInfo / ClientInfo
 ├── doc.go
 ├── stream_test.go      # 服务端流 / 客户端流的集成测试
 ├── bidi_test.go        # 双向流集成测试（experimental）
 ├── flow_test.go        # 窗口/credit、超窗、慢消费者、丢帧检测
+├── stall_test.go       # WithSendStallTimeout 的客户端/服务端停滞
 ├── keepalive_test.go   # 共享保活循环与 activityClock 的单元测试
 ├── keepalive_integration_test.go # 双侧保活超时
 ├── deadline_test.go    # deadline 发 end 与 Close/取消传播

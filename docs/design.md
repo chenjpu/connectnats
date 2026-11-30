@@ -581,7 +581,7 @@ bidi 的 credit 帧如果每条消息都单独发，会把消息数翻倍。规�
 处理方式：
 
 - 文档明确：**每个方向都必须有接收者；只发不收的 bidi handler 在窗口耗尽后必然阻塞**。
-- 提供可选 `WithSendStallTimeout(d)`：`Send` 等待 credit 超过 d 且期间无任何消费，返回 `ResourceExhausted`（默认关闭）。
+- 提供可选 `WithSendStallTimeout(d)`：`Send` 等待 credit 超过 d 且期间无任何消费，返回 `ResourceExhausted`（默认关闭）；两侧 `Send` 都生效，错误只终止该次 `Send`，流本身仍打开，由调用方决定 `Close` 或等待 ctx。
 - 不要试图用“无限窗口”规避：那只是把死锁换成内存失控。
 
 单向慢消费：
