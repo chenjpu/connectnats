@@ -484,7 +484,7 @@
 | Q2 | v1 是否加字节窗口 | 大消息 × 窗口的内存峰值 | 待决 |
 | Q3 | 未知方法的 `Spec.StreamType` | 影响 unknown handler 可用的流形状 | **已关闭**：`Server.Call` 对未知方法固定传 `StreamTypeBidi`（`connect.go:357`），传输层无法覆盖；改为在 reader 内按客户端声明的 `Connect-Stream-Type` 判定请求方向结束，见 protocol.md §5.3 |
 | Q4 | `Mount` 后动态注册 | 需要 `Service.Reload` | 待决，见 ADR-014 |
-| Q5a | 客户端响应收件箱多路复用（每 `Transport` 一条通配订阅） | 省掉每个调用 `ChanSubscribe(respInbox)` + flush 的屏障；订阅数 N → 1 | 待决；本机实测每次调用省 11–33µs（一次 flush 往返），见下方「Q5a 收益实测」。**不改线协议**（inbox 已含 3 个 token），后向兼容 |
+| Q5a | 客户端响应收件箱多路复用（每 `Transport` 一条通配订阅） | 省掉每个调用 `ChanSubscribe(respInbox)` + flush 的屏障；订阅数 N → 1 | 待决；本机实测每次调用省 11–33µs，真实集群（RTT ≈ 0.25ms）实测 0.40ms/调用、占顺序一元 17–19%，见下方两节「Q5a 收益实测」。**不改线协议**（inbox 已含 3 个 token），后向兼容 |
 | Q5b | 服务端请求收件箱多路复用（每服务一条通配订阅 + 进程内 demux） | 同样省掉服务端 `ChanSubscribe(reqInbox)` + flush | 待决；属于破坏性变更：inbox 需带 service token，§12.1 校验、终止与背压语义都要重写；v0.2 之后再评估 |
 | Q6 | 是否内置 unary 重试拦截器 | 幂等方法在 `Unavailable` 时可自动重试 | 待决；只在 `IdempotencyLevel` 允许时，可能更适合放在用户侧 |
 | Q7 | 是否引入 `Connect-Retryable` header | 让服务端诚实表达「未派发就已拒绝」 | 待决；只在「尚未派发」时置位，`handler` 执行过则绝不置位。作为可选 header 属于兼容变更，可留到 M7 |
@@ -539,6 +539,38 @@ go test -run '^$' -bench 'Flush|SubscribeUnsubscribe|InboxBarrier|Unary' -bencht
 - **并发下 flush 会被部分合并**：8 路并发时客户端屏障的端到端收益降到 8–20µs/op（约 10%），因为多个 goroutine 的 flush 常搭同一次往返。
 - **流式调用只付一次屏障**：N=1000 的服务端流把 31µs 摊到 1000 条消息上可忽略。Q5a 真正影响的是短调用与高开流率的场景（CLI、扇出、一问一答的 unary）。
 - **分配**：每个屏障 39 allocs（含 flush 的定时器），Q5a 可省掉约 11 allocs/调用。
-- **决策不变**：v0.1 不做；M6 的 `Close` 落地后一起做 Q5a，再用真实集群 RTT 复测本表。
+- **决策不变**：v0.1 不做；M6 的 `Close` 落地后一起做 Q5a，再用真实集群 RTT 复测本表（已复测，见下节）。
+
+### Q5a 收益实测（真实集群，2026-11）
+
+环境：3 节点内网集群（`nats://<node-a>`、`<node-b>`、`<node-c>`，同一集群，测试账号），nats-server 2.15.3；客户端是 Windows 11 / i7-13700F / Go 1.27.4，经网络访问，本机到各节点的一次往返 ≈ 0.24–0.28ms。服务分别挂在与客户端同节点的 `<node-a>`（same-node）和跨节点的 `<node-b>`（cross-node，open 与响应都过 route）。基准在 `cluster_bench_test.go`，未设置 `CONNECTNATS_CLUSTER_URL` 时自动跳过，`go test ./...` 仍是无外部依赖的：
+
+```sh
+CONNECTNATS_CLUSTER_URL='nats://<node-a>,nats://<node-b>,nats://<node-c>' \
+CONNECTNATS_CLUSTER_USER=... CONNECTNATS_CLUSTER_PASS=... \
+go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
+```
+
+| 基准 | 含义 | 结果（5 次取最小） |
+|---|---|---|
+| `BenchmarkClusterRTT` | 一次 PING/PONG（客户端到接入节点） | 242µs，1 alloc |
+| `BenchmarkClusterFlush` | 一次 `Flush()` 往返，空闲连接 | 277µs，1 alloc |
+| `BenchmarkClusterSubscribeUnsubscribe` | `ChanSubscribe` + `Unsubscribe` 本地记账，不含 flush | 4.6µs，10 allocs |
+| `BenchmarkClusterInboxBarrier` | 一次调用必须付的完整客户端屏障 | 405µs，11 allocs |
+| `BenchmarkClusterUnary/same-node` | 端到端一元调用，服务同节点 | 2.05ms，185 allocs |
+| `BenchmarkClusterUnary/cross-node` | 端到端一元调用，服务跨节点（过 route） | 2.41ms，185 allocs |
+| `BenchmarkClusterUnaryParallel`（8 路） | 并发吞吐，跨节点 | 149µs/op，187 allocs |
+| `BenchmarkClusterUnaryLarge64KiB`（200x） | 64 KiB 请求，跨节点 | 16.0ms，4.1 MB/s，243 allocs |
+
+分配数比 loopback 表低（nats.go/Go 版本与测量批次不同），本表内部可比，不与 loopback 表逐项相减。
+
+- **屏障 ≈ 0.40ms/调用**：其中 0.28ms 是 flush 往返，另 ~0.12ms 是把 SUB 送到服务器并等它装好订阅（空闲连接的单次 flush 不含这部分）。Q5a 把这段换成「建 `Transport` 时一次 flush + 每调用一次进程内 demux」，所以每次调用省约 0.40ms，而不是省 SUB/UNSUB（本地记账只有 4.6µs）。
+- **占顺序一元调用的 17–19%**：同节点 405µs / 2.05ms ≈ 19%，跨节点 405µs / 2.41ms ≈ 17%。绝对值随 RTT 线性变化，比例随部署变化；这和 loopback 表「屏障 = 一次往返」的结论一致，只是往返从 27µs 变成 250µs。
+- **并发的合并效应依旧**：8 路时 ns/op 从 149µs 降到 135µs（≈9%），与 loopback 的 10% 同量级。两组测量相隔数分钟、链路抖动约 ±0.3ms，这个比例只能当参考，不是精确 A/B。
+- **大消息不受益**：64 KiB 跨节点一元调用要 16ms，由窗口/流控往返主导，0.4ms 屏障占比 <3%。Q5a 只对短调用、高开流率（CLI、扇出、一问一答 unary）有意义。
+- **端到端 A/B 的分辨率不够**：临时去掉客户端 flush（仅本地测量，已还原）后，2000 次/组的顺序一元调用差异被 ±0.3ms 的链路抖动淹没，同节点甚至出现反号。所以本表以隔离基准为准，不引用 A/B 差值。
+- **测量注意**：本机单调时钟粒度约 0.5ms（连续 10 万次 `time.Now()` 差值有 99999 次为 0），单次计时会在 0/0.5ms 之间跳变；表中数值都是 ≥2000 次调用的平均（`-benchtime=2000x`），不要用单次样本或中位数复算。
+
+**结论**：真实集群复测支持原决策。Q5a 在 WAN/leaf 部署上每次调用省 ~0.4ms（17–19%），值得在 M6 的 `Close` 落地后一起做；同 AZ（RTT < 0.1ms）收益按比例缩到 ~0.1ms，优先级相应下降。
 
 **实现细节**：服务端 demux 只能信 subject token。`Connect-Stream` 是纯诊断字段（`wire.go`），不要升级成路由键，否则可被伪造后往别人的流里注入。

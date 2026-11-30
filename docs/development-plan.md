@@ -191,7 +191,7 @@
 | M6-T8 | 取消传播 | 两侧 | 客户端 `Close` → 服务端 ctx 取消；服务端取消 → 客户端错误 |
 | M6-T9 | 重连语义 | `reconnect_test.go` | 重启 nats-server → 流以 `DataLoss`/`Unavailable` 终止，不挂起 |
 | M6-T10 | 慢消费者组合测试 | `flow_test.go` | 慢客户端（每 10ms 收一条）+ 服务端发 1000 条 → 全部收到，无丢失 |
-| M6-T11 | 窗口调优基准 | `bench_test.go`、`transport_bench_test.go` | 窗口 1/16/64/0 的吞吐与内存对比，结论写入 design.md；inbox 屏障基准（`BenchmarkInboxBarrier`）作为 Q5a/Q5b 的决策依据 |
+| M6-T11 | 窗口调优基准 | `bench_test.go`、`transport_bench_test.go`、`cluster_bench_test.go` | 窗口 1/16/64/0 的吞吐与内存对比，结论写入 design.md；inbox 屏障基准（`BenchmarkInboxBarrier`）作为 Q5a/Q5b 的决策依据；`cluster_bench_test.go` 用真实集群复测 Q5a 收益（需 `CONNECTNATS_CLUSTER_URL`，否则跳过） |
 
 ---
 
