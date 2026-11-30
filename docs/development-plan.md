@@ -209,7 +209,7 @@
 | M7-T8 | `WithLogger` | `connectnats.go` | 协议异常与 panic 有日志；日志字段含 `stream`、`procedure`、`subject`；默认关闭，不记录取消/deadline/`Unavailable` |
 | M7-T9 | 两个实例 + queue group | `cluster_test.go` | 1000 次 unary 分布在两个实例；单条 bidi 全程只落一个实例 |
 | M7-T10 | 优雅退出测试 | `shutdown_test.go` | `Shutdown` 期间的进行中调用返回 `Unavailable`；同 queue group 的替换实例上线后，同一客户端重试成功 |
-| M7-T11 | 压缩端到端 | 两侧 + `connectgzip` | `open`/`ready` 协商出 gzip；只压缩 `msg` 与带消息的 `open`；`headers`/`end` 保持明文；`compressMinBytes` 生效 |
+| M7-T11 | 压缩端到端 | 两侧 + `connectgzip` | `open`/`ready` 协商出 gzip；只压缩 `msg` 与带消息的 `open`；`headers`/`end` 保持明文；`compressMinBytes` 两侧生效 |
 
 ---
 
@@ -402,6 +402,6 @@ go test -run Example ./...        # 文档示例可编译
 | M4 | 10 | 10 | 服务端流 N=1/1000、客户端流 N=1/1000、`WithWindow(2)` 窗口路径、提前错误、双值/二进制/空值 trailer、中途取消 |
 | M5 | 10 | 10 | bidi experimental：10k 交错 echo、`CloseSend` 后继续收、服务端 `Receive` EOF 后继续发、`close-send` 后 `msg` 判 `Internal`、终止顺序、`finalize` 单次、双向首发、0/0 流、deadline 解除 Send 停滞；顺带修掉 credit 只在 `credit` 帧解析的死锁（ADR-026） |
 | M6 | 11 | 11 | 窗口/credit 双侧限流、超窗与慢消费者判 `DataLoss`、共享 keepalive 循环（每 Transport/Service 至多 1 个 goroutine）、双侧超时判定、deadline 发 `end`、`Close` 取消传播、NATS 重启后 `Unavailable`、窗口 1/16/64/0 基准（结论写入 design.md §8） |
-| M7 | 11 | 9 | `Shutdown`：退订 → `end`+`Unavailable` → 取消 ctx → flush → 等 handler；并发调用共享完成；滚动重启下客户端重试落到替换实例；并发上限拒绝在建订阅前生效；size / `max_payload` 上限与压缩后字节判断；单帧 header 预算（默认 64 KiB，两侧）；subject 注入防护（通配符/系统 subject/错误前缀不建订阅）；`ServerInfo`/`ClientInfo` 字段、脱敏与查找语义；`WithLogger` 只记协议异常与 panic；双实例 queue group 分摊 unary、bidi 粘性 |
+| M7 | 11 | 10 | `Shutdown`：退订 → `end`+`Unavailable` → 取消 ctx → flush → 等 handler；并发调用共享完成；滚动重启下客户端重试落到替换实例；并发上限拒绝在建订阅前生效；size / `max_payload` 上限与压缩后字节判断；单帧 header 预算（默认 64 KiB，两侧）；subject 注入防护（通配符/系统 subject/错误前缀不建订阅）；`ServerInfo`/`ClientInfo` 字段、脱敏与查找语义；`WithLogger` 只记协议异常与 panic；双实例 queue group 分摊 unary、bidi 粘性；压缩端到端（控制帧明文、阈值两侧生效） |
 | M8 | 8 | 0 | |
-| 合计 | 91 | 81 | |
+| 合计 | 91 | 82 | |

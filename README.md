@@ -111,6 +111,7 @@ connectnats-go/
 ├── observability_test.go # ServerInfo/ClientInfo 字段、脱敏与查找语义
 ├── log_test.go         # WithLogger 的协议异常、丢帧与 panic 记录
 ├── cluster_test.go     # 双实例 queue group：unary 分摊、bidi 粘性
+├── compression_test.go # 编码协商、控制帧明文与 compressMinBytes 两侧阈值
 ├── internal/natstest/  # 进程内 NATS 测试辅助
 └── docs/
     ├── design.md             # 总体设计（含双向流）

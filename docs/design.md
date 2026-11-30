@@ -214,6 +214,8 @@ respInbox:  _INBOX.<nuid>.<token>.resp
 - 用户 header 与保留 header 通过前缀隔离，用户即使设置 `Connect-Frame` 也只会变成 `Connect-Req-Connect-Frame`。
 - `nats.Header` 大小写敏感，写入/读出都统一 `textproto.CanonicalMIMEHeaderKey`。
 - header 值不能含 `\r`/`\n`；发送前校验，失败返回 `InvalidArgument`。
+- 只有携带消息的帧（带消息的 `open` 与 `msg`）可以设置 `Connect-Compressed`；`ready`、`headers`、`close-send`、`end`、`cancel`、`credit`、`ping` 一律明文，`end` 里的 trailer 也是明文。这样控制帧的解析不依赖方向编码协商结果。
+- `compressMinBytes` 按未压缩消息大小判断：编码协商成功但消息小于阈值时该帧明文，允许同一流内逐帧混合。`compression_test.go` 的端到端用例覆盖上述边界与两侧阈值。
 
 ### 4.4 状态载荷（end）
 
