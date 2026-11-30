@@ -513,6 +513,8 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 
 不做连接级的 drain 广播（即 gRPC 的 GOAWAY 类信号）：NATS 没有共享连接、没有流序，发布者也无法据此改变路由；`Unavailable` 就是唯一的重试信号。见 decisions.md ADR-020。
 
+因此在滚动重启中：旧实例退出时，在途调用收到 `end` + `Unavailable`；客户端重试只要另一个同 queue group 实例已订阅同一 subject 就会成功，无需等待连接级信号或重连。
+
 ---
 
 ## 7. 双向流设计
