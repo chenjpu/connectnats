@@ -792,6 +792,8 @@ func ServerInfoForContext(ctx context.Context) (*ServerInfo, bool)
 
 否则恶意客户端可以让服务端订阅 `>`（相当于订阅全量消息），或让服务端向 `$SYS.>` 发布。这是 NATS 传输特有的注入面。
 
+以上校验都在 `dispatch` 建订阅之前完成；`security_test.go` 覆盖 `>`、`*`、`$SYS.>`、错误前缀、token 数不足、空 token、方向错误与结尾点，并断言每次被拒的 `open` 都不增加服务端订阅。respInbox 非法时没有可回复的安全 subject，因此服务端保持静默（`TestServerInjectedReplyInboxIsSilent`）。
+
 ### 12.2 权限
 
 每个流有两条 inbox：`reqInbox`（C→S）与 `respInbox`（S→C）。所以两侧都需要 inbox 空间的**双向**权限，而不只是订阅或发布一侧：
@@ -808,7 +810,7 @@ func ServerInfoForContext(ctx context.Context) (*ServerInfo, bool)
 - 客户端 `publish: <inboxPrefix>.*.*.req`、`subscribe: <inboxPrefix>.*.*.resp`；
 - 服务端 `subscribe: <inboxPrefix>.*.*.req`、`publish: <inboxPrefix>.*.*.resp`。
 
-注意当前 `validateInbox` 接受 3 个以上 token（protocol.md §11 要求恰为 3），若允许自研客户端生成更深的 inbox，应先用上面的宽松规则，否则会被 ACL 拒绝。
+注意 `validateInbox` 只要求**至少** 3 个非空 token（与 protocol.md §11 一致），所以收窄 ACL 隐含「inbox 恰好 3 个 token」的假设：本仓库客户端总是如此，但若允许自研客户端生成更深的 inbox，应先改用上面的宽松规则，否则会被 ACL 拒绝。
 
 - 若使用 `allow_responses`，注意默认 **每个请求只允许 1 条响应**，服务端流/双向流会失败；需要把 `max` 调大，或直接给服务端 `publish: <inboxPrefix>.>` 权限；
 - TLS、账号、NKey/JWT 全部由 NATS 连接层负责；传输层不重复造鉴权。

@@ -105,6 +105,7 @@ connectnats-go/
 ├── reconnect_test.go   # NATS 重启后流以 Unavailable 终止
 ├── shutdown_test.go    # Shutdown 排空：等在途 handler、并发调用、滚动重启重试
 ├── size_test.go        # WithReadMaxBytes/WithSendMaxBytes、header 预算与 max_payload 预检
+├── security_test.go    # subject 注入防护：通配符 / 系统 subject / 错误前缀不建订阅
 ├── internal/natstest/  # 进程内 NATS 测试辅助
 └── docs/
     ├── design.md             # 总体设计（含双向流）
