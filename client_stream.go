@@ -71,15 +71,13 @@ type clientStream struct {
 	requestCoding  string
 	responseCoding string
 
-	sub    *nats.Subscription
 	frames chan *nats.Msg
 
-	// subGone is closed when the response inbox subscription disappears, which
-	// is how a closed NATS connection reaches the stream. The subscription
-	// close handler cannot unsubscribe (it runs with the connection lock held),
-	// so the reader wakes on this channel and releases everything itself.
-	subGone     chan struct{}
-	subGoneOnce sync.Once
+	// overflow wakes the reader when the pool demux could not fit a frame into
+	// frames. The stream then fails with DataLoss instead of blocking the
+	// demux, which would stall every other call on the transport.
+	overflow     chan struct{}
+	overflowOnce sync.Once
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -145,11 +143,11 @@ type clientStream struct {
 	keepalive *keepaliveEntry
 }
 
-// newClientStream builds the stream and subscribes to its response inbox. The
-// subscription is flushed before returning, so publishing open afterwards
-// cannot race a fast server. The stream attaches to the Transport only after
-// that setup, so a Transport closed in the meantime rejects it instead of
-// returning a call that can never be canceled.
+// newClientStream builds the stream and registers its token in the pool. The
+// pool subscription was flushed when the Transport was built, so publishing
+// open afterwards cannot race a fast server. The stream attaches to the
+// Transport before any goroutine starts, so a Transport closed in the meantime
+// rejects it instead of returning a call that can never be canceled.
 func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*clientStream, error) {
 	subject, err := subjectForProcedure(t.opts.subjectPrefix, spec.Procedure)
 	if err != nil {
@@ -159,25 +157,31 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		return nil, err
 	}
 	streamID := nuid.Next()
-	base := t.opts.inboxPrefix + "." + nuid.Next() + "." + streamID
+	capacity := t.opts.window + controlSlack
+	if t.opts.window == 0 {
+		// The queue also carries control frames (ready, end, ping), so the
+		// configured read buffer is data capacity and the slack stays reserved.
+		capacity = t.opts.readBuffer + controlSlack
+	}
 	stream := &clientStream{
 		conn:           t.conn,
 		opts:           t.opts,
 		spec:           spec,
 		streamID:       streamID,
 		subject:        subject,
-		reqInbox:       base + "." + inboxRequestSuffix,
-		respInbox:      base + "." + inboxResponseSuffix,
+		reqInbox:       t.poolPrefix + streamID + "." + inboxRequestSuffix,
+		respInbox:      t.poolPrefix + streamID + "." + inboxResponseSuffix,
 		codec:          t.opts.codec(t.opts.sendCodec),
 		compressor:     t.opts.compressor(t.opts.sendCompression),
 		requestCoding:  t.opts.sendCompression,
 		responseCoding: encodingIdentity,
+		frames:         make(chan *nats.Msg, capacity),
+		overflow:       make(chan struct{}),
 		recv:           recvWindow{limit: t.opts.window},
 		budget:         streamBudget{limit: t.opts.streamMaxBytes},
 		seq:            newSeqGate(1),
 		settled:        make(chan struct{}),
 		finished:       make(chan struct{}),
-		subGone:        make(chan struct{}),
 	}
 	stream.cond = sync.NewCond(&stream.mu)
 	stream.ctx, stream.cancel = context.WithCancel(ctx)
@@ -199,7 +203,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		}
 		stream.info = info
 	}
-	if err := stream.subscribe(); err != nil {
+	if err := t.attach(stream); err != nil {
 		stream.cancel()
 		t.abandon()
 		return nil, err
@@ -209,65 +213,26 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 	// Registering before open is published lets the loop notice a server that
 	// never answers; the ping itself waits for ready (protocol.md §4.1).
 	stream.keepalive = t.keepalive.register(stream)
-	if !t.attach(stream) {
-		closedErr := errTransportClosed()
-		stream.arm()
-		stream.abort(closedErr)
-		return nil, closedErr
-	}
 	go stream.watchContext()
 	go stream.readLoop()
 	stream.arm()
 	return stream, nil
 }
 
-// subscribe creates the response inbox subscription before the first frame can
-// be published. Close may abort the stream while the flush is in flight; the
-// terminal check below then releases the subscription instead of handing a dead
-// stream to the caller.
-func (s *clientStream) subscribe() error {
-	capacity := s.opts.window + controlSlack
-	if s.opts.window == 0 {
-		capacity = s.opts.readBuffer
+// deliver hands one pool frame to the reader without blocking. A full queue is
+// a slow consumer on this stream alone: it wakes the reader, which fails the
+// call with DataLoss, while the demux moves on to the next stream.
+func (s *clientStream) deliver(msg *nats.Msg) {
+	select {
+	case <-s.overflow:
+		return
+	default:
 	}
-	frames := make(chan *nats.Msg, capacity)
-	sub, err := s.conn.ChanSubscribe(s.respInbox, frames)
-	if err != nil {
-		return errorf(connect.CodeUnavailable, "subscribe response inbox: %v", err).WithCause(err)
+	select {
+	case s.frames <- msg:
+	default:
+		s.overflowOnce.Do(func() { close(s.overflow) })
 	}
-	// A closed NATS connection never closes the channel of a ChanSubscribe, so
-	// the subscription itself has to report the end of the stream. Register
-	// before the flush so the connection cannot close unnoticed.
-	sub.SetClosedHandler(func(string) { s.onSubscriptionClosed() })
-	flushCtx, flushCancel := context.WithTimeout(s.ctx, mountFlushTimeout)
-	flushErr := s.conn.FlushWithContext(flushCtx)
-	flushCancel()
-	if flushErr != nil {
-		_ = sub.Unsubscribe()
-		return errorf(connect.CodeUnavailable, "flush response inbox subscription: %v", flushErr).WithCause(flushErr)
-	}
-	s.mu.Lock()
-	terminal := s.terminal
-	if !terminal {
-		s.sub = sub
-		s.frames = frames
-	}
-	s.mu.Unlock()
-	if terminal {
-		_ = sub.Unsubscribe()
-		return errTransportClosed()
-	}
-	return nil
-}
-
-// onSubscriptionClosed records that the response inbox is gone: the NATS
-// connection closed, or the stream unsubscribed. The handler runs on the
-// connection's close path while the connection lock is held, so it must not
-// take any lock that a publisher may hold: Send holds s.mu across
-// conn.PublishMsg, which needs that same connection lock. It therefore only
-// signals the reader, which records the failure and releases the stream.
-func (s *clientStream) onSubscriptionClosed() {
-	s.subGoneOnce.Do(func() { close(s.subGone) })
 }
 
 // SendHeaders publishes the open frame without a message. The first Send or
@@ -578,6 +543,12 @@ func (s *clientStream) receiveOne(msg any) error {
 		}
 		if err := s.ctx.Err(); err != nil {
 			s.mu.Unlock()
+			// The context can end before watchContext records the terminal
+			// state. Run the same termination path here: a committed server is
+			// told to stop, and a call still opening keeps its response route
+			// for the grace window so an in-flight ready can still be
+			// canceled.
+			s.onContextDone()
 			return contextError(err)
 		}
 		s.cond.Wait()
@@ -718,26 +689,30 @@ func (s *clientStream) sendCredit(consumed int64) {
 	s.outbox = append(s.outbox, outboundFrame{frame: frame})
 }
 
-// readLoop consumes the response inbox until the stream terminates. When the
-// subscription itself goes away, the reader is the one that releases the
-// stream: the close handler must not touch NATS.
+// readLoop consumes this stream's frames from the pool until it terminates.
+// The pool-level close and a full per-stream queue both end the call here; the
+// reader is the one that releases the stream, never the demux.
+//
+// Resources are released when the reader exits, whether the stream ended,
+// overflowed, or the transport closed. This is also what detaches a stream
+// whose caller never drains Receive after a clean end.
 //
 // Every exit settles the handshake: no ready can arrive once the reader has
 // stopped, so a pending opening-cancel grace period must not wait it out.
 func (s *clientStream) readLoop() {
+	defer s.cleanup()
 	defer s.settle()
 	for {
 		select {
 		case <-s.finished:
 			return
-		case <-s.subGone:
-			s.abort(errorf(connect.CodeUnavailable, "NATS connection closed"))
+		case <-s.overflow:
+			s.abort(errorf(
+				connect.CodeDataLoss,
+				"response queue overflowed: the peer sent faster than the caller drained",
+			))
 			return
-		case msg, ok := <-s.frames:
-			if !ok {
-				s.cleanup()
-				return
-			}
+		case msg := <-s.frames:
 			if !s.handleInbound(msg) {
 				return
 			}
@@ -749,12 +724,6 @@ func (s *clientStream) readLoop() {
 // the reader should keep going.
 func (s *clientStream) handleInbound(msg *nats.Msg) bool {
 	s.clock.markSeen()
-	if s.sub != nil {
-		if dropped, err := s.sub.Dropped(); err == nil && dropped > 0 {
-			s.abort(errorf(connect.CodeDataLoss, "NATS subscription dropped %d messages", dropped))
-			return false
-		}
-	}
 	// A NATS status message has a Status header instead of Connect-Frame. It
 	// is how a publish with no subscribers reports itself, so it means
 	// Unavailable, never Internal (protocol.md §3.1).
@@ -1020,6 +989,10 @@ func (s *clientStream) abort(err error) {
 	s.mu.Lock()
 	if s.terminal {
 		s.mu.Unlock()
+		// A stream can already be terminal while it is still releasing, for
+		// example a cancel during the opening grace window. Release it now so
+		// Close and Shutdown do not wait out the grace period.
+		s.cleanup()
 		return
 	}
 	s.terminal = true
@@ -1117,14 +1090,13 @@ func (s *clientStream) settle() {
 	s.settledOnce.Do(func() { close(s.settled) })
 }
 
-// stopReader releases the response inbox subscription. It does not cancel the
-// stream context, which Receive still needs while it drains pending messages.
+// stopReader stops the reader and drops the stream's keepalive entry. The pool
+// subscription is shared, so there is nothing per-stream to unsubscribe. It
+// does not cancel the stream context, which Receive still needs while it drains
+// pending messages.
 func (s *clientStream) stopReader() {
 	s.finishOnce.Do(func() {
 		unregisterKeepalive(s.keepalive)
-		if s.sub != nil {
-			_ = s.sub.Unsubscribe()
-		}
 		s.settle()
 		close(s.finished)
 	})

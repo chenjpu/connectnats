@@ -183,7 +183,10 @@ func (s *serverStream) run() {
 
 	capacity := s.opts.window + controlSlack
 	if s.opts.window == 0 {
-		capacity = s.opts.readBuffer
+		// The queue also carries control frames (close-send, cancel, credit,
+		// ping), so the configured read buffer is data capacity and the slack
+		// stays reserved.
+		capacity = s.opts.readBuffer + controlSlack
 	}
 	frames := make(chan *nats.Msg, capacity)
 	subscription, err := s.conn.ChanSubscribe(s.reqInbox, frames)

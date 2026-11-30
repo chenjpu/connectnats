@@ -83,10 +83,10 @@ func TestTransportCloseAbortsInflightCalls(t *testing.T) {
 	stream := openBlockingBidi(t, transport)
 	awaitClosed(t, started, "the handler to receive its request")
 	// The fixture shares one connection between the client and the service, so
-	// an in-flight call owns two inboxes: the client's response inbox and the
-	// service's request inbox.
-	if got := conn.NumSubscriptions(); got != baseline+2 {
-		t.Fatalf("subscriptions = %d with one call in flight, want %d", got, baseline+2)
+	// an in-flight call adds only the service's request inbox: the client's
+	// response inbox comes from the Transport-wide pool counted in baseline.
+	if got := conn.NumSubscriptions(); got != baseline+1 {
+		t.Fatalf("subscriptions = %d with one call in flight, want %d", got, baseline+1)
 	}
 
 	if err := transport.Close(); err != nil {
@@ -101,8 +101,10 @@ func TestTransportCloseAbortsInflightCalls(t *testing.T) {
 		t.Fatalf("Receive after Close = %v, want canceled", err)
 	}
 	awaitClosed(t, done, "the handler to observe cancellation")
+	// Close releases the pool subscription too, so the count drops one below
+	// the baseline captured while the Transport was open.
 	eventually(t, 5*time.Second, "subscriptions to return to the baseline", func() bool {
-		return conn.NumSubscriptions() == baseline
+		return conn.NumSubscriptions() == baseline-1
 	})
 }
 
@@ -192,8 +194,10 @@ func TestTransportShutdownEndsCalls(t *testing.T) {
 		t.Fatalf("Receive after Shutdown = %v, want canceled", err)
 	}
 	awaitClosed(t, done, "the handler to observe cancellation")
+	// Close releases the pool subscription too, so the count drops one below
+	// the baseline captured while the Transport was open.
 	eventually(t, 5*time.Second, "subscriptions to return to the baseline", func() bool {
-		return conn.NumSubscriptions() == baseline
+		return conn.NumSubscriptions() == baseline-1
 	})
 }
 
@@ -229,7 +233,9 @@ func TestTransportCloseRacesNewCalls(t *testing.T) {
 	for stream := range streams {
 		_ = stream.Close()
 	}
+	// Close releases the pool subscription too, so the count drops one below
+	// the baseline captured while the Transport was open.
 	eventually(t, 5*time.Second, "subscriptions to return to the baseline", func() bool {
-		return conn.NumSubscriptions() == baseline
+		return conn.NumSubscriptions() == baseline-1
 	})
 }

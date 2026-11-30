@@ -17,22 +17,34 @@ package connectnats
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 
 	"connectrpc.com/connect/v2"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nuid"
 )
+
+// minPoolQueue is the smallest response-inbox pool buffer. The demux goroutine
+// drains it into per-stream queues, so it only needs room for a burst that
+// arrives while the goroutine is scheduled out. Sizing it independently of
+// WithReadBuffer keeps a small per-stream buffer from turning every GC pause
+// into a pool-level slow-consumer drop.
+const minPoolQueue = 256
 
 // Transport is a connect.Transport that sends RPCs over NATS.
 //
-// Every RPC opens a private request inbox and response inbox and publishes one
-// open frame on the procedure's subject. A Transport owns no NATS connection:
-// the caller passes one in and keeps ownership of it, so Close and Shutdown
-// never close the connection. A single Transport is safe for concurrent use.
+// A Transport owns one response-inbox subscription for all of its calls:
+// NewTransport subscribes to <inboxPrefix>.<transportToken>.*.resp and flushes
+// it once, and every call publishes to its own token under that tree. Messages
+// are demultiplexed by subject token, so the subscription footprint is constant
+// in the number of concurrent calls. A Transport owns no NATS connection: the
+// caller passes one in and keeps ownership of it, so Close and Shutdown never
+// close the connection. A single Transport is safe for concurrent use.
 //
 // A Transport does own its streams. Close ends every in-flight call and
-// releases its response inbox; Shutdown does the same and waits for the calls
-// to unwind, bounded by its context. Calls ended this way report
+// releases the pool subscription; Shutdown does the same and waits for the
+// calls to unwind, bounded by its context. Calls ended this way report
 // CodeCanceled, which connect's retry policy does not retry. After Close or
 // Shutdown, NewClientStream fails with CodeCanceled until the Transport is
 // rebuilt.
@@ -43,13 +55,32 @@ type Transport struct {
 	// sem bounds concurrently open client streams; nil means unlimited.
 	sem callLimiter
 
+	// Response inbox pool. poolPrefix ends with a dot, so a stream subject is
+	// poolPrefix + streamID + ".resp".
+	poolPrefix string
+	poolSub    *nats.Subscription
+	poolFrames chan *nats.Msg
+	// poolGone closes when the pool subscription disappears: the connection
+	// closed, Close ran, or the subscription was rejected at runtime.
+	poolGone     chan struct{}
+	poolGoneOnce sync.Once
+	poolStopOnce sync.Once
+	// poolDone closes when the demux goroutine has exited.
+	poolDone chan struct{}
+	// routes maps a stream token to its call without taking mu on the delivery
+	// path. Entries are added by attach and removed by detach.
+	routes sync.Map
+
 	mu     sync.Mutex
 	closed bool
+	// poolClosed reports that the pool subscription is gone, so a new call
+	// cannot be answered.
+	poolClosed bool
 	// pending counts streams that reserved a slot but have not attached yet,
-	// so Close cannot return while a call is still subscribing.
+	// so Close cannot return while a call is still being set up.
 	pending int
 	// streams holds every attached stream, which is what Close aborts.
-	streams map[*clientStream]struct{}
+	streams map[string]*clientStream
 	// drained closes once the transport is closed and no stream is left.
 	drained     chan struct{}
 	drainedOnce sync.Once
@@ -61,6 +92,12 @@ var _ connect.Transport = (*Transport)(nil)
 // configure codecs, compression, the receive window, size limits, and the cap
 // on concurrently open streams; the server-only options (queue group) are
 // ignored.
+//
+// NewTransport subscribes to the response-inbox pool and flushes it before
+// returning, so the first call cannot race the subscription. A rejected
+// subscription is reported immediately as CodePermissionDenied (ACL) or
+// CodeResourceExhausted (max_subscriptions) instead of surfacing later as a
+// call that never completes.
 func NewTransport(conn *nats.Conn, options ...Option) (*Transport, error) {
 	if conn == nil {
 		return nil, errors.New("connectnats: NewTransport requires a NATS connection")
@@ -69,24 +106,154 @@ func NewTransport(conn *nats.Conn, options ...Option) (*Transport, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Transport{
-		conn:      conn,
-		opts:      opts,
-		keepalive: newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout),
-		sem:       newCallLimiter(opts.maxConcurrent),
-		streams:   make(map[*clientStream]struct{}),
-		drained:   make(chan struct{}),
-	}, nil
+	transport := &Transport{
+		conn:       conn,
+		opts:       opts,
+		keepalive:  newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout),
+		sem:        newCallLimiter(opts.maxConcurrent),
+		poolPrefix: opts.inboxPrefix + "." + nuid.Next() + ".",
+		poolFrames: make(chan *nats.Msg, poolQueueCapacity(opts)),
+		poolGone:   make(chan struct{}),
+		poolDone:   make(chan struct{}),
+		streams:    make(map[string]*clientStream),
+		drained:    make(chan struct{}),
+	}
+	if err := transport.openPool(); err != nil {
+		return nil, err
+	}
+	return transport, nil
+}
+
+// poolQueueCapacity is the pool buffer size: at least minPoolQueue, otherwise
+// the configured read buffer.
+func poolQueueCapacity(opts *options) int {
+	if opts.readBuffer > minPoolQueue {
+		return opts.readBuffer
+	}
+	return minPoolQueue
+}
+
+// openPool creates and flushes the one subscription every call shares.
+func (t *Transport) openPool() error {
+	subject := t.poolPrefix + "*." + inboxResponseSuffix
+	// LastError is connection-scoped, so remember the current value to tell a
+	// rejection of this subscription apart from an older, unrelated error.
+	previous := t.conn.LastError()
+	sub, err := t.conn.ChanSubscribe(subject, t.poolFrames)
+	if err != nil {
+		return errorf(connect.CodeUnavailable, "subscribe response inbox pool %q: %v", subject, err).WithCause(err)
+	}
+	sub.SetClosedHandler(func(string) { t.onPoolClosed() })
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), mountFlushTimeout)
+	flushErr := t.conn.FlushWithContext(flushCtx)
+	flushCancel()
+	if flushErr == nil {
+		if rejected := poolRejection(previous, t.conn.LastError()); rejected != nil {
+			_ = sub.Unsubscribe()
+			return rejected
+		}
+	}
+	if flushErr != nil {
+		_ = sub.Unsubscribe()
+		return errorf(connect.CodeUnavailable, "flush response inbox pool %q: %v", subject, flushErr).WithCause(flushErr)
+	}
+	t.poolSub = sub
+	go t.runPool()
+	return nil
+}
+
+// poolRejection maps an asynchronous SUB error that appeared while the pool
+// subscription was being set up. nats.go delivers both codes connection-wide,
+// without a subject, so this is the only point where a rejected pool can be
+// detected.
+func poolRejection(previous, current error) error {
+	if current == nil || (previous != nil && errors.Is(current, previous)) {
+		return nil
+	}
+	switch {
+	case errors.Is(current, nats.ErrMaxSubscriptionsExceeded):
+		return errorf(connect.CodeResourceExhausted, "NATS rejected the response inbox pool: %v", current).WithCause(current)
+	case errors.Is(current, nats.ErrPermissionViolation):
+		return errorf(connect.CodePermissionDenied, "NATS denied the response inbox pool: %v", current).WithCause(current)
+	default:
+		return nil
+	}
+}
+
+// onPoolClosed records that the subscription is gone. It runs on the
+// connection's close path with the connection lock held, so it only signals the
+// demux goroutine (ADR-023).
+func (t *Transport) onPoolClosed() {
+	t.poolGoneOnce.Do(func() { close(t.poolGone) })
+}
+
+// runPool demultiplexes the pool until it disappears. Messages are routed by
+// stream token only; Connect-Stream is a diagnostic header and is never trusted
+// for addressing.
+func (t *Transport) runPool() {
+	defer close(t.poolDone)
+	for {
+		select {
+		case <-t.poolGone:
+			t.abortAll(errorf(connect.CodeUnavailable, "NATS connection closed"))
+			return
+		case msg := <-t.poolFrames:
+			t.dispatch(msg)
+		}
+	}
+}
+
+// dispatch delivers one pool message to its stream without blocking. A stream
+// that is no longer registered absorbed the message with its end frame and its
+// channel was already drained, so dropping it here is safe.
+func (t *Transport) dispatch(msg *nats.Msg) {
+	rest, ok := strings.CutPrefix(msg.Subject, t.poolPrefix)
+	if !ok {
+		return
+	}
+	streamID, ok := strings.CutSuffix(rest, "."+inboxResponseSuffix)
+	if !ok || streamID == "" || strings.Contains(streamID, ".") {
+		return
+	}
+	value, ok := t.routes.Load(streamID)
+	if !ok {
+		return
+	}
+	stream, ok := value.(*clientStream)
+	if !ok {
+		return
+	}
+	stream.deliver(msg)
+}
+
+// abortAll ends every attached stream with err and refuses new ones. It is used
+// when the connection disappears and on Close.
+func (t *Transport) abortAll(err error) {
+	t.mu.Lock()
+	t.poolClosed = true
+	streams := t.snapshotStreamsLocked()
+	t.mu.Unlock()
+	for _, stream := range streams {
+		stream.abort(err)
+	}
+}
+
+// snapshotStreamsLocked copies the live set. The caller must hold mu.
+func (t *Transport) snapshotStreamsLocked() []*clientStream {
+	streams := make([]*clientStream, 0, len(t.streams))
+	for _, stream := range t.streams {
+		streams = append(streams, stream)
+	}
+	return streams
 }
 
 // NewClientStream opens a client stream for spec.
 //
-// The response inbox is subscribed and flushed before the open frame can be
-// published, so a server that answers immediately cannot race the
-// subscription. A failure to set up the inbox is reported as CodeUnavailable;
-// a transport already running WithMaxConcurrentCalls streams reports
-// CodeResourceExhausted without subscribing; a closed transport reports
-// CodeCanceled.
+// The response inbox is covered by the pool subscription NewTransport already
+// flushed, so a call only registers a token before the open frame is published.
+// A transport already running WithMaxConcurrentCalls streams reports
+// CodeResourceExhausted; a closed transport or a closed connection reports
+// CodeCanceled or CodeUnavailable.
 func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
 	stream, err := newClientStream(ctx, t, spec)
 	if err != nil {
@@ -99,17 +266,18 @@ func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (con
 // released. The NATS connection stays open and owned by the caller.
 //
 // In-flight calls see CodeCanceled from Receive; a client-streaming call sees
-// the same error from every later Receive. The response inbox subscriptions and
-// the shared keepalive loop are released before Close returns, so the
-// connection's subscription count falls back to its pre-call value. Close stops
-// opening new calls but does not close the connection, which lets the caller
-// reuse it for other transports.
+// the same error from every later Receive. The pool subscription and the shared
+// keepalive loop are released before Close returns, so the connection's
+// subscription count falls back to its pre-call value. Close stops opening new
+// calls but does not close the connection, which lets the caller reuse it for
+// other transports.
 //
 // Close is idempotent and safe to call concurrently; every caller waits for
 // the same completion.
 func (t *Transport) Close() error {
 	t.beginClose()
 	<-t.drained
+	<-t.poolDone
 	// Make the cancel frames and unsubscribes visible before returning: a
 	// caller that closes the connection right after Close must not discard
 	// them. The connection is the caller's, so a failure is not Close's.
@@ -151,22 +319,32 @@ func (t *Transport) Shutdown(ctx context.Context) error {
 	}
 }
 
-// beginClose marks the transport closed and aborts the streams that are already
-// attached. Streams still subscribing observe closed in attach and abort
-// themselves, so no call can slip past Close.
+// beginClose marks the transport closed, aborts the attached streams, and
+// releases the pool subscription. Streams still being set up observe closed in
+// attach, so no call can slip past Close.
 func (t *Transport) beginClose() {
 	t.mu.Lock()
 	t.closed = true
-	streams := make([]*clientStream, 0, len(t.streams))
-	for stream := range t.streams {
-		streams = append(streams, stream)
-	}
+	streams := t.snapshotStreamsLocked()
 	t.closeDrainedLocked()
 	t.mu.Unlock()
 
+	closedErr := errTransportClosed()
 	for _, stream := range streams {
-		stream.abort(errTransportClosed())
+		stream.abort(closedErr)
 	}
+	t.stopPool()
+}
+
+// stopPool releases the pool subscription and wakes the demux goroutine.
+func (t *Transport) stopPool() {
+	t.poolStopOnce.Do(func() {
+		if t.poolSub != nil {
+			// Unsubscribe also triggers the closed handler.
+			_ = t.poolSub.Unsubscribe()
+		}
+		t.poolGoneOnce.Do(func() { close(t.poolGone) })
+	})
 }
 
 // reserve takes a concurrency slot and counts the stream as pending setup. It
@@ -177,6 +355,9 @@ func (t *Transport) reserve() error {
 	defer t.mu.Unlock()
 	if t.closed {
 		return errTransportClosed()
+	}
+	if t.poolClosed {
+		return errPoolClosed()
 	}
 	if !t.sem.acquire() {
 		return errorf(
@@ -199,26 +380,36 @@ func (t *Transport) abandon() {
 	t.sem.release()
 }
 
-// attach moves a reserved stream into the live set. It reports false when the
-// transport closed while the stream was subscribing; the caller then aborts the
-// stream instead of returning it.
-func (t *Transport) attach(stream *clientStream) bool {
+// attach moves a reserved stream into the live set and the routing table. It
+// fails when the transport closed or the pool disappeared while the stream was
+// being built; the caller then abandons the reservation.
+func (t *Transport) attach(stream *clientStream) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.pending--
 	if t.closed {
-		t.closeDrainedLocked()
-		return false
+		return errTransportClosed()
 	}
-	t.streams[stream] = struct{}{}
-	return true
+	if t.poolClosed {
+		return errPoolClosed()
+	}
+	select {
+	case <-t.poolGone:
+		t.poolClosed = true
+		return errPoolClosed()
+	default:
+	}
+	t.pending--
+	t.streams[stream.streamID] = stream
+	t.routes.Store(stream.streamID, stream)
+	return nil
 }
 
-// detach removes an attached stream and returns its concurrency slot. It is
+// detach removes an attached stream, its route, and its concurrency slot. It is
 // safe for a stream that never attached: the slot is released either way.
 func (t *Transport) detach(stream *clientStream) {
+	t.routes.Delete(stream.streamID)
 	t.mu.Lock()
-	delete(t.streams, stream)
+	delete(t.streams, stream.streamID)
 	t.closeDrainedLocked()
 	t.mu.Unlock()
 	t.sem.release()
@@ -251,4 +442,10 @@ func (t *Transport) flushShutdown(ctx context.Context) {
 // recreate work that the caller deliberately stopped.
 func errTransportClosed() error {
 	return errorf(connect.CodeCanceled, "transport is closed")
+}
+
+// errPoolClosed is the outcome of a call that cannot be answered because the
+// response inbox pool is gone. The connection itself may still be open.
+func errPoolClosed() error {
+	return errorf(connect.CodeUnavailable, "NATS connection closed")
 }

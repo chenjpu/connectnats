@@ -482,10 +482,10 @@ func TestFlowControlSlowConsumerKeepsAllMessages(t *testing.T) {
 	}
 }
 
-// TestFlowControlDetectsDroppedFrames is M6-T4: when the subscription channel
+// TestFlowControlDetectsDroppedFrames is M6-T4: when a stream's response queue
 // overflows, the reader must turn the lost frames into DataLoss. The test holds
-// the stream lock so the reader cannot drain the one-message channel while the
-// handler floods it, which makes the drop deterministic.
+// the stream lock so the reader cannot drain the one-slot queue while the
+// handler floods it, which makes the overflow deterministic.
 func TestFlowControlDetectsDroppedFrames(t *testing.T) {
 	t.Parallel()
 	const burst = 100
@@ -532,9 +532,13 @@ func TestFlowControlDetectsDroppedFrames(t *testing.T) {
 		state.mu.Unlock()
 		t.Fatal("handler did not finish the burst")
 	}
-	eventually(t, 5*time.Second, "the subscription to drop frames", func() bool {
-		dropped, err := state.sub.Dropped()
-		return err == nil && dropped > 0
+	eventually(t, 5*time.Second, "the response queue to overflow", func() bool {
+		select {
+		case <-state.overflow:
+			return true
+		default:
+			return false
+		}
 	})
 	state.mu.Unlock()
 
