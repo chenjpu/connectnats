@@ -506,9 +506,10 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 `Service.Shutdown(ctx)`：
 
 1. 退订所有 procedure 订阅（新 open 会得到 503 → `Unavailable`）；
-2. 对活跃流发 `end` + `Unavailable`；
-3. 取消所有 handler ctx，等待 `ctx` 到期；
-4. 不主动关闭用户传入的 `*nats.Conn`（连接所有权归调用方）。
+2. 对活跃流发 `end` + `Unavailable`，并取消对应 handler ctx；
+3. flush 一次，让 UNSUB 与 `end` 在返回前到达 NATS server（调用方随后关闭连接也不会丢）；
+4. 等待所有 handler 返回；`ctx` 到期则提前返回 `ctx.Err()`；并发或重复调用共享同一次完成，已完成时即使 `ctx` 已取消也返回 nil；
+5. 不主动关闭用户传入的 `*nats.Conn`（连接所有权归调用方）。
 
 不做连接级的 drain 广播（即 gRPC 的 GOAWAY 类信号）：NATS 没有共享连接、没有流序，发布者也无法据此改变路由；`Unavailable` 就是唯一的重试信号。见 decisions.md ADR-020。
 
