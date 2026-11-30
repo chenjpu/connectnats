@@ -62,9 +62,10 @@ WithCompressors(...)
 WithSendCodec("proto")
 WithSendCompression("identity")
 WithCompressMinBytes(1024)
-WithReadMaxBytes(0)
+WithReadMaxBytes(4 << 20)
 WithSendMaxBytes(0)
 WithHeaderMaxBytes(64 << 10) // 0 = 关闭
+WithStreamMaxBytes(0)        // 0 = 关闭；WithWindow(0) 时必须显式设置
 WithWindow(16)
 WithReadBuffer(1024)     // 仅当 WithWindow(0) 时生效
 WithKeepalive(30*time.Second, 90*time.Second)

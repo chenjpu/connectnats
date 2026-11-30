@@ -514,7 +514,7 @@ func TestFlowControlDetectsDroppedFrames(t *testing.T) {
 
 	// An unlimited window disables the subscription's flow-control capacity,
 	// so the one-slot read buffer is what the burst overflows.
-	transport, err := NewTransport(conn, WithWindow(0), WithReadBuffer(1))
+	transport, err := NewTransport(conn, WithWindow(0), WithStreamMaxBytes(64<<20), WithReadBuffer(1))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

@@ -52,8 +52,8 @@ func TestServerStreamMessages(t *testing.T) {
 		count   int
 		options []Option
 	}{
-		{name: "one", count: 1, options: []Option{WithWindow(0)}},
-		{name: "many", count: 1000, options: []Option{WithWindow(0)}},
+		{name: "one", count: 1, options: []Option{WithWindow(0), WithStreamMaxBytes(64 << 20)}},
+		{name: "many", count: 1000, options: []Option{WithWindow(0), WithStreamMaxBytes(64 << 20)}},
 		{name: "windowed", count: 100, options: []Option{WithWindow(2)}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -302,8 +302,8 @@ func TestClientStreamMessages(t *testing.T) {
 		count   int
 		options []Option
 	}{
-		{name: "one", count: 1, options: []Option{WithWindow(0)}},
-		{name: "many", count: 1000, options: []Option{WithWindow(0)}},
+		{name: "one", count: 1, options: []Option{WithWindow(0), WithStreamMaxBytes(64 << 20)}},
+		{name: "many", count: 1000, options: []Option{WithWindow(0), WithStreamMaxBytes(64 << 20)}},
 		{name: "windowed", count: 20, options: []Option{WithWindow(2)}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {

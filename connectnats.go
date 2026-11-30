@@ -33,6 +33,7 @@ const (
 	defaultReadBuffer         = 1024
 	defaultCompressMinBytes   = 1024
 	defaultHeaderMaxBytes     = 64 << 10
+	defaultReadMaxBytes       = 4 << 20
 	defaultKeepaliveInterval  = 30 * time.Second
 	defaultKeepaliveTimeout   = 90 * time.Second
 	defaultMaxConcurrentCalls = 1024
@@ -68,6 +69,7 @@ type options struct {
 	readMaxBytes      int
 	sendMaxBytes      int
 	headerMaxBytes    int
+	streamMaxBytes    int
 	window            int
 	readBuffer        int
 	keepaliveInterval time.Duration
@@ -89,6 +91,7 @@ func newOptions(opts []Option) (*options, error) {
 		sendCodec:         connect.CodecNameProto,
 		sendCompression:   connect.CompressionNameIdentity,
 		compressMinBytes:  defaultCompressMinBytes,
+		readMaxBytes:      defaultReadMaxBytes,
 		headerMaxBytes:    defaultHeaderMaxBytes,
 		window:            defaultWindow,
 		readBuffer:        defaultReadBuffer,
@@ -139,8 +142,14 @@ func (o *options) validate() error {
 	if o.window == 0 && o.readBuffer < 1 {
 		return errors.New("connectnats: read buffer must be positive when the window is unlimited")
 	}
-	if o.readMaxBytes < 0 || o.sendMaxBytes < 0 || o.headerMaxBytes < 0 {
+	if o.readMaxBytes < 0 || o.sendMaxBytes < 0 || o.headerMaxBytes < 0 || o.streamMaxBytes < 0 {
 		return errors.New("connectnats: size limits must not be negative")
+	}
+	// Without a count window the byte budget is the only bound on pending
+	// messages, so require an explicit choice instead of buffering without
+	// limit.
+	if o.window == 0 && o.streamMaxBytes == 0 {
+		return errors.New("connectnats: an unlimited window requires WithStreamMaxBytes")
 	}
 	if o.keepaliveInterval != 0 || o.keepaliveTimeout != 0 {
 		if o.keepaliveInterval <= 0 || o.keepaliveTimeout <= 0 {
@@ -265,7 +274,8 @@ func WithCompressMinBytes(size int) Option {
 }
 
 // WithReadMaxBytes limits the decompressed size of a received message. Zero
-// means no limit.
+// means no limit. Default 4 MiB, matching connect's HTTP transports; NATS
+// max_payload still bounds the compressed size on the wire.
 func WithReadMaxBytes(size int) Option {
 	return optionFunc(func(settings *options) { settings.readMaxBytes = size })
 }
@@ -289,9 +299,28 @@ func WithHeaderMaxBytes(size int) Option {
 	return optionFunc(func(settings *options) { settings.headerMaxBytes = size })
 }
 
+// WithStreamMaxBytes bounds the payload bytes one stream may buffer before the
+// application consumes them: responses waiting in a client's Receive queue and
+// requests waiting in a server's Receive queue. Bytes are counted as they
+// arrived on the wire, so a compressed message counts compressed and headers
+// are not counted. A stream that would exceed the limit fails with
+// CodeResourceExhausted and stops reading; other streams are unaffected.
+//
+// The check is off by default. With the default WithWindow(16) and the default
+// 4 MiB WithReadMaxBytes, the message-count window already caps a stream at
+// about 64 MiB; a smaller byte budget would fail streams that connect's HTTP
+// transports serve, because HTTP applies backpressure instead of failing. Set
+// this option for a tighter bound, or when the count window is disabled.
+//
+// With WithWindow(0) it is required: without a count window the byte budget is
+// the only bound on pending messages.
+func WithStreamMaxBytes(size int) Option {
+	return optionFunc(func(settings *options) { settings.streamMaxBytes = size })
+}
+
 // WithWindow sets how many un-consumed messages this side is willing to buffer
-// for one stream. Zero means unlimited and is intended for benchmarks only.
-// Default 16.
+// for one stream. Zero disables the count window and is intended for benchmark
+// experiments; it requires WithStreamMaxBytes. Default 16.
 func WithWindow(size int) Option {
 	return optionFunc(func(settings *options) { settings.window = size })
 }

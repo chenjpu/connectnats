@@ -75,6 +75,15 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 		return
 	}
 
+	if req.hasMessage {
+		// The message embedded in open occupies the stream budget before a
+		// handler exists; reject it here so no slot or subscription is created.
+		if budgetErr := (streamBudget{limit: s.opts.streamMaxBytes}).admit(0, len(req.payload)); budgetErr != nil {
+			s.reject(msg.Reply, budgetErr)
+			return
+		}
+	}
+
 	if !s.acquire() {
 		s.reject(msg.Reply, errorf(
 			connect.CodeResourceExhausted,

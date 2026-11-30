@@ -856,9 +856,10 @@ func WithMetrics(Metrics) Option
 ### 12.3 资源边界
 
 - `WithMaxConcurrentCalls`：全局并发上限；
-- `WithReadMaxBytes`/`WithSendMaxBytes`：单消息上限，默认 0（交给 NATS 的 `max_payload`），超限返回 `ResourceExhausted`；接收上限按解压后大小判断，发送上限按上线字节判断（压缩后），与 connect 的 `sendMaxBytes` 语义一致；
+- `WithReadMaxBytes`/`WithSendMaxBytes`：单消息上限。接收上限默认 4 MiB，与 connect 的 HTTP 传输一致，按解压后大小判断；发送上限默认 0（交给 NATS 的 `max_payload`），按上线字节判断（压缩后）。超限返回 `ResourceExhausted`；
+- `WithStreamMaxBytes`：每流**未消费**消息的 payload 字节上限（压缩后、不含 header），默认 0（关闭）；超限 `ResourceExhausted` 并停止读取。默认窗口 16 × 4 MiB 已给出约 64 MiB 上界，显式设置更小的值会在正常流控下失败；`WithWindow(0)` 时必须显式设置，否则配置校验失败；
 - `WithHeaderMaxBytes`：单帧 header 总字节（key 与 value 长度之和）上限，默认 64 KiB，`0` 关闭；服务端在 `open` 与后续请求帧上判定，客户端在响应帧上判定，超限 `ResourceExhausted`。trailer 在 `end` 的 payload 里，不受此预算限制；
-- 每流 pending 队列以窗口为上界，避免大消息把内存打满；
+- 每流 pending 队列以消息窗口为上界；消息窗口关闭时以字节预算为上界；
 - 大消息（> `max_payload`）在 v1 明确拒绝：nats.go 在写连接前按 `len(data)+len(headers)` 预检并返回 `ErrMaxPayload`，传输层映射为 `ResourceExhausted`（两侧 `Send` 相同）；`end` 帧超限时按「去 details → 去 metadata/message → 裸 `resource_exhausted`」降级。
 
 ### 12.4 语义声明
@@ -877,7 +878,7 @@ func WithMetrics(Metrics) Option
    - 代价是每流 consumer、清理策略（max age）与吞吐下降，建议独立开关。
 3. **单连接多路复用**：客户端用一个 `<inboxPrefix>.<nuid>.>` 通配订阅 + token 分发，避免每流一个订阅；服务端可按客户端前缀缓存订阅（需要额外的“前缀注册”握手）。
 4. **NATS micro 发现**：只发布 `$SRV` 元数据，供监控/发现，不参与数据面。
-5. **字节窗口**：在消息窗口之外增加字节窗口，避免窗口 × 大消息造成内存峰值。
+5. **字节窗口**：以字节计的 credit/背压尚未实现；当前的 `WithStreamMaxBytes` 只是接收缓冲的本地上界（design.md §12.3），不是端到端流控。
 
 ---
 

@@ -79,6 +79,8 @@
 
 **已否决**：一开始就做字节窗口（需要每帧计费、credit 计算更复杂，且 connect 没有暴露字节级背压 API）。
 
+**v0.2 修订（2026-11-30）**：本条决策不变，但内存上界改由默认值共同给出：`WithReadMaxBytes` 默认 4 MiB（对齐 connect HTTP）、`window` 默认 16，约 64 MiB。新增可选的 `WithStreamMaxBytes` 作为接收缓冲的本地上界：默认关闭，`WithWindow(0)` 时必须显式设置；超限以 `ResourceExhausted` 终止该流。字节窗口（以字节计的 credit）仍未实现，见 design.md §13.5。
+
 ---
 
 ## ADR-005 credit 可挂载到任意出站帧

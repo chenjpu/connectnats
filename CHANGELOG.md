@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### 变更
+
+- **默认单消息上限改为 4 MiB**：`WithReadMaxBytes` 的默认值从 0（不限）改为 4 MiB，与 connect 的 HTTP 传输一致；需要更大消息时显式调大或设为 0。超限仍为 `ResourceExhausted`。
+- **每流字节预算（`WithStreamMaxBytes`）**：限制一个流中尚未被应用取走的 payload 字节总量，超限以 `ResourceExhausted` 终止该流。默认关闭；`WithWindow(0)` 时必须在两侧显式设置，否则 `NewTransport`/`Mount` 返回配置错误。
+
+### 新增
+
+- `WithStreamMaxBytes`：接收缓冲的本地上界，客户端与服务端都生效；按压缩后的线上字节计数，不含 header。
+
 ## [v0.1.0] - 2026-11-30
 
 首个可用版本：基于 connect-go v2 的 NATS 传输。

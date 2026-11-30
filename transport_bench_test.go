@@ -45,6 +45,16 @@ const benchStreamMessages = 1000
 // that grows in a routed or leaf-node deployment. A mux replaces the whole
 // sequence with a demux on a subscription that already exists.
 
+// unlimitedWindow returns the option set for a benchmark at the given window.
+// WithWindow(0) disables the count window, which requires an explicit byte
+// budget; the benchmarks consume messages promptly, so it never trips.
+func unlimitedWindow(window int) []Option {
+	if window != 0 {
+		return []Option{WithWindow(window)}
+	}
+	return []Option{WithWindow(0), WithStreamMaxBytes(64 << 20)}
+}
+
 // benchEcho mounts an echo service on a fresh NATS server and returns a client
 // for it. The options apply to both sides, so a window setting is measured end
 // to end rather than only in one direction.
@@ -91,7 +101,7 @@ func benchServerStream(b *testing.B, window, count int) *connect.Client {
 			return nil
 		},
 	})
-	options := []Option{WithWindow(window)}
+	options := unlimitedWindow(window)
 	service, err := Mount(conn, server, options...)
 	if err != nil {
 		b.Fatalf("Mount: %v", err)
@@ -181,7 +191,7 @@ func BenchmarkSubscribeUnsubscribe(b *testing.B) {
 func BenchmarkUnaryWindow(b *testing.B) {
 	for _, window := range []int{1, defaultWindow, 64, 0} {
 		b.Run(fmt.Sprintf("window=%d", window), func(b *testing.B) {
-			client := benchEcho(b, WithWindow(window))
+			client := benchEcho(b, unlimitedWindow(window)...)
 			spec := testSpec()
 			req := &wrapperspb.StringValue{Value: "ping"}
 			var res wrapperspb.StringValue

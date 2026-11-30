@@ -66,6 +66,8 @@ type serverStream struct {
 
 	// Request direction.
 	pending           []streamMessage
+	pendingBytes      int
+	budget            streamBudget
 	rxEOF             bool
 	rxCardinalityDone bool
 	seq               seqGate
@@ -131,6 +133,7 @@ func newServerStream(
 		cancel:        cancel,
 		seq:           newSeqGate(1),
 		recv:          recvWindow{limit: service.opts.window},
+		budget:        streamBudget{limit: service.opts.streamMaxBytes},
 		send:          sendWindow{limit: req.window},
 	}
 	stream.cond = sync.NewCond(&stream.mu)
@@ -143,6 +146,7 @@ func newServerStream(
 			raw:        req.payload,
 			compressed: req.compressed,
 		})
+		stream.pendingBytes = len(req.payload)
 		if singleRequest {
 			// A unary or server-streaming request ends at its first message:
 			// no close-send is required, and any further msg frame is a
@@ -391,9 +395,15 @@ func (s *serverStream) handleInboundMsg(frame *frame) bool {
 		s.terminate(err)
 		return false
 	}
+	if err := s.budget.admit(s.pendingBytes, len(frame.payload)); err != nil {
+		s.mu.Unlock()
+		s.terminate(err)
+		return false
+	}
 	// Decompression and unmarshaling happen in Receive, so the reader stays
 	// responsive while the handler is busy.
 	s.pending = append(s.pending, streamMessage{raw: frame.payload, compressed: compressed})
+	s.pendingBytes += len(frame.payload)
 	if s.singleRequest {
 		// A unary or server-streaming request ends at its first message; the
 		// close-send that follows is redundant and must not block Receive.
@@ -459,6 +469,7 @@ func (s *serverStream) receiveOne(msg any) error {
 			message := s.pending[0]
 			s.pending[0] = streamMessage{}
 			s.pending = s.pending[1:]
+			s.pendingBytes -= len(message.raw)
 			s.recv.dequeue()
 			credit, due := s.recv.creditDue()
 			if due {

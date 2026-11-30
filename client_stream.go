@@ -104,6 +104,8 @@ type clientStream struct {
 	outbox []outboundFrame
 
 	pending         []streamMessage
+	pendingBytes    int
+	budget          streamBudget
 	cardinalityDone bool
 	// singleErr is the sticky outcome of a client-streaming Receive once it
 	// failed. connecthttp's streaming client returns the same error from every
@@ -152,6 +154,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		requestCoding:  t.opts.sendCompression,
 		responseCoding: encodingIdentity,
 		recv:           recvWindow{limit: t.opts.window},
+		budget:         streamBudget{limit: t.opts.streamMaxBytes},
 		seq:            newSeqGate(1),
 		settled:        make(chan struct{}),
 		finished:       make(chan struct{}),
@@ -418,6 +421,7 @@ func (s *clientStream) Close() error {
 			s.terminalErr = contextError(context.Canceled)
 		}
 		s.pending = nil
+		s.pendingBytes = 0
 	}
 	opened, ready, peerEnded := s.opened, s.ready, s.peerEnded
 	s.cond.Broadcast()
@@ -500,6 +504,7 @@ func (s *clientStream) receiveOne(msg any) error {
 			message := s.pending[0]
 			s.pending[0] = streamMessage{}
 			s.pending = s.pending[1:]
+			s.pendingBytes -= len(message.raw)
 			s.recv.dequeue()
 			credit, due := s.recv.creditDue()
 			if due {
@@ -897,7 +902,13 @@ func (s *clientStream) handleMsg(frame *frame) bool {
 		s.abort(err)
 		return false
 	}
+	if err := s.budget.admit(s.pendingBytes, len(frame.payload)); err != nil {
+		s.mu.Unlock()
+		s.abort(err)
+		return false
+	}
 	s.pending = append(s.pending, streamMessage{raw: frame.payload, compressed: compressed})
+	s.pendingBytes += len(frame.payload)
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	return true
@@ -972,6 +983,7 @@ func (s *clientStream) abort(err error) {
 	s.terminal = true
 	s.terminalErr = final
 	s.pending = nil
+	s.pendingBytes = 0
 	ready := s.ready
 	opened := s.opened
 	s.cond.Broadcast()
@@ -1006,6 +1018,7 @@ func (s *clientStream) onContextDone() {
 	s.terminal = true
 	s.terminalErr = contextError(ctxErr)
 	s.pending = nil
+	s.pendingBytes = 0
 	opened, ready := s.opened, s.ready
 	s.cond.Broadcast()
 	s.mu.Unlock()

@@ -419,7 +419,7 @@ connect 本身不做端到端流控（HTTP/2 的窗口在传输层，且对 RPC 
 
 - `open` 的 `Connect-Window` 声明 **客户端** 能缓冲多少条 S→C 未消费消息。
 - `ready` 的 `Connect-Window` 声明 **服务端** 能缓冲多少条 C→S 未消费消息。
-- 发送方 MUST 保证：`sent - consumed <= peerWindow`。`peerWindow == 0` 表示不限（仅用于基准测试）。
+- 发送方 MUST 保证：`sent - consumed <= peerWindow`。`peerWindow == 0` 表示不限（仅用于基准测试），此时接收方 MUST 通过 `WithStreamMaxBytes` 给出字节预算。
 - `sent` 为该方向已发布的 `msg` 条数（含 `open` 内嵌的第一条）。
 - `consumed` 取自对端最近一次 `Connect-Consumed`，按 `max` 合并（幂等、可丢帧）。
 
@@ -442,6 +442,13 @@ connect 本身不做端到端流控（HTTP/2 的窗口在传输层，且对 RPC 
 ```
 
 `controlSlack` 用于保证 credit/ping/cancel 不被数据帧挤掉。若 `window == 0`（不限），channel 容量 MUST 由 `WithReadBuffer` 显式给出，默认 1024。
+
+字节预算是本地的接收缓冲保护，不改变线上格式、不参与 credit：
+
+- `WithStreamMaxBytes` 限制一个流中**尚未被应用取走**的消息 payload 字节总量（按上线字节计，压缩后、不含 header）；
+- 超限 MUST 终止为 `ResourceExhausted`（这是本地资源上界，不是对端违约，因此不用 `DataLoss`），其他流不受影响；
+- 默认关闭：默认 `window=16` 与 `WithReadMaxBytes` 的 4 MiB 已给出上界，显式设置更小的值会在正常流控下误杀 HTTP 传输能完成的流；
+- `window == 0` 时该预算 MUST 显式设置，否则 `NewTransport`/`Mount` 返回配置错误。
 
 ---
 

@@ -116,6 +116,28 @@ func (w *recvWindow) markCredited(value int64) {
 	}
 }
 
+// streamBudget bounds the payload bytes one stream buffers before the
+// application consumes them. A zero limit disables the check.
+type streamBudget struct {
+	limit int
+}
+
+// admit reports whether adding more bytes to pending would stay within the
+// limit. The caller passes the bytes already buffered; the subtraction form
+// avoids overflowing pending+adding on 32-bit platforms.
+func (b streamBudget) admit(pending, adding int) error {
+	if b.limit <= 0 || adding <= b.limit-pending {
+		return nil
+	}
+	return errorf(
+		connect.CodeResourceExhausted,
+		"stream buffered %d bytes, adding %d exceeds the configured max %d",
+		pending,
+		adding,
+		b.limit,
+	)
+}
+
 // seqGate enforces the strictly increasing message numbering of one direction.
 type seqGate struct {
 	want int64
