@@ -39,8 +39,8 @@ func scrubHandlerError(err error) *connect.Error {
 	if err == nil {
 		return nil
 	}
-	var connectErr *connect.Error
-	if errors.As(err, &connectErr) && connectErr != nil {
+	connectErr, ok := errors.AsType[*connect.Error](err)
+	if ok && connectErr != nil {
 		if connectErr.IsRemote() {
 			return connect.NewError(connect.CodeInternal, "").WithCause(err)
 		}
@@ -64,8 +64,8 @@ func connectErrorOf(err error) *connect.Error {
 	if err == nil {
 		return nil
 	}
-	var connectErr *connect.Error
-	if errors.As(err, &connectErr) && connectErr != nil {
+	connectErr, ok := errors.AsType[*connect.Error](err)
+	if ok && connectErr != nil {
 		return connectErr
 	}
 	return connect.NewError(connect.CodeUnknown, err.Error())
@@ -78,8 +78,8 @@ func contextError(err error) *connect.Error {
 	if err == nil {
 		return nil
 	}
-	var connectErr *connect.Error
-	if errors.As(err, &connectErr) && connectErr != nil {
+	connectErr, ok := errors.AsType[*connect.Error](err)
+	if ok && connectErr != nil {
 		return connectErr
 	}
 	switch {

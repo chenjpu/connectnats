@@ -119,9 +119,7 @@ func TestBidiCumSum(t *testing.T) {
 
 			var sendErr error
 			var sender sync.WaitGroup
-			sender.Add(1)
-			go func() {
-				defer sender.Done()
+			sender.Go(func() {
 				for i := 0; i < testCase.count; i++ {
 					if err := stream.Send(&wrapperspb.Int32Value{Value: 1}); err != nil {
 						sendErr = err
@@ -129,7 +127,7 @@ func TestBidiCumSum(t *testing.T) {
 					}
 				}
 				sendErr = stream.CloseSend()
-			}()
+			})
 
 			for i := 1; i <= testCase.count; i++ {
 				var res wrapperspb.Int32Value

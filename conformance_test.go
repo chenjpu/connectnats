@@ -118,8 +118,8 @@ func TestConformance(t *testing.T) {
 				if connect.CodeOf(err) != connect.CodeNotFound {
 					t.Fatalf("error = %v, want not_found", err)
 				}
-				var connectErr *connect.Error
-				if !errors.As(err, &connectErr) {
+				connectErr, ok := errors.AsType[*connect.Error](err)
+				if !ok {
 					t.Fatalf("error %v is not a *connect.Error", err)
 				}
 				if connectErr.Message() != "missing" {

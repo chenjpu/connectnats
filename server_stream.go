@@ -735,8 +735,7 @@ func (s *serverStream) finalize(handlerErr error) {
 		if !s.aborted && !s.endSent {
 			final := scrubHandlerError(handlerErr)
 			if s.terminating != nil {
-				var protocolErr *connect.Error
-				if errors.As(s.terminating, &protocolErr) {
+				if protocolErr, ok := errors.AsType[*connect.Error](s.terminating); ok {
 					final = protocolErr
 				}
 			}

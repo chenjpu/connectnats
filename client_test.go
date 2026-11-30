@@ -149,8 +149,8 @@ func TestClientUnaryErrorWithDetails(t *testing.T) {
 
 	var res wrapperspb.StringValue
 	err := client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "x"}, &res)
-	var connectErr *connect.Error
-	if !errors.As(err, &connectErr) {
+	connectErr, ok := errors.AsType[*connect.Error](err)
+	if !ok {
 		t.Fatalf("error = %v, want *connect.Error", err)
 	}
 	if got := connectErr.Code(); got != connect.CodeNotFound {

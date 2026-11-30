@@ -196,8 +196,8 @@ func requireCode(t *testing.T, err error, want connect.Code) {
 	if err == nil {
 		t.Fatalf("want code %v, got nil error", want)
 	}
-	var connectErr *connect.Error
-	if !errors.As(err, &connectErr) {
+	connectErr, ok := errors.AsType[*connect.Error](err)
+	if !ok {
 		t.Fatalf("want *connect.Error, got %T: %v", err, err)
 	}
 	if connectErr.Code() != want {
