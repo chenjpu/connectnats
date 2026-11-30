@@ -885,7 +885,7 @@ func WithSendStallTimeout(time.Duration) Option
 |---|---|---|
 | core NATS at-most-once | 故障时丢消息 | 序号检测 + `DataLoss`；文档明示；JetStream 扩展 |
 | 无端到端流控（若实现错误） | 慢消费者丢消息/内存膨胀 | credit + channel 容量 + `Dropped()` 检测 |
-| per-stream 订阅成本 | 大量并发流时内存/订阅数上升 | 用 `ChanSubscribe` 小 channel；后续单连接多路复用 |
+| per-stream 订阅成本 | 每个调用多一次 SUB/UNSUB 与一次 flush 屏障（本机 ~31µs，跨 route 时为 1 RTT） | 用 `ChanSubscribe` 小 channel；Q5a/Q5b 多路复用（见 decisions.md 实测） |
 | `allow_responses` 默认只允许 1 条响应 | 流式部署失败 | 文档 + 启动时检测/告警（可选） |
 | `ServerStream` 没有 `CloseSend` | 某些 bidi 业务无法表达“先停止发送、继续接收” | 文档说明；消息层表达或拆流 |
 | 重连导致流中断 | 长连接 bidi 不可用 | 明确 v1 不支持续传；应用重开流 |
@@ -905,7 +905,7 @@ func WithSendStallTimeout(time.Duration) Option
 | Q2 | v1 是否引入字节窗口，还是仅消息窗口 | 待决 |
 | Q3 | 未知方法的 `Spec.StreamType` 是否允许客户端声明 | 已关闭：core 固定 `Bidi`，改由传输层 reader 按声明值判定（protocol.md §5.3） |
 | Q4 | `Mount` 之后如何支持动态注册（`Service.Reload`） | 待决 |
-| Q5a | 客户端是否对响应收件箱做多路复用（每 `Transport` 一条通配订阅） | 待决；不改线协议，后向兼容，见 decisions.md 的 Q5 详情 |
+| Q5a | 客户端是否对响应收件箱做多路复用（每 `Transport` 一条通配订阅） | 待决；不改线协议，后向兼容。实测收益 ≈ 每次调用省 1 RTT（本机 11–33µs），见 decisions.md「Q5a 收益实测」 |
 | Q5b | 服务端是否对请求收件箱做多路复用（每服务一条通配订阅） | 待决；属于破坏性变更，v0.2 之后再评估 |
 | Q6 | 是否内置 unary 重试拦截器（仅当 `IdempotencyLevel` 允许） | 待决 |
 | Q7 | 是否引入 `Connect-Retryable` header（仅未派发时置位） | 待决 |

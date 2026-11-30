@@ -463,7 +463,7 @@
 | Q2 | v1 是否加字节窗口 | 大消息 × 窗口的内存峰值 | 待决 |
 | Q3 | 未知方法的 `Spec.StreamType` | 影响 unknown handler 可用的流形状 | **已关闭**：`Server.Call` 对未知方法固定传 `StreamTypeBidi`（`connect.go:357`），传输层无法覆盖；改为在 reader 内按客户端声明的 `Connect-Stream-Type` 判定请求方向结束，见 protocol.md §5.3 |
 | Q4 | `Mount` 后动态注册 | 需要 `Service.Reload` | 待决，见 ADR-014 |
-| Q5a | 客户端响应收件箱多路复用（每 `Transport` 一条通配订阅） | 省掉每个调用 `ChanSubscribe(respInbox)` + flush 的屏障；订阅数 N → 1 | 待决；**不改线协议**（inbox 已含 3 个 token），后向兼容。见下方 Q5 详情 |
+| Q5a | 客户端响应收件箱多路复用（每 `Transport` 一条通配订阅） | 省掉每个调用 `ChanSubscribe(respInbox)` + flush 的屏障；订阅数 N → 1 | 待决；本机实测每次调用省 11–33µs（一次 flush 往返），见下方「Q5a 收益实测」。**不改线协议**（inbox 已含 3 个 token），后向兼容 |
 | Q5b | 服务端请求收件箱多路复用（每服务一条通配订阅 + 进程内 demux） | 同样省掉服务端 `ChanSubscribe(reqInbox)` + flush | 待决；属于破坏性变更：inbox 需带 service token，§12.1 校验、终止与背压语义都要重写；v0.2 之后再评估 |
 | Q6 | 是否内置 unary 重试拦截器 | 幂等方法在 `Unavailable` 时可自动重试 | 待决；只在 `IdempotencyLevel` 允许时，可能更适合放在用户侧 |
 | Q7 | 是否引入 `Connect-Retryable` header | 让服务端诚实表达「未派发就已拒绝」 | 待决；只在「尚未派发」时置位，`handler` 执行过则绝不置位。作为可选 header 属于兼容变更，可留到 M7 |
@@ -490,6 +490,34 @@
 | 主要风险 | 共享 channel 把「慢流只害自己」变成「慢流害所有流」——必须 per-stream 有界队列，只 fail 溢出的那条流 | 背压与终止语义整体重写；`Sub.Dropped()` 从「这条流」变成全局 |
 | 前置依赖 | 需要明确「谁释放这条 mux 订阅」：今天 `Transport` 没有 `Close`（ADR-022） | 需要新 ADR，并 supersede ADR-013 的「每流一订阅」 |
 
-**结论**：Q5a 可以独立做、后向兼容；若 M4/M5 的 N=1000 用例暴露订阅开销，可与 M6 的 `Close` 一起实现。Q5b 留到 v0.2 之后，先拿 M6 的 keepalive 与真实 RTT 数据再定。
+**结论**：Q5a 可以独立做、后向兼容。实测下来它的收益是**每次调用省一次 NATS 往返**，不是省 SUB/UNSUB；M4 的 N=1000 用例没有暴露订阅开销（每条流只付一次），所以不阻塞 v0.1。实现需要 `Transport` 的生命周期（`Close`，ADR-022）来释放 mux 订阅，建议与 M6 一起做。Q5b 的屏障在服务端，绝对值更大，但属于破坏性变更，留到 v0.2 之后。
+
+### Q5a 收益实测（本机 loopback，2026-11）
+
+环境：Windows loopback、i7-13700F、Go 1.27、nats-server 2.15 进程内实例。复现命令（`transport_bench_test.go`）：
+
+```sh
+go test -run '^$' -bench 'Flush|SubscribeUnsubscribe|InboxBarrier|Unary' -benchtime=2000x -count=5 .
+```
+
+| 基准 | 含义 | 结果（5 次取最小） |
+|---|---|---|
+| `BenchmarkFlush` | 一次 `Flush()` 往返 | 27.0µs，3 allocs |
+| `BenchmarkSubscribeUnsubscribe` | `ChanSubscribe` + `Unsubscribe` 的本地开销 | 2.2µs，36 allocs |
+| `BenchmarkInboxBarrier` | 一次调用必须付的完整屏障 | 31.3µs，39 allocs |
+| `BenchmarkUnary` | 端到端一元调用（两次屏障） | 189µs，256 allocs |
+| 同上，仅去掉客户端 flush | 近似 Q5a 之后 | 170µs，245 allocs |
+| 同上，两侧 flush 都去掉 | 近似 Q5a + Q5b 之后 | 130µs，233 allocs |
+| `BenchmarkUnaryParallel`（8 路） | 并发吞吐 | 74µs/op，241 allocs |
+| 同上，仅去掉客户端 flush | | 66µs/op，232 allocs |
+| 同上，两侧 flush 都去掉 | | 20µs/op，226 allocs |
+
+后三行里「去掉 flush」只是测量手段，不能上线：兴趣跨 route 传播是异步的，不 flush 就可能丢首条响应，最终变成 `DataLoss`。可复现的屏障成本以 `BenchmarkInboxBarrier` 为准。
+
+- **屏障 = 一次 NATS 往返**（本机 27µs），与消息体大小无关。所以 Q5a 的收益是「每次调用省 1 RTT」：loopback 上实测占顺序一元调用延迟的 10–17%（189µs → 170µs），跨 AZ / leaf 部署按 RTT 线性放大。
+- **并发下 flush 会被部分合并**：8 路并发时客户端屏障的端到端收益降到 8–20µs/op（约 10%），因为多个 goroutine 的 flush 常搭同一次往返。
+- **流式调用只付一次屏障**：N=1000 的服务端流把 31µs 摊到 1000 条消息上可忽略。Q5a 真正影响的是短调用与高开流率的场景（CLI、扇出、一问一答的 unary）。
+- **分配**：每个屏障 39 allocs（含 flush 的定时器），Q5a 可省掉约 11 allocs/调用。
+- **决策不变**：v0.1 不做；M6 的 `Close` 落地后一起做 Q5a，再用真实集群 RTT 复测本表。
 
 **实现细节**：服务端 demux 只能信 subject token。`Connect-Stream` 是纯诊断字段（`wire.go`），不要升级成路由键，否则可被伪造后往别人的流里注入。
