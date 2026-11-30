@@ -555,7 +555,7 @@ func (s *serverStream) sendCredit(consumed int64) {
 // publishLocked publishes a frame and piggybacks the receive credit that has
 // not been advertised yet (protocol.md §8.3). The caller must hold mu.
 func (s *serverStream) publishLocked(subject string, frame *frame, payload []byte) error {
-	if s.recv.dequeued > s.recv.lastCredited {
+	if s.recv.outstandingCredit() {
 		setHeaderInt(frame.header, headerConsumed, s.recv.dequeued)
 		s.recv.markCredited(s.recv.dequeued)
 	}

@@ -376,6 +376,7 @@ type clientStream struct {
   - 又拿到一条 → `CodeUnimplemented, "unary stream has multiple messages"`；
   - EOF → 正常。
 - 第一条就是 EOF → `CodeUnimplemented, "unary stream has zero messages"`。
+- 失败之后：客户端流（`StreamTypeClient`）的每次 `Receive` 都返回同一个错误（connecthttp 的流式客户端行为）；一元流则返回 `io.EOF`（connecthttp 的一元客户端行为）。
 
 **`Send` 的错误返回**：
 
@@ -556,6 +557,7 @@ bidi 的 credit 帧如果每条消息都单独发，会把消息数翻倍。规�
    - 若 `recvTotal - creditedTotal >= max(1, window/2)`，立即发独立 `credit`；
    - 否则标记 dirty，等下一次 `Send` 把它挂上去，然后更新 `creditedTotal`。
 4. 发送方判定：`sent - consumed < window`。
+5. `window == 0`（不限）时不发 credit、也不挂 `Connect-Consumed`：对端永不阻塞，credit 只是噪声（protocol.md §8.3）。
 
 效果：
 
@@ -908,4 +910,4 @@ func WithSendStallTimeout(time.Duration) Option
 | Q6 | 是否内置 unary 重试拦截器（仅当 `IdempotencyLevel` 允许） | 待决 |
 | Q7 | 是否引入 `Connect-Retryable` header（仅未派发时置位） | 待决 |
 
-已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-023。
+已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-025。

@@ -416,6 +416,45 @@
 
 ---
 
+## ADR-024 `window == 0` 时不发 credit
+
+**背景**：`Connect-Window == 0` 的语义是「不限」。早期实现仍按 `max(1, window/2)` 计算阈值，于是每 `Receive` 一条就发一个独立 `credit` 帧——对端根本不会阻塞，这些帧纯属噪声。一元调用的响应消息甚至会在 `end` 之后触发一次无用 credit 发布；N=1000 的服务端流则把帧数翻倍。
+
+**决策**：
+
+1. `recvWindow.creditDue` 在 `limit <= 0` 时恒为 `false`。
+2. 出站帧不再挂 `Connect-Consumed`（`recvWindow.outstandingCredit` 同样要求 `limit > 0`）。
+3. protocol.md §8.3 与 design.md §7.4 写明该规则。
+
+**后果**：
+
+- 不限窗口的流只有 `msg` 帧，M4 的 N=1000 用例不会被 credit 干扰。
+- 有限窗口（默认 16）行为不变：半窗口发独立 `credit`，否则挂在下一次出站帧上。
+- `Connect-Consumed` 仍按累计值解析，所以未来从 0 切到有限窗口不需要改接收侧。
+
+**已否决**：让 `window == 0` 仍逐条发 credit（无害但翻倍帧数，且让「不限」与「窗口=1」的流量特征相同，掩盖真正的流控问题）；把 `0` 改成「窗口为 0，不能发」的语义（会让「不限」失去唯一的表达方式）。
+
+---
+
+## ADR-025 客户端流的终止错误是 sticky，一元流重复 `Receive` 返回 `io.EOF`
+
+**背景**：connecthttp 对两类客户端的收尾不一致，而这正是调用方可观察的语义：`connectUnaryClientStream.Receive` 第二次调用返回 `io.EOF`（它只记录「已经读过」）；`connectStreamingClientStream.Receive` 把错误存进 `rxErr`，之后每次都返回**同一个错误**。
+
+**决策**：传输层按 `Spec.StreamType` 分别实现：
+
+- `StreamTypeUnary`：`cardinalityDone` 之后再 `Receive` 返回 `io.EOF`；
+- `StreamTypeClient`：第一次失败的 `Receive` 把错误记进 `singleErr`，之后每次 `Receive` 都返回它；干净的单条响应之后仍是 `io.EOF`。
+
+**后果**：
+
+- 拦截器与调用方在客户端流上可以反复 `Receive` 观察同一个错误，不必自己缓存。
+- 0 条/2 条响应的 `Unimplemented` 在客户端流上同样 sticky。
+- 两条路径共用一个 `receiveSingle`，差异集中在一个字段与一个分支。
+
+**已否决**：两种流型都返回 `io.EOF`（丢失客户端流的错误，调用方只能靠 `CallInfo` 猜）；两种流型都 sticky（一元调用与 connecthttp 的行为分叉）。
+
+---
+
 ## 待决问题
 
 | 编号 | 问题 | 影响 | 状态 |

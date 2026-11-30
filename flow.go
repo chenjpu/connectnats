@@ -84,6 +84,11 @@ func (w *recvWindow) dequeue() {
 // and what cumulative value it should carry. Below the threshold the value
 // rides on the next outbound frame instead (protocol.md §8.3).
 func (w *recvWindow) creditDue() (int64, bool) {
+	if w.limit <= 0 {
+		// The peer advertised an unlimited window, so it never blocks on flow
+		// control and no credit is needed (protocol.md §8.3).
+		return 0, false
+	}
 	if w.dequeued == w.lastCredited {
 		return 0, false
 	}
@@ -95,6 +100,12 @@ func (w *recvWindow) creditDue() (int64, bool) {
 		return 0, false
 	}
 	return w.dequeued, true
+}
+
+// outstandingCredit reports whether Connect-Consumed must ride on the next
+// outbound frame. An unlimited window needs no credit at all.
+func (w *recvWindow) outstandingCredit() bool {
+	return w.limit > 0 && w.dequeued > w.lastCredited
 }
 
 // markCredited records the cumulative value most recently advertised, so a

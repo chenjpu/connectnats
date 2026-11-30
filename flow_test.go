@@ -77,6 +77,9 @@ func TestRecvWindow(t *testing.T) {
 	if _, ok := window.creditDue(); ok {
 		t.Fatal("one dequeue below the threshold must not trigger a credit frame")
 	}
+	if !window.outstandingCredit() {
+		t.Fatal("credit below the threshold must ride on the next outbound frame")
+	}
 	if got, ok := window.creditDue(); ok || got != 0 {
 		t.Fatalf("creditDue value = %d, %v; want 0, false", got, ok)
 	}
@@ -97,8 +100,11 @@ func TestRecvWindow(t *testing.T) {
 		}
 	}
 	unlimited.dequeue()
-	if credit, ok := unlimited.creditDue(); !ok || credit != 1 {
-		t.Fatalf("unlimited creditDue = %d, %v; want 1, true", credit, ok)
+	if _, ok := unlimited.creditDue(); ok {
+		t.Fatal("an unlimited window must not send credit frames")
+	}
+	if unlimited.outstandingCredit() {
+		t.Fatal("an unlimited window must not piggyback Connect-Consumed")
 	}
 }
 

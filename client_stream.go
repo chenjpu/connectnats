@@ -105,6 +105,10 @@ type clientStream struct {
 
 	pending         []streamMessage
 	cardinalityDone bool
+	// singleErr is the sticky outcome of a client-streaming Receive once it
+	// failed. connecthttp's streaming client returns the same error from every
+	// Receive after the stream failed; a unary stream instead reports io.EOF.
+	singleErr error
 
 	send    sendWindow
 	sendSeq int64
@@ -367,9 +371,16 @@ func (s *clientStream) ensureOpen() error {
 }
 
 // receiveSingle applies the exactly-one-response rule of unary and
-// client-streaming RPCs.
+// client-streaming RPCs. After a failed client-streaming Receive, every later
+// Receive returns the same error; a unary stream reports io.EOF instead, which
+// is what connecthttp does for each of the two stream types.
 func (s *clientStream) receiveSingle(msg any) error {
 	s.mu.Lock()
+	if s.singleErr != nil {
+		err := s.singleErr
+		s.mu.Unlock()
+		return err
+	}
 	if s.cardinalityDone {
 		s.mu.Unlock()
 		return io.EOF
@@ -383,13 +394,23 @@ func (s *clientStream) receiveSingle(msg any) error {
 		if drainErr := s.receiveOne(msg); drainErr == nil {
 			err = errorf(connect.CodeUnimplemented, "unary stream has multiple messages")
 			s.abort(err)
-			return err
 		} else if !errors.Is(drainErr, io.EOF) {
-			return drainErr
+			err = drainErr
 		}
 	case errors.Is(err, io.EOF):
-		return errorf(connect.CodeUnimplemented, "unary stream has zero messages")
+		err = errorf(connect.CodeUnimplemented, "unary stream has zero messages")
 	}
+	return s.rememberSingleErr(err)
+}
+
+// rememberSingleErr returns err and makes it sticky for a client-streaming RPC.
+func (s *clientStream) rememberSingleErr(err error) error {
+	if err == nil || s.spec.StreamType != connect.StreamTypeClient {
+		return err
+	}
+	s.mu.Lock()
+	s.singleErr = err
+	s.mu.Unlock()
 	return err
 }
 
@@ -502,6 +523,9 @@ func (s *clientStream) publishOpenLocked(hasMessage bool, payload []byte, compre
 	}
 	s.opened = true
 	if hasMessage {
+		// The embedded message is sequence 1 of the request direction, so the
+		// next stand-alone msg frame must be 2 (protocol.md §8.1).
+		s.sendSeq = 1
 		s.send.recordSent()
 	}
 	return nil
@@ -510,7 +534,7 @@ func (s *clientStream) publishOpenLocked(hasMessage bool, payload []byte, compre
 // publishLocked publishes a frame and piggybacks the receive credit that has
 // not been advertised yet. The caller must hold mu.
 func (s *clientStream) publishLocked(frame *frame, payload []byte) error {
-	if s.recv.dequeued > s.recv.lastCredited {
+	if s.recv.outstandingCredit() {
 		setHeaderInt(frame.header, headerConsumed, s.recv.dequeued)
 		s.recv.markCredited(s.recv.dequeued)
 	}
@@ -828,13 +852,15 @@ func (s *clientStream) handleEnd(frame *frame) bool {
 		s.terminalErr = endErr
 	}
 	s.peerEnded = true
-	s.cond.Broadcast()
-	s.mu.Unlock()
+	// Trailers must be visible before Receive can observe the terminal state:
+	// the unlock below is the happens-before edge to the Receive goroutine.
 	if s.info != nil && trailer != nil {
 		for key, values := range trailer.All() {
 			s.info.ResponseTrailer().SetValues(key, append([]string(nil), values...))
 		}
 	}
+	s.cond.Broadcast()
+	s.mu.Unlock()
 	// The response direction is finished; pending messages stay in memory for
 	// Receive to drain (protocol.md §5.5).
 	s.stopReader()
