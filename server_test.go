@@ -782,18 +782,12 @@ func TestServerShutdownUnsubscribes(t *testing.T) {
 func TestServerShutdownEndsInFlightCalls(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
+	started := make(chan struct{})
 	server := connect.NewServer()
-	server.Register(connect.Method{
-		Spec: connect.Spec{Procedure: testPingProcedure, StreamType: connect.StreamTypeUnary},
-		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
-			var req wrapperspb.StringValue
-			if err := stream.Receive(&req); err != nil {
-				return err
-			}
-			<-ctx.Done()
-			return ctx.Err()
-		},
-	})
+	server.Register(shutdownMethod(testPingProcedure, started, func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}))
 	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
@@ -802,6 +796,7 @@ func TestServerShutdownEndsInFlightCalls(t *testing.T) {
 	call := newRawCall(t, conn, testPingProcedure, "unary")
 	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
 	call.expect(frameReady)
+	awaitClosed(t, started, "the handler to receive its request")
 
 	if err := service.Shutdown(context.Background()); err != nil {
 		t.Fatalf("Shutdown: %v", err)
