@@ -71,6 +71,7 @@ WithKeepalive(30*time.Second, 90*time.Second)
 WithMaxConcurrentCalls(1024)
 WithSendStallTimeout(0) // 0 = 关闭
 WithLogger(nil)         // nil = 不输出日志
+WithMetrics(Metrics{})  // 零值 = 不回调
 ```
 
 ## 仓库结构
@@ -94,6 +95,7 @@ connectnats-go/
 ├── keepalive.go        # 共享保活循环：最小堆 + 单 ticker，每 Transport/Service 一个
 ├── stall.go            # WithSendStallTimeout：等待 credit 的超时状态
 ├── log.go              # WithLogger：协议异常/panic 的日志记录
+├── metrics.go          # WithMetrics：成对起止、终止码与 credit 阻塞回调
 ├── errors.go           # 错误映射与 scrub
 ├── observability.go    # CallInfo 辅助：ServerInfo / ClientInfo
 ├── doc.go
@@ -110,6 +112,7 @@ connectnats-go/
 ├── security_test.go    # subject 注入防护：通配符 / 系统 subject / 错误前缀不建订阅
 ├── observability_test.go # ServerInfo/ClientInfo 字段、脱敏与查找语义
 ├── log_test.go         # WithLogger 的协议异常、丢帧与 panic 记录
+├── metrics_test.go     # WithMetrics 的起止配对、终止码与 credit 阻塞
 ├── cluster_test.go     # 双实例 queue group：unary 分摊、bidi 粘性
 ├── compression_test.go # 编码协商、控制帧明文与 compressMinBytes 两侧阈值
 ├── internal/natstest/  # 进程内 NATS 测试辅助

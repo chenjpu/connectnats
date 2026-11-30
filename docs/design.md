@@ -782,8 +782,32 @@ func ServerInfoForContext(ctx context.Context) (*ServerInfo, bool)
 
 日志是显式开关：默认 `logger` 为 `nil`，库不输出任何日志；`WithLogger(*slog.Logger)` 打开后只记录**协议异常**、**handler panic** 与**流建立失败**（如订阅失败），不记录正常路径，也不记录取消、deadline、连接关闭这类预期结果（滚动重启时 `Unavailable` 不会刷屏）。字段固定为 `stream`（`Connect-Stream`，帧不可信时为空）、`procedure`、`subject`（`open` subject）以及 `code`+`error`；panic 记录改为 `panic`+`stack`。panic 仍然只向对端返回 `Internal`，panic 值不会上线。
 - 传输层不主动注入 trace header，交给 `otelconnect` 拦截器；
-- 建议在 `open` 上记录 `Connect-Stream`，所有服务端日志带上它；
-- 可选指标：活跃流数、credit 阻塞次数、发送/接收帧数、终止码分布。
+- 建议在 `open` 上记录 `Connect-Stream`，所有服务端日志带上它。
+
+指标走显式回调，零值（默认）即关闭：
+
+```go
+type StreamMetrics struct {
+    StreamID   string
+    Procedure  string
+    StreamType connect.StreamType
+    Server     bool // true = Service 侧，false = Transport 侧
+}
+
+type Metrics struct {
+    StreamStarted func(StreamMetrics)
+    StreamEnded   func(StreamMetrics, *connect.Error) // nil = 正常结束
+    CreditBlocked func(StreamMetrics)
+}
+
+func WithMetrics(Metrics) Option
+```
+
+- `StreamStarted`/`StreamEnded` 成对出现，两侧各一次，共享同一个 `StreamID`，活跃流数即两者之差；
+- `StreamEnded` 的 `*connect.Error` 为 `nil` 表示正常结束，否则用 `connect.CodeOf` 分桶终止码；
+- `CreditBlocked` 只在 `Send` 真正因对端窗口满而阻塞时触发，等待 `ready` 不算；
+- 回调从流 goroutine 调用、可能并发，且可能在持有流锁时触发，必须快速、不可阻塞、不可回调该流；
+- `metrics_test.go` 覆盖成对回调、终止码传播与两侧的 credit 阻塞。
 
 ---
 
@@ -890,6 +914,7 @@ func WithKeepalive(interval, timeout time.Duration) Option
 func WithMaxConcurrentCalls(int) Option
 func WithSendStallTimeout(time.Duration) Option
 func WithLogger(*slog.Logger) Option
+func WithMetrics(Metrics) Option
 ```
 
 设计取舍：
