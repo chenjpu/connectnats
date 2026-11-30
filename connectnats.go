@@ -142,13 +142,13 @@ func (o *options) validate() error {
 	if o.readMaxBytes < 0 || o.sendMaxBytes < 0 || o.headerMaxBytes < 0 {
 		return errors.New("connectnats: size limits must not be negative")
 	}
-	if o.keepaliveInterval == 0 && o.keepaliveTimeout == 0 {
-		// Keepalive is disabled: silent peers are then detected only by the
-		// caller's context or connection failure.
-	} else if o.keepaliveInterval <= 0 || o.keepaliveTimeout <= 0 {
-		return errors.New("connectnats: keepalive interval and timeout must be positive, or both zero to disable")
-	} else if o.keepaliveTimeout <= o.keepaliveInterval {
-		return errors.New("connectnats: keepalive timeout must exceed the interval")
+	if o.keepaliveInterval != 0 || o.keepaliveTimeout != 0 {
+		if o.keepaliveInterval <= 0 || o.keepaliveTimeout <= 0 {
+			return errors.New("connectnats: keepalive interval and timeout must be positive, or both zero to disable")
+		}
+		if o.keepaliveTimeout <= o.keepaliveInterval {
+			return errors.New("connectnats: keepalive timeout must exceed the interval")
+		}
 	}
 	if o.maxConcurrent < 1 {
 		return errors.New("connectnats: max concurrent calls must be positive")

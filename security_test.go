@@ -20,10 +20,9 @@ import (
 	"testing"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/types/known/wrapperspb"
-
-	"connectrpc.com/connectnats/internal/natstest"
 )
 
 // TestServerRejectsInjectedRequestInbox is M7-T5: the request inbox comes from

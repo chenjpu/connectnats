@@ -25,11 +25,10 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
-
-	"connectrpc.com/connectnats/internal/natstest"
 )
 
 const (
@@ -255,7 +254,7 @@ func unmarshalString(t *testing.T, data []byte) string {
 func echoMethod(procedure, prefix string) connect.Method {
 	return connect.Method{
 		Spec: connect.Spec{Procedure: procedure, StreamType: connect.StreamTypeUnary},
-		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
 			var req wrapperspb.StringValue
 			if err := stream.Receive(&req); err != nil {
 				return err
@@ -629,7 +628,7 @@ func TestServerUnknownProcedureUsesDeclaredCardinality(t *testing.T) {
 	// Mount subscribes per registered service, so the unknown method must
 	// live under a service that has at least one registered method.
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	server.SetUnknownHandler(func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+	server.SetUnknownHandler(func(_ context.Context, spec connect.Spec, stream connect.ServerStream) error {
 		unknownSpec <- spec
 		var req wrapperspb.StringValue
 		if err := stream.Receive(&req); err != nil {
@@ -1102,7 +1101,7 @@ func TestServerCompressedRoundTrip(t *testing.T) {
 	call := newRawCall(t, conn, testPingProcedure, "unary")
 	headers := call.openHeaders(true)
 	setHeader(headers, headerContentEncoding, "gzip")
-	setHeaderList(headers, headerAcceptEncoding, []string{"gzip"})
+	setHeaderList(headers, []string{"gzip"})
 	setHeaderBool(headers, headerCompressed, true)
 	call.openOn(call.subject, call.respInbox, headers, compressed.Bytes())
 

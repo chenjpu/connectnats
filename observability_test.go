@@ -21,10 +21,9 @@ import (
 	"testing"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/types/known/wrapperspb"
-
-	"connectrpc.com/connectnats/internal/natstest"
 )
 
 // TestServerInfoFields checks that every documented ServerInfo field carries

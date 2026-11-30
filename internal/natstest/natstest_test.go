@@ -18,9 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
-
 	"connectrpc.com/connectnats/internal/natstest"
+	"github.com/nats-io/nats.go"
 )
 
 func TestRunServerPubSubWithHeaders(t *testing.T) {

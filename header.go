@@ -231,10 +231,11 @@ func headerBool(headers map[string][]string, key string) (bool, bool, error) {
 	}
 }
 
-// headerList parses a comma-separated token list. Elements are trimmed and
-// empty elements are ignored; an element with inner whitespace is rejected.
-func headerList(headers map[string][]string, key string) ([]string, error) {
-	values := headers[key]
+// headerList parses the Connect-Accept-Encoding token list. Elements are
+// trimmed and empty elements are ignored; an element with inner whitespace is
+// rejected.
+func headerList(headers map[string][]string) ([]string, error) {
+	values := headers[headerAcceptEncoding]
 	if len(values) == 0 {
 		return nil, nil
 	}
@@ -246,7 +247,7 @@ func headerList(headers map[string][]string, key string) ([]string, error) {
 				continue
 			}
 			if strings.ContainsAny(element, " \t") {
-				return nil, errorf(connect.CodeInternal, "header %q: element %q contains whitespace", key, element)
+				return nil, errorf(connect.CodeInternal, "header %q: element %q contains whitespace", headerAcceptEncoding, element)
 			}
 			list = append(list, element)
 		}
@@ -280,8 +281,8 @@ func setHeaderBool(headers map[string][]string, key string, value bool) {
 	setHeader(headers, key, "1")
 }
 
-// setHeaderList stores a comma-separated token list, dropping empties.
-func setHeaderList(headers map[string][]string, key string, values []string) {
+// setHeaderList stores the Connect-Accept-Encoding token list, dropping empties.
+func setHeaderList(headers map[string][]string, values []string) {
 	cleaned := make([]string, 0, len(values))
 	for _, value := range values {
 		value = strings.TrimSpace(value)
@@ -291,8 +292,8 @@ func setHeaderList(headers map[string][]string, key string, values []string) {
 		cleaned = append(cleaned, value)
 	}
 	if len(cleaned) == 0 {
-		delete(headers, key)
+		delete(headers, headerAcceptEncoding)
 		return
 	}
-	setHeader(headers, key, strings.Join(cleaned, ","))
+	setHeader(headers, headerAcceptEncoding, strings.Join(cleaned, ","))
 }

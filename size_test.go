@@ -20,10 +20,9 @@ import (
 	"testing"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connectnats/internal/natstest"
 	"github.com/nats-io/nats-server/v2/server"
 	"google.golang.org/protobuf/types/known/wrapperspb"
-
-	"connectrpc.com/connectnats/internal/natstest"
 )
 
 // TestClientSendMaxBytes checks the client half of WithSendMaxBytes: a request

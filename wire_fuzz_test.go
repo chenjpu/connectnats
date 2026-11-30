@@ -39,7 +39,7 @@ func FuzzDecodeEndStream(f *testing.F) {
 	f.Add([]byte(`{"error":{"code":"code_99","details":[{"type":"t","value":"AQI"}]}}`))
 	f.Add([]byte(`{"metadata":{"X-A":["1"]}}`))
 
-	f.Fuzz(func(t *testing.T, payload []byte) {
+	f.Fuzz(func(_ *testing.T, payload []byte) {
 		// Malformed input is reported as an error; it must never panic or
 		// allocate unboundedly (payload is already bounded by the caller).
 		_, _, _ = decodeEndStream(payload)

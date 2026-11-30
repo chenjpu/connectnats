@@ -21,9 +21,8 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
-	"google.golang.org/protobuf/types/known/wrapperspb"
-
 	"connectrpc.com/connectnats/internal/natstest"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 // shutdownMethod is a unary method whose handler runs fn after receiving the

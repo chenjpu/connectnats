@@ -22,10 +22,9 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/types/known/wrapperspb"
-
-	"connectrpc.com/connectnats/internal/natstest"
 )
 
 func TestKeepaliveValidatesOptions(t *testing.T) {
@@ -40,7 +39,6 @@ func TestKeepaliveValidatesOptions(t *testing.T) {
 		{name: "negative interval", interval: -1, timeout: 10 * time.Millisecond},
 		{name: "timeout below interval", interval: 100 * time.Millisecond, timeout: 50 * time.Millisecond},
 	} {
-		testCase := testCase
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			if _, err := newOptions([]Option{WithKeepalive(testCase.interval, testCase.timeout)}); err == nil {
@@ -86,7 +84,7 @@ func TestClientKeepaliveExpiresSilentServer(t *testing.T) {
 		case <-done:
 			return
 		}
-		reqInbox := nats.Header(open.Header).Get(headerRequestSubject)
+		reqInbox := open.Header.Get(headerRequestSubject)
 		frames := make(chan *nats.Msg, 32)
 		inboxSub, subErr := conn.ChanSubscribe(reqInbox, frames)
 		if subErr != nil {

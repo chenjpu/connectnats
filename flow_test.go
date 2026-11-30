@@ -23,10 +23,9 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/types/known/wrapperspb"
-
-	"connectrpc.com/connectnats/internal/natstest"
 )
 
 func TestSendWindow(t *testing.T) {
@@ -520,7 +519,10 @@ func TestFlowControlDetectsDroppedFrames(t *testing.T) {
 		t.Fatalf("NewTransport: %v", err)
 	}
 	stream := openClientStream(t, transport, bidiSpec())
-	state := stream.(*clientStream)
+	state, ok := stream.(*clientStream)
+	if !ok {
+		t.Fatalf("stream is %T, want *clientStream", stream)
+	}
 
 	state.mu.Lock()
 	close(start)

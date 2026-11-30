@@ -30,15 +30,16 @@ const readyTimeout = 10 * time.Second
 
 // RunServer starts a NATS server on a random loopback port and returns a
 // connected client. Everything is torn down when the test finishes.
-func RunServer(t testing.TB) (*nats.Conn, *server.Server) {
-	return RunServerWithOptions(t, nil)
+func RunServer(tb testing.TB) (*nats.Conn, *server.Server) {
+	tb.Helper()
+	return RunServerWithOptions(tb, nil)
 }
 
 // RunServerWithOptions is RunServer with a hook that adjusts the server options
 // before it starts, for tests that need a non-default limit. The hook runs after
 // the loopback defaults, so it may override them.
-func RunServerWithOptions(t testing.TB, configure func(*server.Options)) (*nats.Conn, *server.Server) {
-	t.Helper()
+func RunServerWithOptions(tb testing.TB, configure func(*server.Options)) (*nats.Conn, *server.Server) {
+	tb.Helper()
 	opts := &server.Options{
 		Host:   "127.0.0.1",
 		Port:   -1, // let the OS pick a free port
@@ -50,22 +51,22 @@ func RunServerWithOptions(t testing.TB, configure func(*server.Options)) (*nats.
 	}
 	srv, err := server.NewServer(opts)
 	if err != nil {
-		t.Fatalf("natstest: new server: %v", err)
+		tb.Fatalf("natstest: new server: %v", err)
 	}
 	go srv.Start()
 	if !srv.ReadyForConnections(readyTimeout) {
 		srv.Shutdown()
-		t.Fatalf("natstest: server did not become ready within %v", readyTimeout)
+		tb.Fatalf("natstest: server did not become ready within %v", readyTimeout)
 	}
-	t.Cleanup(func() {
+	tb.Cleanup(func() {
 		srv.Shutdown()
 		srv.WaitForShutdown()
 	})
 
 	conn, err := nats.Connect(srv.ClientURL())
 	if err != nil {
-		t.Fatalf("natstest: connect: %v", err)
+		tb.Fatalf("natstest: connect: %v", err)
 	}
-	t.Cleanup(conn.Close)
+	tb.Cleanup(conn.Close)
 	return conn, srv
 }

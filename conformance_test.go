@@ -57,6 +57,7 @@ func TestConformance(t *testing.T) {
 		{
 			name: "nats",
 			new: func(t *testing.T, server *connect.Server) connect.Transport {
+				t.Helper()
 				return startService(t, server)
 			},
 		},
@@ -66,6 +67,7 @@ func TestConformance(t *testing.T) {
 			name:     "unary_receive_eof",
 			register: func(server *connect.Server) { server.Register(echoMethod(testPingProcedure, "pong:")) },
 			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
 				stream, err := client.CallClientStream(context.Background(), testSpec())
 				if err != nil {
 					t.Fatalf("CallClientStream: %v", err)
@@ -108,6 +110,7 @@ func TestConformance(t *testing.T) {
 				})
 			},
 			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
 				var res wrapperspb.StringValue
 				err := client.CallUnary(
 					context.Background(),
@@ -165,6 +168,7 @@ func TestConformance(t *testing.T) {
 				})
 			},
 			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
 				ctx, info := connect.NewClientContext(context.Background())
 				info.RequestHeader().Set("X-Req", "v")
 				stream, err := client.CallClientStream(ctx, testSpec())
@@ -213,6 +217,7 @@ func TestConformance(t *testing.T) {
 				})
 			},
 			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
 				stream, err := client.CallServerStream(
 					context.Background(),
 					serverStreamSpec(),
@@ -259,6 +264,7 @@ func TestConformance(t *testing.T) {
 				})
 			},
 			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
 				stream, err := client.CallClientStream(context.Background(), clientStreamSpec())
 				if err != nil {
 					t.Fatalf("CallClientStream: %v", err)
@@ -307,6 +313,7 @@ func TestConformance(t *testing.T) {
 				})
 			},
 			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
 				stream, err := client.CallClientStream(context.Background(), bidiSpec())
 				if err != nil {
 					t.Fatalf("CallClientStream: %v", err)

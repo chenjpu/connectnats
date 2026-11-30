@@ -25,9 +25,8 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
-	"google.golang.org/protobuf/types/known/wrapperspb"
-
 	"connectrpc.com/connectnats/internal/natstest"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 const (
@@ -57,7 +56,6 @@ func TestServerStreamMessages(t *testing.T) {
 		{name: "many", count: 1000, options: []Option{WithWindow(0)}},
 		{name: "windowed", count: 100, options: []Option{WithWindow(2)}},
 	} {
-		testCase := testCase
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			stats := make(chan connect.MessageStats, 1)
@@ -189,7 +187,7 @@ func TestServerStreamEarlyError(t *testing.T) {
 	server := connect.NewServer()
 	server.Register(connect.Method{
 		Spec: serverStreamSpec(),
-		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
 			var req wrapperspb.StringValue
 			if err := stream.Receive(&req); err != nil {
 				return err
@@ -308,7 +306,6 @@ func TestClientStreamMessages(t *testing.T) {
 		{name: "many", count: 1000, options: []Option{WithWindow(0)}},
 		{name: "windowed", count: 20, options: []Option{WithWindow(2)}},
 	} {
-		testCase := testCase
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			received := make(chan connect.MessageStats, 1)
@@ -394,7 +391,7 @@ func TestClientStreamEarlyError(t *testing.T) {
 	server := connect.NewServer()
 	server.Register(connect.Method{
 		Spec: clientStreamSpec(),
-		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
 			var req wrapperspb.Int32Value
 			if err := stream.Receive(&req); err != nil {
 				return err
@@ -440,13 +437,12 @@ func TestClientStreamResponseCardinality(t *testing.T) {
 		{name: "zero", responses: 0, want: "zero messages"},
 		{name: "two", responses: 2, want: "multiple messages"},
 	} {
-		testCase := testCase
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			server := connect.NewServer()
 			server.Register(connect.Method{
 				Spec: clientStreamSpec(),
-				Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+				Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
 					for {
 						var req wrapperspb.Int32Value
 						err := stream.Receive(&req)
@@ -496,7 +492,7 @@ func TestServerStreamCanceledMidStream(t *testing.T) {
 	server := connect.NewServer()
 	server.Register(connect.Method{
 		Spec: serverStreamSpec(),
-		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
 			var req wrapperspb.StringValue
 			if err := stream.Receive(&req); err != nil {
 				return err

@@ -24,9 +24,8 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connectproto"
-	"google.golang.org/protobuf/types/known/wrapperspb"
-
 	"connectrpc.com/connectnats/internal/natstest"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 // startService mounts server on a fresh NATS server and returns a Transport

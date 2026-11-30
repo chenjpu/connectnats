@@ -235,6 +235,7 @@ func BenchmarkClusterUnary(b *testing.B) {
 }
 
 func benchClusterUnary(b *testing.B, pair *clusterPair) {
+	b.Helper()
 	spec := pair.spec()
 	req := &wrapperspb.StringValue{Value: "ping"}
 	var res wrapperspb.StringValue

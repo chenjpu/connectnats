@@ -42,7 +42,8 @@ func ExampleNewTransport() {
 		connectnats.WithKeepalive(30*time.Second, 90*time.Second),
 	)
 	if err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		return
 	}
 	client := connect.NewClient(transport)
 	_ = client // pingv1connect.NewPingServiceClient(client)
@@ -62,7 +63,8 @@ func ExampleMount() {
 	// pingv1connect.RegisterPingServiceHandler(server, pingServer{})
 	service, err := connectnats.Mount(conn, server, connectnats.WithQueueGroup("ping"))
 	if err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		return
 	}
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

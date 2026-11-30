@@ -23,9 +23,8 @@ import (
 	"testing"
 
 	"connectrpc.com/connect/v2"
-	"google.golang.org/protobuf/types/known/wrapperspb"
-
 	"connectrpc.com/connectnats/internal/natstest"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 func TestNegotiateCompression(t *testing.T) {
@@ -130,7 +129,7 @@ func TestCompressionOnlyWrapsMessages(t *testing.T) {
 	call := newRawCall(t, conn, testBidiProcedure, "bidi")
 	headers := call.openHeaders(false)
 	setHeader(headers, headerContentEncoding, "gzip")
-	setHeaderList(headers, headerAcceptEncoding, []string{"gzip"})
+	setHeaderList(headers, []string{"gzip"})
 	call.openOn(call.subject, call.respInbox, headers, nil)
 
 	ready := call.expect(frameReady)

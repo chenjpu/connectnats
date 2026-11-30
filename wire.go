@@ -158,152 +158,18 @@ var errServiceMismatch = errors.New("connectnats: procedure service does not mat
 // subject it arrived on; reply is the NATS reply subject, which the protocol
 // uses as respInbox.
 func (p openPolicy) validateOpen(f *frame, service, subject, reply string) (*openRequest, error) {
-	// Step 1: framing already validated by parseFrame.
-	// Step 2: protocol version must be a parseable integer.
-	version, ok, err := f.int64(headerProtocolVersion)
-	if err != nil {
-		return nil, errorf(connect.CodeInvalidArgument, "%s must be a decimal integer", headerProtocolVersion)
-	}
-	if !ok {
-		return nil, errorf(connect.CodeInvalidArgument, "missing required header %s", headerProtocolVersion)
-	}
-	// Step 3: this package speaks exactly one version.
-	if version != protocolVersion {
-		return nil, errorf(
-			connect.CodeUnimplemented,
-			"unsupported %s %d: this server speaks version %d",
-			headerProtocolVersion,
-			version,
-			protocolVersion,
-		)
-	}
-	// Step 4: procedure must be well formed.
-	procedure, ok, err := f.string(headerProcedure)
+	procedure, method, reqInbox, err := p.validateOpenEnvelope(f, service, subject, reply)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, errorf(connect.CodeInvalidArgument, "missing required header %s", headerProcedure)
-	}
-	procService, method, err := splitProcedure(procedure)
+	codec, contentCoding, acceptEncoding, err := p.validateOpenEncoding(f)
 	if err != nil {
 		return nil, err
 	}
-	// Step 5: the service must match the subscription that received the frame.
-	if procService != service {
-		return nil, errServiceMismatch
-	}
-	// Step 6: the subject must be exactly the one derived from the procedure.
-	derived, err := subjectForProcedure(p.subjectPrefix, procedure)
+	window, hasMessage, compressed, timeout, err := validateOpenPayload(f, contentCoding)
 	if err != nil {
 		return nil, err
 	}
-	if derived != subject {
-		return nil, errorf(
-			connect.CodeInvalidArgument,
-			"procedure %q maps to subject %q, but arrived on %q",
-			procedure,
-			derived,
-			subject,
-		)
-	}
-	// Step 7: inboxes must stay inside the inbox namespace.
-	if err := validateInbox(p.inboxPrefix, reply, serverToClient); err != nil {
-		return nil, err
-	}
-	reqInbox, ok, err := f.string(headerRequestSubject)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, errorf(connect.CodeInternal, "missing required header %s", headerRequestSubject)
-	}
-	if err := validateInbox(p.inboxPrefix, reqInbox, clientToServer); err != nil {
-		return nil, err
-	}
-	if reqInbox == reply {
-		return nil, errorf(connect.CodeInternal, "request inbox and response inbox must differ")
-	}
-	// Step 8: codec must be one we can decode.
-	codec, ok, err := f.string(headerCodec)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, errorf(connect.CodeInvalidArgument, "missing required header %s", headerCodec)
-	}
-	if !containsString(p.codecs, codec) {
-		return nil, errorf(
-			connect.CodeUnimplemented,
-			"unknown codec %q: supported codecs are %v",
-			codec,
-			p.codecs,
-		)
-	}
-	// Step 9: the request encoding must be supported. The accept list is
-	// advisory: identity is always acceptable, so an unservable list degrades
-	// to identity instead of failing, exactly like connect's
-	// negotiateCompression.
-	contentCoding, ok, err := f.string(headerContentEncoding)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		contentCoding = encodingIdentity
-	}
-	if contentCoding != encodingIdentity && !containsString(p.encodings, contentCoding) {
-		return nil, errorf(
-			connect.CodeUnimplemented,
-			"unknown compression %q: supported encodings are %v",
-			contentCoding,
-			append([]string{encodingIdentity}, p.encodings...),
-		)
-	}
-	acceptEncoding, err := headerList(f.header, headerAcceptEncoding)
-	if err != nil {
-		return nil, err
-	}
-	// Step 10: the window must be zero (unlimited) or positive. Negative values
-	// are already rejected by the integer parser.
-	window, ok, err := f.int64(headerWindow)
-	if err != nil {
-		return nil, errorf(connect.CodeInvalidArgument, "%s must be a decimal integer", headerWindow)
-	}
-	if !ok {
-		return nil, errorf(connect.CodeInvalidArgument, "missing required header %s", headerWindow)
-	}
-	if window < 0 {
-		return nil, errorf(connect.CodeInvalidArgument, "%s must not be negative", headerWindow)
-	}
-	// Step 11: the has-message flag and the payload must agree, and a frame
-	// must not claim compression it did not apply.
-	hasMessage, _, err := f.boolean(headerHasMessage)
-	if err != nil {
-		return nil, err
-	}
-	if !hasMessage && len(f.payload) > 0 {
-		return nil, errorf(
-			connect.CodeInternal,
-			"open frame carries %d payload bytes but %s is not set",
-			len(f.payload),
-			headerHasMessage,
-		)
-	}
-	compressed, err := f.isCompressed(contentCoding)
-	if err != nil {
-		return nil, err
-	}
-	if compressed && !hasMessage {
-		return nil, errorf(connect.CodeInternal, "open frame is compressed but carries no message")
-	}
-	timeoutMillis, ok, err := f.int64(headerTimeoutMs)
-	if err != nil {
-		return nil, errorf(connect.CodeInvalidArgument, "%s must be a decimal integer", headerTimeoutMs)
-	}
-	if ok && timeoutMillis < 0 {
-		return nil, errorf(connect.CodeInvalidArgument, "%s must not be negative", headerTimeoutMs)
-	}
-
 	requestHeader := &connect.Header{}
 	if err := decodeMetadata(f.header, headerRequestPrefix, headerResponsePrefix, requestHeader); err != nil {
 		return nil, err
@@ -334,14 +200,180 @@ func (p openPolicy) validateOpen(f *frame, service, subject, reply string) (*ope
 		codec:          codec,
 		contentCoding:  contentCoding,
 		acceptEncoding: acceptEncoding,
-		timeout:        time.Duration(timeoutMillis) * time.Millisecond,
-		window:         int(window),
+		timeout:        timeout,
+		window:         window,
 		hasMessage:     hasMessage,
 		compressed:     compressed,
 		payload:        f.payload,
 		requestInbox:   reqInbox,
 		requestHeader:  requestHeader,
 	}, nil
+}
+
+// validateOpenEnvelope applies protocol.md §11 steps 2-7: the protocol
+// version, the procedure, the subscription/service match, the derived subject,
+// and both inboxes.
+func (p openPolicy) validateOpenEnvelope(f *frame, service, subject, reply string) (procedure, method, reqInbox string, err error) {
+	// Step 1: framing already validated by parseFrame.
+	// Step 2: protocol version must be a parseable integer.
+	version, ok, err := f.int64(headerProtocolVersion)
+	if err != nil {
+		return "", "", "", errorf(connect.CodeInvalidArgument, "%s must be a decimal integer", headerProtocolVersion)
+	}
+	if !ok {
+		return "", "", "", errorf(connect.CodeInvalidArgument, "missing required header %s", headerProtocolVersion)
+	}
+	// Step 3: this package speaks exactly one version.
+	if version != protocolVersion {
+		return "", "", "", errorf(
+			connect.CodeUnimplemented,
+			"unsupported %s %d: this server speaks version %d",
+			headerProtocolVersion,
+			version,
+			protocolVersion,
+		)
+	}
+	// Step 4: procedure must be well formed.
+	procedure, ok, err = f.string(headerProcedure)
+	if err != nil {
+		return "", "", "", err
+	}
+	if !ok {
+		return "", "", "", errorf(connect.CodeInvalidArgument, "missing required header %s", headerProcedure)
+	}
+	var procService string
+	procService, method, err = splitProcedure(procedure)
+	if err != nil {
+		return "", "", "", err
+	}
+	// Step 5: the service must match the subscription that received the frame.
+	if procService != service {
+		return "", "", "", errServiceMismatch
+	}
+	// Step 6: the subject must be exactly the one derived from the procedure.
+	derived, err := subjectForProcedure(p.subjectPrefix, procedure)
+	if err != nil {
+		return "", "", "", err
+	}
+	if derived != subject {
+		return "", "", "", errorf(
+			connect.CodeInvalidArgument,
+			"procedure %q maps to subject %q, but arrived on %q",
+			procedure,
+			derived,
+			subject,
+		)
+	}
+	// Step 7: inboxes must stay inside the inbox namespace.
+	if err := validateInbox(p.inboxPrefix, reply, serverToClient); err != nil {
+		return "", "", "", err
+	}
+	reqInbox, ok, err = f.string(headerRequestSubject)
+	if err != nil {
+		return "", "", "", err
+	}
+	if !ok {
+		return "", "", "", errorf(connect.CodeInternal, "missing required header %s", headerRequestSubject)
+	}
+	if err := validateInbox(p.inboxPrefix, reqInbox, clientToServer); err != nil {
+		return "", "", "", err
+	}
+	if reqInbox == reply {
+		return "", "", "", errorf(connect.CodeInternal, "request inbox and response inbox must differ")
+	}
+	return procedure, method, reqInbox, nil
+}
+
+// validateOpenEncoding applies protocol.md §11 steps 8-9: the codec and the
+// request compression.
+func (p openPolicy) validateOpenEncoding(f *frame) (codec, contentCoding string, acceptEncoding []string, err error) {
+	// Step 8: codec must be one we can decode.
+	var ok bool
+	codec, ok, err = f.string(headerCodec)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if !ok {
+		return "", "", nil, errorf(connect.CodeInvalidArgument, "missing required header %s", headerCodec)
+	}
+	if !containsString(p.codecs, codec) {
+		return "", "", nil, errorf(
+			connect.CodeUnimplemented,
+			"unknown codec %q: supported codecs are %v",
+			codec,
+			p.codecs,
+		)
+	}
+	// Step 9: the request encoding must be supported. The accept list is
+	// advisory: identity is always acceptable, so an unservable list degrades
+	// to identity instead of failing, exactly like connect's
+	// negotiateCompression.
+	contentCoding, ok, err = f.string(headerContentEncoding)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if !ok {
+		contentCoding = encodingIdentity
+	}
+	if contentCoding != encodingIdentity && !containsString(p.encodings, contentCoding) {
+		return "", "", nil, errorf(
+			connect.CodeUnimplemented,
+			"unknown compression %q: supported encodings are %v",
+			contentCoding,
+			append([]string{encodingIdentity}, p.encodings...),
+		)
+	}
+	acceptEncoding, err = headerList(f.header)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return codec, contentCoding, acceptEncoding, nil
+}
+
+// validateOpenPayload applies protocol.md §11 steps 10-11: the receive window,
+// the has-message flag, compression consistency, and the timeout hint.
+func validateOpenPayload(f *frame, contentCoding string) (window int, hasMessage, compressed bool, timeout time.Duration, err error) {
+	// Step 10: the window must be zero (unlimited) or positive. Negative values
+	// are already rejected by the integer parser.
+	rawWindow, ok, err := f.int64(headerWindow)
+	if err != nil {
+		return 0, false, false, 0, errorf(connect.CodeInvalidArgument, "%s must be a decimal integer", headerWindow)
+	}
+	if !ok {
+		return 0, false, false, 0, errorf(connect.CodeInvalidArgument, "missing required header %s", headerWindow)
+	}
+	if rawWindow < 0 {
+		return 0, false, false, 0, errorf(connect.CodeInvalidArgument, "%s must not be negative", headerWindow)
+	}
+	// Step 11: the has-message flag and the payload must agree, and a frame
+	// must not claim compression it did not apply.
+	hasMessage, _, err = f.boolean(headerHasMessage)
+	if err != nil {
+		return 0, false, false, 0, err
+	}
+	if !hasMessage && len(f.payload) > 0 {
+		return 0, false, false, 0, errorf(
+			connect.CodeInternal,
+			"open frame carries %d payload bytes but %s is not set",
+			len(f.payload),
+			headerHasMessage,
+		)
+	}
+	compressed, err = f.isCompressed(contentCoding)
+	if err != nil {
+		return 0, false, false, 0, err
+	}
+	if compressed && !hasMessage {
+		return 0, false, false, 0, errorf(connect.CodeInternal, "open frame is compressed but carries no message")
+	}
+	timeoutMillis, ok, err := f.int64(headerTimeoutMs)
+	if err != nil {
+		return 0, false, false, 0, errorf(connect.CodeInvalidArgument, "%s must be a decimal integer", headerTimeoutMs)
+	}
+	if ok && timeoutMillis < 0 {
+		return 0, false, false, 0, errorf(connect.CodeInvalidArgument, "%s must not be negative", headerTimeoutMs)
+	}
+	return int(rawWindow), hasMessage, compressed, time.Duration(timeoutMillis) * time.Millisecond, nil
 }
 
 // readyFrame is a validated ready frame.

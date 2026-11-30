@@ -23,10 +23,9 @@ import (
 	"testing"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/types/known/wrapperspb"
-
-	"connectrpc.com/connectnats/internal/natstest"
 )
 
 // benchStreamMessages is the number of response messages one server-streaming
@@ -181,7 +180,6 @@ func BenchmarkSubscribeUnsubscribe(b *testing.B) {
 // is the baseline for the streaming benchmark below.
 func BenchmarkUnaryWindow(b *testing.B) {
 	for _, window := range []int{1, defaultWindow, 64, 0} {
-		window := window
 		b.Run(fmt.Sprintf("window=%d", window), func(b *testing.B) {
 			client := benchEcho(b, WithWindow(window))
 			spec := testSpec()
@@ -204,7 +202,6 @@ func BenchmarkUnaryWindow(b *testing.B) {
 // subscription channel.
 func BenchmarkServerStreamWindow(b *testing.B) {
 	for _, window := range []int{1, defaultWindow, 64, 0} {
-		window := window
 		b.Run(fmt.Sprintf("window=%d", window), func(b *testing.B) {
 			client := benchServerStream(b, window, benchStreamMessages)
 			spec := serverStreamSpec()

@@ -24,32 +24,32 @@ import (
 )
 
 // RequireCode asserts that err is a *connect.Error with the wanted code.
-func RequireCode(t testing.TB, err error, want connect.Code) {
-	t.Helper()
+func RequireCode(tb testing.TB, err error, want connect.Code) {
+	tb.Helper()
 	if err == nil {
-		t.Fatalf("natstest: want code %v, got nil error", want)
+		tb.Fatalf("natstest: want code %v, got nil error", want)
 	}
-	var connectErr *connect.Error
-	if !errors.As(err, &connectErr) {
-		t.Fatalf("natstest: want *connect.Error, got %T: %v", err, err)
+	connectErr, ok := errors.AsType[*connect.Error](err)
+	if !ok {
+		tb.Fatalf("natstest: want *connect.Error, got %T: %v", err, err)
 	}
 	if connectErr.Code() != want {
-		t.Fatalf("natstest: want code %v, got %v (%v)", want, connectErr.Code(), err)
+		tb.Fatalf("natstest: want code %v, got %v (%v)", want, connectErr.Code(), err)
 	}
 }
 
 // RequireEOF asserts that err is io.EOF.
-func RequireEOF(t testing.TB, err error) {
-	t.Helper()
+func RequireEOF(tb testing.TB, err error) {
+	tb.Helper()
 	if !errors.Is(err, io.EOF) {
-		t.Fatalf("natstest: want io.EOF, got %v", err)
+		tb.Fatalf("natstest: want io.EOF, got %v", err)
 	}
 }
 
 // RequireCanceled asserts that err is context.Canceled.
-func RequireCanceled(t testing.TB, err error) {
-	t.Helper()
+func RequireCanceled(tb testing.TB, err error) {
+	tb.Helper()
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("natstest: want context.Canceled, got %v", err)
+		tb.Fatalf("natstest: want context.Canceled, got %v", err)
 	}
 }

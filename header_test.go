@@ -110,7 +110,7 @@ func TestHeaderList(t *testing.T) {
 	t.Parallel()
 	got, err := headerList(map[string][]string{
 		headerAcceptEncoding: {"gzip, br", " zstd ,, "},
-	}, headerAcceptEncoding)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestHeaderList(t *testing.T) {
 	}
 	if _, err := headerList(map[string][]string{
 		headerAcceptEncoding: {"gzip br"},
-	}, headerAcceptEncoding); err == nil {
+	}); err == nil {
 		t.Fatal("headerList with inner whitespace: want error, got nil")
 	}
 }
@@ -176,15 +176,15 @@ func TestHeaderWritersRoundTrip(t *testing.T) {
 	if got, ok, err := headerInt(headers, headerWindow); err != nil || !ok || got != 32 {
 		t.Fatalf("window round trip = %d, %v, %v", got, ok, err)
 	}
-	setHeaderList(headers, headerAcceptEncoding, []string{" gzip ", "", "br"})
+	setHeaderList(headers, []string{" gzip ", "", "br"})
 	if got := headers[headerAcceptEncoding]; len(got) != 1 || got[0] != "gzip,br" {
 		t.Fatalf("list = %v, want [gzip,br]", got)
 	}
-	list, err := headerList(headers, headerAcceptEncoding)
+	list, err := headerList(headers)
 	if err != nil || len(list) != 2 || list[0] != "gzip" || list[1] != "br" {
 		t.Fatalf("list round trip = %v, %v", list, err)
 	}
-	setHeaderList(headers, headerAcceptEncoding, nil)
+	setHeaderList(headers, nil)
 	if _, ok := headers[headerAcceptEncoding]; ok {
 		t.Fatal("empty list should remove the header")
 	}

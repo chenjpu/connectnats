@@ -25,9 +25,8 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
-	"google.golang.org/protobuf/types/known/wrapperspb"
-
 	"connectrpc.com/connectnats/internal/natstest"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 const testBidiProcedure = "/acme.ping.v1.PingService/CumSum"
@@ -79,7 +78,6 @@ func TestBidiCumSum(t *testing.T) {
 		{name: "interleaved", count: 10_000},
 		{name: "windowed", count: 200, options: []Option{WithWindow(2)}},
 	} {
-		testCase := testCase
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			serverStats := make(chan connect.MessageStats, 1)

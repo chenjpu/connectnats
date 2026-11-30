@@ -95,8 +95,18 @@ func (h keepaliveHeap) Len() int           { return len(h) }
 func (h keepaliveHeap) Less(i, j int) bool { return h[i].due.Before(h[j].due) }
 func (h keepaliveHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
 
+// mustKeepaliveEntry asserts the payload type. The heap only ever stores
+// *keepaliveEntry, so a mismatch is an internal invariant violation.
+func mustKeepaliveEntry(value any) *keepaliveEntry {
+	entry, ok := value.(*keepaliveEntry)
+	if !ok {
+		panic("connectnats: keepalive heap holds a non-*keepaliveEntry")
+	}
+	return entry
+}
+
 func (h *keepaliveHeap) Push(value any) {
-	*h = append(*h, value.(*keepaliveEntry))
+	*h = append(*h, mustKeepaliveEntry(value))
 }
 
 func (h *keepaliveHeap) Pop() any {
@@ -249,7 +259,7 @@ func (l *keepaliveLoop) step(now time.Time) {
 		l.mu.Unlock()
 		return
 	}
-	entry := heap.Pop(&l.entries).(*keepaliveEntry)
+	entry := mustKeepaliveEntry(heap.Pop(&l.entries))
 	l.mu.Unlock()
 
 	sent, seen := entry.peer.keepaliveActivity()
