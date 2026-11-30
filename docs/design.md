@@ -363,20 +363,20 @@ type clientStream struct {
 
 > `Transport.NewClientStream` 的签名只有 `(ctx, spec)`，`CallInfo` 不在参数里：MUST 用 `connect.CallInfoForClientContext(ctx)` 取出（与 `connectinprocess/stream.go:196` 相同），然后把 `Spec`、`Protocol`、`Codec`、`RequestEncoding`、`ResponseEncoding`、`TransportInfo` 填进去（`TransportInfo` 是 `*ClientInfo`，见 §11）。ctx 里没有 `CallInfo` 时（用户直接使用 `Transport`）各字段留空，不得 panic。
 
-### 5.2 状态机
+### 5.3 状态机
 
 | 状态 | 进入条件 | `Send` | `Receive` | `CloseSend` | `Close` / ctx |
 |---|---|---|---|---|---|
 | `new` | 构造 | 发 open（带本条消息） | 发 open（无消息）后等待 | 发 open（无消息），记录待发 | 本地清理 |
 | `opening` | open 已发、未 `ready` | 阻塞等 `ready`（首条已随 open 发出的除外） | 阻塞 | 记录，待 `ready` 后发 | 进入 protocol.md §10.5 的宽限期（后台执行） |
-| `open` | 收到 `ready` | 受 credit 约束发 `msg` | 从 pending 取 | 发 `close-send` → `send-closed` | 发 `cancel` + 退订 |
-| `send-closed` | `close-send` 已发 | `io.EOF` | 继续收（并继续补 credit） | no-op | 发 `cancel` + 退订 |
+| `open` | 收到 `ready` | 受 credit 约束发 `msg` | 从 pending 取 | 发 `close-send` → `send-closed` | 发 `cancel` + 释放路由 |
+| `send-closed` | `close-send` 已发 | `io.EOF` | 继续收（并继续补 credit） | no-op | 发 `cancel` + 释放路由 |
 | `ended` | 收到 `end` | `io.EOF` | 耗尽 pending 后返回 `endErr`/`io.EOF` | no-op | no-op |
 | `aborted` | cancel/ctx/协议错/keepalive | 返回终止错误（不是 `io.EOF`） | 丢弃 pending，返回终止错误 | no-op | no-op |
 
 本表是 handler/调用方可见的操作摘要；每个状态允许的入站帧、错误码与迟到帧语义以 `protocol.md` §12.1–§12.4 为准。
 
-### 5.3 操作语义
+### 5.4 操作语义
 
 | 操作 | 行为 |
 |---|---|
@@ -384,7 +384,7 @@ type clientStream struct {
 | `Send` | 未 open：发布 `open` 并把本条消息放进 payload（`HasMsg=1`）；已 open 未 ready：阻塞等 ready；已 `send-closed`：`io.EOF`；收到远端 `end`：`io.EOF`；本地已 aborted：返回终止错误；窗口满：阻塞等 credit |
 | `CloseSend` | 发一次 `close-send`（未 ready 时排队）；幂等；已 terminal 则 no-op。unary/server-stream 同样会发，服务端忽略即可，保持四种流型一致 |
 | `Receive` | 首次调用也会触发 `open`（connect 契约：第一个 `Send` **或** `Receive` 都会 flush 请求头并开流，`connect.go:437` 起）；取一条 `msg` 解码；到达 `end` 时先把 `metadata` 写入 trailer，再返回 `endErr` 或 `io.EOF`；一元/客户端流做「恰好一条」校验 |
-| `Close` | 若已 ready 则发 `cancel` + 退订 + `cancel()` ctx；未 ready 时进入 §10.5 的宽限期——宽限在后台协程执行，`Close` 立即返回，宽限结束（或先收到 `ready`/`end`）后再发 `cancel` 并回收；幂等；唤醒 pending 调用 |
+| `Close` | 若已 ready 则发 `cancel` + 释放路由 + `cancel()` ctx；未 ready 时进入 §10.5 的宽限期——宽限在后台协程执行，`Close` 立即返回，宽限结束（或先收到 `ready`/`end`）后再发 `cancel` 并回收；幂等；唤醒 pending 调用 |
 | 并发 | `Send` 与 `Receive` 可并发；`Send` 自身串行化；`Close` 可并发于 `Receive` |
 
 > `end` 之后 `Close` 不发 `cancel`：`end` 已经是服务端的终止帧，再发 `cancel` 只会打到已经消失的 `reqInbox`。
@@ -403,14 +403,15 @@ type clientStream struct {
 - 本地取消 → `context.Canceled`；
 - 发布失败 → 映射后的 `*connect.Error`（见 §9）。
 
-### 5.4 后台 reader
+### 5.5 后台 reader
 
 调用方可能阻塞在 `Send`（等 credit），此时对端的 `end`/`cancel` 仍然必须被处理，否则会一直卡到 ctx 超时。所以每个客户端流启动一个 reader 协程：
 
 ```
-for msg := range frames:
+for:
     refresh lastSeen
-    if sub.Dropped() > 0: fail(DataLoss); return
+    if the pool demux signaled overflow: fail(DataLoss); return   // 本流队列满，别的流不受影响
+    msg = next frame from this stream's queue（finished 关闭时退出）
     if msg has no Connect-Frame and has Status: fail(Unavailable); return   // NATS 503 状态消息
     switch frame:
       ready:   window, codec, responseEncoding = parse(); ready = true
@@ -424,19 +425,19 @@ for msg := range frames:
       ping:    // no-op，仅刷新 lastSeen
       end:     err, trailer = decodeEndStreamMessage(payload)
                info.ResponseTrailer() = trailer
-               endErr = err; broadcast; unsubscribe respInbox; return  // 允许 ready 之前到达（提前终止）
+               endErr = err; broadcast; return  // 允许 ready 之前到达（提前终止）；资源由 reader 退出时的 cleanup 释放
       default: fail(Internal); return
 ```
 
 `Receive` 只负责从 `pending` 取一条、解压与大小校验、解码、更新 `ReceiveStats`，然后返回。
 
-`end` 之后 reader 只退订、**不** cancel 派生的 ctx：已入队消息还要交给 `Receive` 解压和解码，而 codec 调用需要仍然存活的 ctx。终止态与 `cancel()` 由 `Receive` 消费终止态时统一回收（见 §5.5）。
+`end` 之后 reader 只退订、**不** cancel 派生的 ctx：已入队消息还要交给 `Receive` 解压和解码，而 codec 调用需要仍然存活的 ctx。终止态与 `cancel()` 由 `Receive` 消费终止态时统一回收（见 §5.6）。
 
-**连接关闭**：`ChanSubscribe` 的 channel 在 NATS 连接关闭时不会关闭，因此客户端给 `respInbox` 订阅注册 `SetClosedHandler`。该回调运行在连接的关闭路径上（持有连接锁），只能做本地状态更新——把终止态置为 `Unavailable` 并唤醒 reader；退订与 `cancel()` 由 reader 协程执行。否则一条跨 `conn.Close()` 存活的流会永久泄漏 reader 协程。
+**连接关闭**：`ChanSubscribe` 的 channel 在 NATS 连接关闭时不会关闭，因此客户端给池订阅注册 `SetClosedHandler`。该回调运行在连接的关闭路径上（持有连接锁），只能关闭一个 channel；demux 协程醒来后把全部在飞流置为 `Unavailable`，并由各流 reader 退订与 `cancel()` 回收。否则一条跨 `conn.Close()` 存活的流会永久泄漏 reader 协程。单条流自然结束时也必须由 reader 自己 `cleanup`，因为池化后没有 per-stream channel 关闭来兜底。
 
-**不变式**：reader 只“记录终止状态”，不清空已入队的消息。`Receive` 必须先耗尽 `pending`，再返回终止错误。见 §5.5。
+**不变式**：reader 只“记录终止状态”，不清空已入队的消息。`Receive` 必须先耗尽 `pending`，再返回终止错误。见 §5.6。
 
-### 5.5 终止顺序不变式
+### 5.6 终止顺序不变式
 
 | 类型 | 触发 | 对已入队消息的处理 |
 |---|---|---|
