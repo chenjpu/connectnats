@@ -257,3 +257,70 @@ func BenchmarkInboxBarrier(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkBidiPingPong measures one request/response exchange on an already
+// open bidi stream. It excludes the unary open barrier, so ns/op here is the
+// steady-state round trip: Send publishes, the handler echoes, Receive wakes.
+func BenchmarkBidiPingPong(b *testing.B) {
+	conn, _ := natstest.RunServer(b)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			for {
+				var req wrapperspb.Int32Value
+				err := stream.Receive(&req)
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if err := stream.Send(&wrapperspb.Int32Value{Value: req.Value}); err != nil {
+					return err
+				}
+			}
+		},
+	})
+	service, err := Mount(conn, server)
+	if err != nil {
+		b.Fatalf("Mount: %v", err)
+	}
+	b.Cleanup(func() {
+		if err := service.Shutdown(context.Background()); err != nil {
+			b.Errorf("Shutdown: %v", err)
+		}
+	})
+	transport, err := NewTransport(conn)
+	if err != nil {
+		b.Fatalf("NewTransport: %v", err)
+	}
+	stream, err := connect.NewClient(transport).CallClientStream(context.Background(), bidiSpec())
+	if err != nil {
+		b.Fatalf("CallClientStream: %v", err)
+	}
+	req := &wrapperspb.Int32Value{Value: 1}
+	var res wrapperspb.Int32Value
+	// Warm up so the handshake and first message are outside the timer.
+	if err := stream.SendHeaders(); err != nil {
+		b.Fatalf("SendHeaders: %v", err)
+	}
+	if err := stream.Send(req); err != nil {
+		b.Fatalf("warmup Send: %v", err)
+	}
+	if err := stream.Receive(&res); err != nil {
+		b.Fatalf("warmup Receive: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := stream.Send(req); err != nil {
+			b.Fatal(err)
+		}
+		if err := stream.Receive(&res); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	_ = stream.Close()
+}
