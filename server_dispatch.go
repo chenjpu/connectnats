@@ -137,17 +137,17 @@ func (s *Service) register(stream *serverStream) bool {
 		return false
 	}
 	s.streams[stream] = struct{}{}
-	s.wg.Add(1)
 	return true
 }
 
-// finish removes a completed stream from the active set and releases its slot.
+// finish removes a completed stream from the active set, wakes Shutdown if it
+// was waiting on this call, and releases the stream's concurrency slot.
 func (s *Service) finish(stream *serverStream) {
 	s.mu.Lock()
 	delete(s.streams, stream)
+	s.closeDrainedLocked()
 	s.mu.Unlock()
 	s.release()
-	s.wg.Done()
 }
 
 // isClosed reports whether Shutdown has started.

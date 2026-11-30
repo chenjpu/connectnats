@@ -51,11 +51,15 @@ type Service struct {
 	subs      []*nats.Subscription
 	sem       chan struct{}
 	keepalive *keepaliveLoop
-	wg        sync.WaitGroup
 
 	mu      sync.Mutex
 	streams map[*serverStream]struct{}
 	closed  bool
+	// drained closes once Shutdown has started and the last in-flight call has
+	// finished. Every Shutdown caller waits on it, so concurrent calls observe
+	// the same completion without extra goroutines.
+	drained     chan struct{}
+	drainedOnce sync.Once
 }
 
 // Mount subscribes to every service registered on server and returns the
@@ -105,6 +109,7 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		sem:       make(chan struct{}, opts.maxConcurrent),
 		keepalive: newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout),
 		streams:   make(map[*serverStream]struct{}),
+		drained:   make(chan struct{}),
 	}
 	for _, name := range services {
 		subject := serviceSubject(opts.subjectPrefix, name)
@@ -130,43 +135,85 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 
 // Shutdown stops accepting new RPCs and ends the ones in flight.
 //
-// Every subscription is removed first, so an open frame published afterwards
-// reaches no subscriber and the client observes NATS's no-responders status
-// message, which maps to CodeUnavailable. Then each active call is ended with
-// CodeUnavailable and its handler context is canceled. Shutdown waits for the
-// handlers to return, or for ctx to expire.
+// It removes every service subscription first, so an open frame published
+// afterwards reaches no subscriber and the client observes NATS's no-responders
+// status message, which maps to CodeUnavailable. Each active call is then ended
+// with an end frame carrying CodeUnavailable, and its handler context is
+// canceled. The end frames are flushed before Shutdown waits, so a caller that
+// closes the connection right after it returns cannot discard them.
 //
-// The NATS connection is left open.
+// Shutdown waits for the handlers to return or for ctx to expire, whichever
+// comes first. It is idempotent and safe to call concurrently: every caller
+// waits for the same completion. It never closes the NATS connection.
+//
+// Shutdown publishes no drain or goaway broadcast (ADR-020): NATS has no
+// connection-level RPC channel, and queue groups already choose the instance,
+// so Unavailable is the only shutdown signal a client can act on.
 func (s *Service) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil
-	}
+	first := !s.closed
 	s.closed = true
+	s.closeDrainedLocked()
 	s.mu.Unlock()
 
-	s.unsubscribeAll()
-	for _, stream := range s.snapshotStreams() {
-		stream.abortWith(errorf(connect.CodeUnavailable, "server is shutting down"))
+	if first {
+		subs := s.takeSubscriptions()
+		streams := s.snapshotStreams()
+		for _, stream := range streams {
+			stream.abortWith(errorf(connect.CodeUnavailable, "server is shutting down"))
+		}
+		if len(subs) > 0 || len(streams) > 0 {
+			s.flushShutdown(ctx)
+		}
 	}
 
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
+	// Completion wins over an expired ctx: a caller that arrives after the
+	// last handler returned must not report a failure.
 	select {
-	case <-done:
+	case <-s.drained:
+		return nil
+	default:
+	}
+	select {
+	case <-s.drained:
 		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		select {
+		case <-s.drained:
+			return nil
+		default:
+			return ctx.Err()
+		}
 	}
 }
 
-// unsubscribeAll removes the service subscriptions. A flush afterwards makes
-// the removal visible to other connections.
-func (s *Service) unsubscribeAll() {
+// closeDrainedLocked closes drained once Shutdown has started and no calls
+// remain, waking every Shutdown caller. The caller must hold mu.
+func (s *Service) closeDrainedLocked() {
+	if s.closed && len(s.streams) == 0 {
+		s.drainedOnce.Do(func() { close(s.drained) })
+	}
+}
+
+// flushShutdown makes the UNSUB and end frames visible to the NATS server
+// before Shutdown returns. The caller's ctx bounds the round trip when it has a
+// deadline; a connection error is ignored because the connection belongs to the
+// caller and may already be closing.
+func (s *Service) flushShutdown(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	if _, ok := ctx.Deadline(); ok {
+		_ = s.conn.FlushWithContext(ctx)
+		return
+	}
+	_ = s.conn.FlushTimeout(mountFlushTimeout)
+}
+
+// takeSubscriptions removes the service subscriptions and returns the ones it
+// removed, so the caller can flush once for the unsubscribes and its own
+// publishes.
+func (s *Service) takeSubscriptions() []*nats.Subscription {
 	s.mu.Lock()
 	subs := s.subs
 	s.subs = nil
@@ -174,7 +221,14 @@ func (s *Service) unsubscribeAll() {
 	for _, subscription := range subs {
 		_ = subscription.Unsubscribe()
 	}
-	if len(subs) > 0 {
+	return subs
+}
+
+// unsubscribeAll removes the service subscriptions and flushes, so the removal
+// is visible to other connections. It is used by the Mount failure paths; the
+// shutdown path flushes once for both the unsubscribes and the end frames.
+func (s *Service) unsubscribeAll() {
+	if subs := s.takeSubscriptions(); len(subs) > 0 {
 		_ = s.conn.FlushTimeout(mountFlushTimeout)
 	}
 }
