@@ -127,6 +127,37 @@ func validHeaderValue(value string) bool {
 	return !strings.ContainsAny(value, "\r\n\x00")
 }
 
+// headerBytes is the total size of a header block: every key and every value,
+// across all values. It ignores line separators and the status line, which add
+// a small constant per message.
+func headerBytes(headers map[string][]string) int {
+	total := 0
+	for key, values := range headers {
+		total += len(key)
+		for _, value := range values {
+			total += len(value)
+		}
+	}
+	return total
+}
+
+// checkHeaderBytes fails when headers exceed limit, the per-frame header budget
+// (WithHeaderMaxBytes). A zero limit disables the check.
+func checkHeaderBytes(headers map[string][]string, limit int) error {
+	if limit <= 0 {
+		return nil
+	}
+	if total := headerBytes(headers); total > limit {
+		return errorf(
+			connect.CodeResourceExhausted,
+			"frame headers are %d bytes, larger than the configured max %d",
+			total,
+			limit,
+		)
+	}
+	return nil
+}
+
 // headerSingle returns the only value for key. A scalar protocol header that
 // appears more than once is a protocol error.
 func headerSingle(headers map[string][]string, key string) (string, bool, error) {

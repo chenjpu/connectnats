@@ -31,6 +31,7 @@ const (
 	defaultWindow             = 16
 	defaultReadBuffer         = 1024
 	defaultCompressMinBytes   = 1024
+	defaultHeaderMaxBytes     = 64 << 10
 	defaultKeepaliveInterval  = 30 * time.Second
 	defaultKeepaliveTimeout   = 90 * time.Second
 	defaultMaxConcurrentCalls = 1024
@@ -65,6 +66,7 @@ type options struct {
 	compressMinBytes  int
 	readMaxBytes      int
 	sendMaxBytes      int
+	headerMaxBytes    int
 	window            int
 	readBuffer        int
 	keepaliveInterval time.Duration
@@ -84,6 +86,7 @@ func newOptions(opts []Option) (*options, error) {
 		sendCodec:         connect.CodecNameProto,
 		sendCompression:   connect.CompressionNameIdentity,
 		compressMinBytes:  defaultCompressMinBytes,
+		headerMaxBytes:    defaultHeaderMaxBytes,
 		window:            defaultWindow,
 		readBuffer:        defaultReadBuffer,
 		keepaliveInterval: defaultKeepaliveInterval,
@@ -133,7 +136,7 @@ func (o *options) validate() error {
 	if o.window == 0 && o.readBuffer < 1 {
 		return errors.New("connectnats: read buffer must be positive when the window is unlimited")
 	}
-	if o.readMaxBytes < 0 || o.sendMaxBytes < 0 {
+	if o.readMaxBytes < 0 || o.sendMaxBytes < 0 || o.headerMaxBytes < 0 {
 		return errors.New("connectnats: size limits must not be negative")
 	}
 	if o.keepaliveInterval == 0 && o.keepaliveTimeout == 0 {
@@ -268,6 +271,19 @@ func WithReadMaxBytes(size int) Option {
 // no limit.
 func WithSendMaxBytes(size int) Option {
 	return optionFunc(func(settings *options) { settings.sendMaxBytes = size })
+}
+
+// WithHeaderMaxBytes bounds the total size of one received frame's headers: the
+// sum of its keys and values, across every value. A frame over the limit fails
+// the call with CodeResourceExhausted: on the server when it arrives in the
+// open frame, on the client when it arrives in any response frame. Zero means
+// no limit; Default 64 KiB, which bounds request and response metadata without
+// being reached by normal RPCs.
+//
+// Trailers are not affected: they travel in the end frame's payload, not in
+// headers.
+func WithHeaderMaxBytes(size int) Option {
+	return optionFunc(func(settings *options) { settings.headerMaxBytes = size })
 }
 
 // WithWindow sets how many un-consumed messages this side is willing to buffer

@@ -298,6 +298,10 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 		s.terminate(err)
 		return false
 	}
+	if err := checkHeaderBytes(frame.header, s.opts.headerMaxBytes); err != nil {
+		s.terminate(err)
+		return false
+	}
 	// Connect-Consumed may ride on any frame, not only on credit (protocol.md
 	// §8.3), so merge it before dispatching by kind.
 	if consumed, ok, err := consumedOf(frame); err != nil {

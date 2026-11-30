@@ -36,6 +36,10 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 		s.reject(msg.Reply, err)
 		return
 	}
+	if err := checkHeaderBytes(frame.header, s.opts.headerMaxBytes); err != nil {
+		s.reject(msg.Reply, err)
+		return
+	}
 	// service is the subscription's service, not one derived from the subject:
 	// a service name may itself contain dots, so the subject alone cannot tell
 	// "a.b" from "a" with method "b.c".
