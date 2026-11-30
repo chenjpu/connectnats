@@ -405,3 +405,24 @@ go test -run Example ./...        # 文档示例可编译
 | M7 | 11 | 11 | `Shutdown`：退订 → `end`+`Unavailable` → 取消 ctx → flush → 等 handler；并发调用共享完成；滚动重启下客户端重试落到替换实例；并发上限拒绝在建订阅前生效；size / `max_payload` 上限与压缩后字节判断；单帧 header 预算（默认 64 KiB，两侧）；subject 注入防护（通配符/系统 subject/错误前缀不建订阅）；`ServerInfo`/`ClientInfo` 字段、脱敏与查找语义；`WithLogger` 只记协议异常与 panic；双实例 queue group 分摊 unary、bidi 粘性；压缩端到端（控制帧明文、阈值两侧生效）；`WithMetrics` 回调（成对起止、终止码、credit 阻塞） |
 | M8 | 8 | 8 | 契约测试：同一组用例（unary EOF、错误 details、header/trailer、三种流）在 `connectinprocess` 与 `connectnats` 上结果一致；与 `connecthttp` 的差异表（全双工前提、字节 vs 条数流控、`Send` 保证、可靠性/重试/GET）；发布基线（unary QPS、bidi ping-pong、服务端流吞吐）；README/docs 与最终 API 定稿；可编译的 `Example*`；移除 `replace`，用已发布 v2.0.0 编译与跑测通过；`CHANGELOG.md` 记录 v0.1.0 与已知限制；发布清单勾选 |
 | 合计 | 91 | 91 | |
+
+---
+
+## 18. v0.2 迭代
+
+差异分析、协议状态转换表与实施计划见 [`v0.2-gap-analysis.md`](v0.2-gap-analysis.md)。本节只登记任务 ID 与状态，避免两处描述漂移。
+
+| 任务 ID | 内容 | 状态 |
+|---|---|---|
+| V2-P0-1 | `CreditBlocked` 回调移出流锁，补 `Close` 重入与 `TryLock` 测试 | 已完成 |
+| V2-P0-2 | 补齐两侧状态转换表、迟到帧语义与表驱动负向测试 | 待开始 |
+| V2-P0-3 | 结果不确定性语义表与“业务已提交、响应丢失”测试 | 待开始 |
+| V2-P0-4a | 每流 pending 字节预算（`WithStreamMaxBytes`，默认 16 MiB） | 待开始 |
+| V2-P0-4b | 客户端活跃流上限（复用 `WithMaxConcurrentCalls`）与 pending 快照指标 | 待开始 |
+| V2-P1-1 | `Transport.Close`/`Shutdown`，supersede ADR-022 | 待开始 |
+| V2-P1-2 | 客户端 inbox 多路复用：先基准，后原型 | 待开始 |
+| V2-P1-3 | 指标补齐（pending、open latency、dropped、protocol errors） | 待开始 |
+| V2-P1-4 | 故障注入（分区/leaf/滚动升级）与夜间长稳 | 待开始 |
+| V2-P1-5 | 协议版本兼容矩阵与新旧互通测试 | 待开始 |
+
+门禁：每个任务单独提交、diff ≤ 600 行、提交标题含任务 ID；协议/流控/生命周期改动先补测试；性能相关改动必须附前后基准。

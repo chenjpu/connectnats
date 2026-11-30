@@ -167,6 +167,7 @@ replace connectrpc.com/connect/v2 => ../connect-go
 | [docs/protocol.md](docs/protocol.md) | subject、帧、header、状态载荷、序号与 credit 的规范 |
 | [docs/development-plan.md](docs/development-plan.md) | M0–M8 里程碑、任务 ID、验收标准、测试矩阵、CI 门禁 |
 | [docs/decisions.md](docs/decisions.md) | 关键取舍与备选方案 |
+| [docs/v0.2-gap-analysis.md](docs/v0.2-gap-analysis.md) | v0.2 差异分析、协议状态表与 P0 实施计划 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更与 v0.1.0 已知限制 |
 
 ## 许可证
