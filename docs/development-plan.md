@@ -416,7 +416,7 @@ go test -run Example ./...        # 文档示例可编译
 |---|---|---|
 | V2-P0-1 | `CreditBlocked` 回调移出流锁，补 `Close` 重入与 `TryLock` 测试 | 已完成 |
 | V2-P0-2 | 补齐两侧状态转换表、迟到帧语义与表驱动负向测试 | 已完成 |
-| V2-P0-3 | 结果不确定性语义表与“业务已提交、响应丢失”测试 | 待开始 |
+| V2-P0-3 | 结果不确定性语义表与“业务已提交、响应丢失”测试 | 已完成 |
 | V2-P0-4a | 每流 pending 字节预算（`WithStreamMaxBytes`，默认关闭；`WithWindow(0)` 时必须显式设置；`WithReadMaxBytes` 默认 4 MiB） | 已完成 |
 | V2-P0-4b | 客户端活跃流上限（复用 `WithMaxConcurrentCalls`，默认 1024，`0` = 不限）与 `StreamEnded` 的 pending 快照指标 | 已完成 |
 | V2-P1-1 | `Transport.Close`/`Shutdown`，supersede ADR-022 | 待开始 |

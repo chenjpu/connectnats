@@ -872,7 +872,15 @@ func WithMetrics(Metrics) Option
 
 ### 12.4 语义声明
 
-必须在包文档显著位置说明：**core NATS 模式是 at-most-once**，进程/网络故障可能丢消息，接收侧会以 `DataLoss` 暴露；需要 at-least-once 时使用 JetStream 模式或应用层幂等键。
+必须在包文档显著位置说明：**core NATS 模式是 at-most-once**。进程、网络或订阅故障都可能丢消息，接收侧以 `DataLoss` 暴露序号缺口；需要 at-least-once 时使用 JetStream 模式或应用层幂等键。
+
+传输层没有任何信号能证明「业务未执行」：
+
+- `Unavailable`/`Canceled`/`DataLoss` 都可能是「handler 已提交、响应丢失」；
+- `StreamID` 只用于日志关联，跨重试不稳定；
+- 传输层不自动重试，也不提供「可安全重试」标志；重试策略属于调用方或拦截器，与 connect 的 `IdempotencyLevel` 分工一致。
+
+六阶段语义表与操作规则见 [README §结果不确定性与重试](../README.md#结果不确定性与重试)。
 
 ---
 

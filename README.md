@@ -141,6 +141,26 @@ M0–M8 已落地。剩余或后续工作见 [docs/development-plan.md](docs/dev
 - 不实现 NATS micro 服务发现协议；不替代 NATS 自身的鉴权、TLS、账号体系。
 - 若账号 ACL 使用 `allow_responses`，默认每个请求只允许 1 个响应；服务端流/双向流需放宽 `max` 或直接授予 `publish: <inboxPrefix>.>`。
 
+## 结果不确定性与重试
+
+core NATS 是 at-most-once，传输层无法判断业务是否已执行。调用方只能按「客户端可观察的结果」推断：
+
+| 阶段 | 客户端可观察 | 业务是否可能已执行 | 建议 |
+|---|---|---|---|
+| 请求未派发（入参/配置错误、无订阅） | `InvalidArgument`/`Unavailable` | 否 | 可按幂等性重试 |
+| 已发布 `open` 但未收到 `ready` | `Unavailable`/超时 | 可能 | 仅幂等操作可重试 |
+| 服务端已接收、handler 未执行 | 客户端不可区分 | 否 | 不假设 |
+| handler 执行中 | 客户端不可区分 | 部分 | 不假设 |
+| **业务已提交、响应丢失** | `Unavailable`/`Canceled`/`DataLoss` | **是** | 用业务幂等键去重 |
+| 客户端主动取消/断连 | `Canceled`/`Unavailable` | 可能 | 同上一行 |
+
+规则：
+
+1. 传输层不自动重试，也不提供「可安全重试」标志；没有协议信号能证明业务未执行。
+2. 有副作用的调用必须携带业务幂等键（请求 ID / 去重键）。`StreamID` 只用于日志关联，跨重试不稳定。
+3. `DataLoss` 表示消息缺失，不能推断「服务端未执行」。
+4. 是否重试由调用方或拦截器根据 `connect.Code` 与 `Spec.IdempotencyLevel` 决定。
+
 ## 本地开发
 
 本仓库与 `connect-go` 默认按模块依赖编译：

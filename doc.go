@@ -41,4 +41,10 @@
 // Logging is opt-in: the transport is silent unless WithLogger supplies a
 // logger, and then it records only protocol violations, handler panics, and
 // streams that could not be set up.
+//
+// Delivery is at-most-once: core NATS does not retransmit, so a gap in the
+// per-direction sequence is reported as connect.CodeDataLoss, and a lost end
+// frame leaves the caller unable to tell whether the handler ran. The transport
+// never retries on its own and exposes no "safe to retry" signal; callers that
+// need at-least-once delivery must use JetStream or their own idempotency keys.
 package connectnats
