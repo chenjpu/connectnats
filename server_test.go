@@ -699,6 +699,98 @@ func TestServerConcurrencyLimit(t *testing.T) {
 	first.closeSend()
 }
 
+// TestServerConcurrencyLimitRejectsWithoutSubscribing checks the second half of
+// M7-T2: a rejected call never gets a request-inbox subscription, and the slot
+// accounting returns to zero after the accepted calls finish.
+//
+// The service uses its own connection so that NumSubscriptions counts only
+// server-side subscriptions: one per mounted service plus one per live call.
+func TestServerConcurrencyLimitRejectsWithoutSubscribing(t *testing.T) {
+	t.Parallel()
+	serverConn, srv := natstest.RunServer(t)
+	handled := make(chan struct{}, 2)
+	release := make(chan struct{})
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: connect.Spec{Procedure: testPingProcedure, StreamType: connect.StreamTypeUnary},
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			handled <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return stream.Send(&wrapperspb.StringValue{Value: "ok"})
+		},
+	})
+	service, err := Mount(serverConn, server, WithMaxConcurrentCalls(2))
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	defer func() { _ = service.Shutdown(context.Background()) }()
+
+	clientConn, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatalf("connect client: %v", err)
+	}
+	t.Cleanup(clientConn.Close)
+
+	baseline := serverConn.NumSubscriptions()
+	accepted := make([]*rawCall, 0, 2)
+	for i := 0; i < 2; i++ {
+		call := newRawCall(t, clientConn, testPingProcedure, "unary")
+		call.open(&wrapperspb.StringValue{Value: "ok"}, nil)
+		call.expect(frameReady)
+		accepted = append(accepted, call)
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-handled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("handler did not start")
+		}
+	}
+	eventually(t, 5*time.Second, "both request inboxes to be subscribed", func() bool {
+		return serverConn.NumSubscriptions() == baseline+2
+	})
+
+	// The slot is taken, so these opens are rejected while the accepted calls
+	// are still blocked. No ready frame may precede the end.
+	for i := 0; i < 3; i++ {
+		rejected := newRawCall(t, clientConn, testPingProcedure, "unary")
+		rejected.open(&wrapperspb.StringValue{Value: "over"}, nil)
+		endErr, _ := rejected.expectEnd()
+		natstest.RequireCode(t, endErr, connect.CodeResourceExhausted)
+		rejected.expectSilence()
+	}
+	if got, want := serverConn.NumSubscriptions(), baseline+2; got != want {
+		t.Fatalf("subscriptions = %d after rejections, want %d (no inbox for rejected calls)", got, want)
+	}
+
+	close(release)
+	for _, call := range accepted {
+		call.expect(frameMsg)
+		if endErr, _ := call.expectEnd(); endErr != nil {
+			t.Errorf("accepted call end error = %v", endErr)
+		}
+		call.closeSend()
+	}
+
+	// Both slots are free again, so a later call is accepted.
+	later := newRawCall(t, clientConn, testPingProcedure, "unary")
+	later.open(&wrapperspb.StringValue{Value: "later"}, nil)
+	later.expect(frameReady)
+	later.expect(frameMsg)
+	if endErr, _ := later.expectEnd(); endErr != nil {
+		t.Errorf("later call end error = %v", endErr)
+	}
+	later.closeSend()
+}
+
 func TestServerPanicIsInternal(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
