@@ -761,8 +761,22 @@ func ServerInfoForContext(ctx context.Context) (*ServerInfo, bool)
 
 ### 12.2 权限
 
-- 客户端：`publish: <prefix>.>`、`subscribe: <inboxPrefix>.>`；
-- 服务端：`subscribe: <prefix>.>`、`publish: <inboxPrefix>.>`；
+每个流有两条 inbox：`reqInbox`（C→S）与 `respInbox`（S→C）。所以两侧都需要 inbox 空间的**双向**权限，而不只是订阅或发布一侧：
+
+| 主体 | publish | subscribe |
+|---|---|---|
+| 客户端 | `<prefix>.>`（`open`）、`<inboxPrefix>.>`（`reqInbox` 上的后续帧） | `<inboxPrefix>.>`（`respInbox`） |
+| 服务端 | `<inboxPrefix>.>`（`respInbox`） | `<prefix>.>`（`open`）、`<inboxPrefix>.>`（`reqInbox`） |
+
+> 只给「客户端 subscribe / 服务端 publish」是错的：客户端的 `close-send`/`credit`/`cancel` 会发往 `reqInbox`，服务端也必须订阅 `reqInbox`。
+
+若部署能保证 inbox 恰为 `<nuid>.<stream>.<dir>`（本仓库客户端总是如此），可以按方向收窄：
+
+- 客户端 `publish: <inboxPrefix>.*.*.req`、`subscribe: <inboxPrefix>.*.*.resp`；
+- 服务端 `subscribe: <inboxPrefix>.*.*.req`、`publish: <inboxPrefix>.*.*.resp`。
+
+注意当前 `validateInbox` 接受 3 个以上 token（protocol.md §11 要求恰为 3），若允许自研客户端生成更深的 inbox，应先用上面的宽松规则，否则会被 ACL 拒绝。
+
 - 若使用 `allow_responses`，注意默认 **每个请求只允许 1 条响应**，服务端流/双向流会失败；需要把 `max` 调大，或直接给服务端 `publish: <inboxPrefix>.>` 权限；
 - TLS、账号、NKey/JWT 全部由 NATS 连接层负责；传输层不重复造鉴权。
 
@@ -889,8 +903,9 @@ func WithSendStallTimeout(time.Duration) Option
 | Q2 | v1 是否引入字节窗口，还是仅消息窗口 | 待决 |
 | Q3 | 未知方法的 `Spec.StreamType` 是否允许客户端声明 | 已关闭：core 固定 `Bidi`，改由传输层 reader 按声明值判定（protocol.md §5.3） |
 | Q4 | `Mount` 之后如何支持动态注册（`Service.Reload`） | 待决 |
-| Q5 | 是否做单连接多路复用（一个通配 inbox 降低订阅数） | 待决 |
+| Q5a | 客户端是否对响应收件箱做多路复用（每 `Transport` 一条通配订阅） | 待决；不改线协议，后向兼容，见 decisions.md 的 Q5 详情 |
+| Q5b | 服务端是否对请求收件箱做多路复用（每服务一条通配订阅） | 待决；属于破坏性变更，v0.2 之后再评估 |
 | Q6 | 是否内置 unary 重试拦截器（仅当 `IdempotencyLevel` 允许） | 待决 |
 | Q7 | 是否引入 `Connect-Retryable` header（仅未派发时置位） | 待决 |
 
-已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-021。
+已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-023。

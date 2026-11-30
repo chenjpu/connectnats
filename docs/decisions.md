@@ -424,6 +424,33 @@
 | Q2 | v1 是否加字节窗口 | 大消息 × 窗口的内存峰值 | 待决 |
 | Q3 | 未知方法的 `Spec.StreamType` | 影响 unknown handler 可用的流形状 | **已关闭**：`Server.Call` 对未知方法固定传 `StreamTypeBidi`（`connect.go:357`），传输层无法覆盖；改为在 reader 内按客户端声明的 `Connect-Stream-Type` 判定请求方向结束，见 protocol.md §5.3 |
 | Q4 | `Mount` 后动态注册 | 需要 `Service.Reload` | 待决，见 ADR-014 |
-| Q5 | 单连接多路复用（一个通配 inbox） | 订阅数从 2×N 降到 1 | 待决；需要「前缀注册」握手与服务端缓存 |
+| Q5a | 客户端响应收件箱多路复用（每 `Transport` 一条通配订阅） | 省掉每个调用 `ChanSubscribe(respInbox)` + flush 的屏障；订阅数 N → 1 | 待决；**不改线协议**（inbox 已含 3 个 token），后向兼容。见下方 Q5 详情 |
+| Q5b | 服务端请求收件箱多路复用（每服务一条通配订阅 + 进程内 demux） | 同样省掉服务端 `ChanSubscribe(reqInbox)` + flush | 待决；属于破坏性变更：inbox 需带 service token，§12.1 校验、终止与背压语义都要重写；v0.2 之后再评估 |
 | Q6 | 是否内置 unary 重试拦截器 | 幂等方法在 `Unavailable` 时可自动重试 | 待决；只在 `IdempotencyLevel` 允许时，可能更适合放在用户侧 |
 | Q7 | 是否引入 `Connect-Retryable` header | 让服务端诚实表达「未派发就已拒绝」 | 待决；只在「尚未派发」时置位，`handler` 执行过则绝不置位。作为可选 header 属于兼容变更，可留到 M7 |
+
+### Q5 详情：收件箱多路复用
+
+`nats.go` 的 `Request` 就是「一条通配订阅 + 每次请求一个唯一 token」：`respSub = _INBOX.<nuid>.*`（`nats.go:5208-5210`），首次 `Request` 时懒创建（`:5051-5060`），按 subject token 分发（`:5048`），随连接 `Close`/`Drain` 回收（`:6577`）。Q5 说的就是同一件事，但两侧代价差一个量级，必须拆开。
+
+**收益不是省 SUB/UNSUB，而是省掉每次调用的 flush 屏障。** 现在一个一元调用有两次「兴趣必须先传播到对端」的同步点：
+
+1. 客户端必须 `ChanSubscribe(respInbox)` + `FlushWithContext` 才能发 `open`（`client_stream.go`）；
+2. 服务端必须 `ChanSubscribe(reqInbox)` + `FlushWithContext` 才能发 `ready`（`server_stream.go`）。
+
+单机时两次 flush 近乎空转；集群/leaf 下它们是必需的——兴趣跨 route 传播是异步的，丢一条响应就是 `DataLoss`。改成 mux 后，订阅在 `Mount`/`NewTransport` 时建立并 flush 一次，每个调用都不再有这两次屏障（每调用省 1~2 RTT）。附带地，protocol.md §10.5 的 opening 宽限期之所以存在，前提是「客户端在 `ready` 前无法通知服务端」；mux 会让这个前提部分消失。
+
+订阅数也不是「2×N 降到 1」：正确写法是 2N → **1（每 `Transport`）+ 1（每服务每实例）**。
+
+**两侧必须分开决策。**
+
+| | Q5a 客户端（respInbox） | Q5b 服务端（reqInbox） |
+|---|---|---|
+| 改线协议 | 不用：inbox 已有两个动态 token，把「每流一个 nuid」改成「每 `Transport` 一个」→ `_INBOX.<transport>.<stream>.resp`，`validateInbox` 规则不变 | 要：inbox 需带 service token，否则一个实例会收到同账号下所有服务的帧；§12.1 校验与 §12.2 权限随之变化 |
+| 主要工作 | 按 subject token demux + 每流有界队列 + 每流 `DataLoss` 记账 | 上一项 + 服务端 stream 注册表、重复 token 拒绝、孤儿 TTL、`cancel` 早于 `open` 的墓碑缓存（不同 subject 之间无序） |
+| 主要风险 | 共享 channel 把「慢流只害自己」变成「慢流害所有流」——必须 per-stream 有界队列，只 fail 溢出的那条流 | 背压与终止语义整体重写；`Sub.Dropped()` 从「这条流」变成全局 |
+| 前置依赖 | 需要明确「谁释放这条 mux 订阅」：今天 `Transport` 没有 `Close`（ADR-022） | 需要新 ADR，并 supersede ADR-013 的「每流一订阅」 |
+
+**结论**：Q5a 可以独立做、后向兼容；若 M4/M5 的 N=1000 用例暴露订阅开销，可与 M6 的 `Close` 一起实现。Q5b 留到 v0.2 之后，先拿 M6 的 keepalive 与真实 RTT 数据再定。
+
+**实现细节**：服务端 demux 只能信 subject token。`Connect-Stream` 是纯诊断字段（`wire.go`），不要升级成路由键，否则可被伪造后往别人的流里注入。
