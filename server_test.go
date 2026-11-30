@@ -305,6 +305,7 @@ func TestMountRejectsInvalidOptions(t *testing.T) {
 		{"empty inbox prefix", WithInboxPrefix("")},
 		{"wildcard inbox prefix", WithInboxPrefix("_INBOX.*")},
 		{"negative window", WithWindow(-1)},
+		{"negative header limit", WithHeaderMaxBytes(-1)},
 		{"zero concurrency", WithMaxConcurrentCalls(0)},
 		{"unknown send codec", WithSendCodec("thrift")},
 		{"unknown send compression", WithSendCompression("snappy")},
@@ -338,6 +339,9 @@ func TestOptionsDefaults(t *testing.T) {
 	}
 	if opts.sendStallTimeout != 0 {
 		t.Errorf("sendStallTimeout = %v, want 0", opts.sendStallTimeout)
+	}
+	if opts.headerMaxBytes != defaultHeaderMaxBytes {
+		t.Errorf("headerMaxBytes = %d, want %d", opts.headerMaxBytes, defaultHeaderMaxBytes)
 	}
 	if got := opts.codecNames(); len(got) != 2 || got[0] != "proto" || got[1] != "json" {
 		t.Errorf("codecs = %v", got)

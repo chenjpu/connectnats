@@ -199,6 +199,200 @@ func TestClientMaxPayload(t *testing.T) {
 
 // TestServerMaxPayload checks the same precheck on the server side: an
 // oversized response fails in Send and reaches the client as an end frame.
+// TestServerOpenHeaderLimit checks the default per-frame header budget: request
+// metadata that pushes the open frame's headers over 64 KiB is rejected before
+// ready, so the client sees only an end frame.
+func TestServerOpenHeaderLimit(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	service, err := Mount(conn, server)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawCall(t, conn, testPingProcedure, "unary")
+	headers := call.openHeaders(true)
+	setHeader(headers, headerRequestPrefix+"X-Big", strings.Repeat("x", defaultHeaderMaxBytes))
+	call.openOn(
+		call.subject,
+		call.respInbox,
+		headers,
+		marshalString(t, &wrapperspb.StringValue{Value: "hi"}),
+	)
+	// expectEnd also proves no ready frame came first.
+	endErr, _ := call.expectEnd()
+	natstest.RequireCode(t, endErr, connect.CodeResourceExhausted)
+	if !strings.Contains(endErr.Message(), "header") {
+		t.Errorf("end message = %q, want it to mention headers", endErr.Message())
+	}
+}
+
+// TestServerOpenHeaderLimitOption checks that WithHeaderMaxBytes replaces the
+// default on both sides of the boundary: a frame under the limit is served and
+// one over it is rejected.
+func TestServerOpenHeaderLimitOption(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	const limit = 1024
+	service, err := Mount(conn, server, WithHeaderMaxBytes(limit))
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	under := newRawCall(t, conn, testPingProcedure, "unary")
+	headers := under.openHeaders(true)
+	setHeader(headers, headerRequestPrefix+"X-Fill", strings.Repeat("x", limit/2))
+	under.openOn(
+		under.subject,
+		under.respInbox,
+		headers,
+		marshalString(t, &wrapperspb.StringValue{Value: "hi"}),
+	)
+	under.expect(frameReady)
+	under.expect(frameMsg)
+	if endErr, _ := under.expectEnd(); endErr != nil {
+		t.Fatalf("under-limit call failed: %v", endErr)
+	}
+
+	over := newRawCall(t, conn, testPingProcedure, "unary")
+	headers = over.openHeaders(true)
+	setHeader(headers, headerRequestPrefix+"X-Fill", strings.Repeat("x", limit*2))
+	over.openOn(
+		over.subject,
+		over.respInbox,
+		headers,
+		marshalString(t, &wrapperspb.StringValue{Value: "hi"}),
+	)
+	endErr, _ := over.expectEnd()
+	natstest.RequireCode(t, endErr, connect.CodeResourceExhausted)
+}
+
+// bigResponseHeaderMethod returns a unary method that sets a response header of
+// size bytes, so the client's inbound header budget has something to reject.
+func bigResponseHeaderMethod(size int) connect.Method {
+	return connect.Method{
+		Spec: testSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			info, ok := connect.CallInfoForServerContext(ctx)
+			if !ok {
+				return connect.NewError(connect.CodeInternal, "missing CallInfo")
+			}
+			info.ResponseHeader().Set("X-Big", strings.Repeat("x", size))
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			return stream.Send(&wrapperspb.StringValue{Value: "ok"})
+		},
+	}
+}
+
+// TestClientHeaderLimit checks the client half: response metadata over the
+// client's budget fails the call with ResourceExhausted.
+func TestClientHeaderLimit(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	server := connect.NewServer()
+	server.Register(bigResponseHeaderMethod(2048))
+	service, err := Mount(conn, server)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	transport, err := NewTransport(conn, WithHeaderMaxBytes(1024))
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	var res wrapperspb.StringValue
+	err = connect.NewClient(transport).CallUnary(
+		context.Background(),
+		testSpec(),
+		&wrapperspb.StringValue{Value: "hi"},
+		&res,
+	)
+	natstest.RequireCode(t, err, connect.CodeResourceExhausted)
+	if !strings.Contains(err.Error(), "header") {
+		t.Errorf("error = %q, want it to mention headers", err)
+	}
+}
+
+// TestServerStreamHeaderLimit checks that the budget covers frames after open:
+// a later request message carrying over-budget metadata is rejected by the
+// stream itself, not only by the dispatcher.
+func TestServerStreamHeaderLimit(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var msg wrapperspb.StringValue
+			if err := stream.Receive(&msg); err != nil {
+				return err
+			}
+			return stream.Send(&wrapperspb.StringValue{Value: "unreachable"})
+		},
+	})
+	service, err := Mount(conn, server, WithHeaderMaxBytes(1024))
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawCall(t, conn, testBidiProcedure, "bidi")
+	call.open(nil, nil)
+	call.expect(frameReady)
+
+	headers := map[string][]string{}
+	setHeader(headers, headerFrame, string(frameMsg))
+	setHeaderInt(headers, headerSeq, 1)
+	setHeader(headers, headerRequestPrefix+"X-Big", strings.Repeat("x", 2048))
+	call.publish(call.reqInbox, "", headers, marshalString(t, &wrapperspb.StringValue{Value: "hi"}))
+	endErr, _ := call.expectEnd()
+	natstest.RequireCode(t, endErr, connect.CodeResourceExhausted)
+}
+
+// TestClientHeaderLimitDisabled checks that WithHeaderMaxBytes(0) turns the
+// budget off: the same response metadata the previous test rejects is accepted.
+func TestClientHeaderLimitDisabled(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	server := connect.NewServer()
+	server.Register(bigResponseHeaderMethod(2048))
+	service, err := Mount(conn, server)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	transport, err := NewTransport(conn, WithHeaderMaxBytes(0))
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	ctx, info := connect.NewClientContext(context.Background())
+	var res wrapperspb.StringValue
+	if err := connect.NewClient(transport).CallUnary(
+		ctx,
+		testSpec(),
+		&wrapperspb.StringValue{Value: "hi"},
+		&res,
+	); err != nil {
+		t.Fatalf("call with the limit disabled: %v", err)
+	}
+	if got := info.ResponseHeader().Get("X-Big"); len(got) != 2048 {
+		t.Fatalf("response header length = %d, want 2048", len(got))
+	}
+}
+
+// TestServerMaxPayload checks the same precheck on the server side: an
+// oversized response fails in Send and reaches the client as an end frame.
 func TestServerMaxPayload(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServerWithOptions(t, func(opts *server.Options) {
