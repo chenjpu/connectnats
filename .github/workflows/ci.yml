@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # connect-go v2 is consumed through a local replace while both modules
+      # are developed side by side.
+      - name: check out connect-go
+        run: git clone --depth 1 https://github.com/connectrpc/connect-go.git ../connect-go
+      - run: go build ./...
+      - run: go vet ./...
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: check out connect-go
+        run: git clone --depth 1 https://github.com/connectrpc/connect-go.git ../connect-go
+      - run: go test -race ./...
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: check out connect-go
+        run: git clone --depth 1 https://github.com/connectrpc/connect-go.git ../connect-go
+      - uses: golangci/golangci-lint-action@v6
+        with:
+          version: latest

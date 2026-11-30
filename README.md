@@ -2,8 +2,9 @@
 
 `connectnats` 是 [connect-go v2](https://connectrpc.com) 的 NATS 传输实现。它把每个 RPC 映射成一条由两个 NATS subject 组成的会话，使 connect 的生成代码、拦截器和 handler 可以直接跑在 NATS 之上，而不需要 `net/http`。
 
-> **状态：设计阶段（Draft v0.2）**
-> 仓库当前只有设计文档与项目骨架，没有实现代码。实现计划见 [docs/development-plan.md](docs/development-plan.md)。
+> **状态：实现中（协议 Draft v0.2）**
+>
+> 已完成 M0（工程基线）与 M1（wire 层：帧编解码、header 与元数据映射、subject 映射、end-stream message、压缩协商、序号/窗口/credit 的纯逻辑，含 fuzz 与基准）。服务端与客户端传输层尚在开发中，详见 [docs/development-plan.md](docs/development-plan.md)。
 
 ## 为什么
 

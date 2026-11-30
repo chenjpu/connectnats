@@ -1,0 +1,267 @@
+// Copyright 2026 The Connect Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connectnats
+
+import (
+	"fmt"
+	"net/textproto"
+	"strconv"
+	"strings"
+
+	"connectrpc.com/connect/v2"
+)
+
+// Reserved protocol headers (protocol.md §5.1). Every name is written in
+// canonical form here; frames are canonicalized before they are read, so these
+// constants can be used as map keys directly.
+const (
+	headerFrame           = "Connect-Frame"
+	headerProtocolVersion = "Connect-Protocol-Version"
+	headerStream          = "Connect-Stream"
+	headerProcedure       = "Connect-Procedure"
+	headerStreamType      = "Connect-Stream-Type"
+	headerCodec           = "Connect-Codec"
+	headerContentEncoding = "Connect-Content-Encoding"
+	headerAcceptEncoding  = "Connect-Accept-Encoding"
+	headerCompressed      = "Connect-Compressed"
+	headerTimeoutMs       = "Connect-Timeout-Ms"
+	headerHasMessage      = "Connect-Has-Message"
+	headerRequestSubject  = "Connect-Request-Subject"
+	headerWindow          = "Connect-Window"
+	headerSeq             = "Connect-Seq"
+	headerConsumed        = "Connect-Consumed"
+
+	headerRequestPrefix  = "Connect-Req-"
+	headerResponsePrefix = "Connect-Res-"
+)
+
+// protocolVersion is the only Connect-over-NATS wire version this package
+// speaks.
+const protocolVersion = 1
+
+// errorf builds a *connect.Error with a formatted message. Wire-layer code
+// never wraps a cause: the peer only ever sees code and message.
+func errorf(code connect.Code, format string, args ...any) *connect.Error {
+	return connect.NewError(code, fmt.Sprintf(format, args...))
+}
+
+// canonicalizeHeaders copies headers, canonicalizing every key. It rejects
+// invalid header names and distinct keys that collide after canonicalization:
+// both indicate a broken peer, so they map to CodeInternal.
+func canonicalizeHeaders(headers map[string][]string) (map[string][]string, error) {
+	out := make(map[string][]string, len(headers))
+	for key, values := range headers {
+		if !validHeaderName(key) {
+			return nil, errorf(connect.CodeInternal, "invalid header name %q", key)
+		}
+		canonical := textproto.CanonicalMIMEHeaderKey(key)
+		if _, duplicate := out[canonical]; duplicate {
+			return nil, errorf(
+				connect.CodeInternal,
+				"duplicate header %q after canonicalization",
+				canonical,
+			)
+		}
+		out[canonical] = values
+	}
+	return out, nil
+}
+
+// canonicalHeaderName validates key and returns its canonical form. It reports
+// false for names that cannot be canonicalized (non-token bytes), which the
+// caller drops rather than fails on.
+func canonicalHeaderName(key string) (string, bool) {
+	if !validHeaderName(key) {
+		return "", false
+	}
+	canonical := textproto.CanonicalMIMEHeaderKey(key)
+	if canonical == key {
+		return key, true
+	}
+	// CanonicalMIMEHeaderKey returns the input untouched when it cannot
+	// canonicalize it; validHeaderName already ruled that out, so a mismatch
+	// here means the input was not canonical.
+	return canonical, true
+}
+
+// validHeaderName reports whether key is a non-empty RFC 7230 token.
+func validHeaderName(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		if !isTokenByte(key[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isTokenByte(b byte) bool {
+	switch {
+	case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9':
+		return true
+	}
+	switch b {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	}
+	return false
+}
+
+// validHeaderValue reports whether value can be carried in an HTTP-style
+// header: no CR, LF, or NUL.
+func validHeaderValue(value string) bool {
+	return !strings.ContainsAny(value, "\r\n\x00")
+}
+
+// headerSingle returns the only value for key. A scalar protocol header that
+// appears more than once is a protocol error.
+func headerSingle(headers map[string][]string, key string) (string, bool, error) {
+	values := headers[key]
+	switch len(values) {
+	case 0:
+		return "", false, nil
+	case 1:
+		return values[0], true, nil
+	default:
+		return "", false, errorf(
+			connect.CodeInternal,
+			"header %q must appear at most once, got %d values",
+			key,
+			len(values),
+		)
+	}
+}
+
+// headerInt parses a decimal protocol header. Signs, whitespace, leading zeros,
+// and values outside int64 are rejected: they have no meaning on the wire and
+// accepting them would let two encodings of the same number disagree.
+func headerInt(headers map[string][]string, key string) (int64, bool, error) {
+	value, ok, err := headerSingle(headers, key)
+	if err != nil || !ok {
+		return 0, ok, err
+	}
+	parsed, parseErr := parseDecimal(value)
+	if parseErr != nil {
+		return 0, true, errorf(connect.CodeInternal, "header %q: %v", key, parseErr)
+	}
+	return parsed, true, nil
+}
+
+func parseDecimal(value string) (int64, error) {
+	if value == "" {
+		return 0, errBadDecimal("empty")
+	}
+	if len(value) > 1 && value[0] == '0' {
+		return 0, errBadDecimal("leading zero")
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return 0, errBadDecimal("not a decimal integer")
+		}
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, errBadDecimal("out of range")
+	}
+	return parsed, nil
+}
+
+type errBadDecimal string
+
+func (e errBadDecimal) Error() string { return string(e) }
+
+// headerBool parses a protocol boolean. Only "0" and "1" are accepted.
+func headerBool(headers map[string][]string, key string) (bool, bool, error) {
+	value, ok, err := headerSingle(headers, key)
+	if err != nil || !ok {
+		return false, ok, err
+	}
+	switch value {
+	case "0":
+		return false, true, nil
+	case "1":
+		return true, true, nil
+	default:
+		return false, true, errorf(connect.CodeInternal, "header %q: want 0 or 1, got %q", key, value)
+	}
+}
+
+// headerList parses a comma-separated token list. Elements are trimmed and
+// empty elements are ignored; an element with inner whitespace is rejected.
+func headerList(headers map[string][]string, key string) ([]string, error) {
+	values := headers[key]
+	if len(values) == 0 {
+		return nil, nil
+	}
+	var list []string
+	for _, value := range values {
+		for _, element := range strings.Split(value, ",") {
+			element = strings.TrimSpace(element)
+			if element == "" {
+				continue
+			}
+			if strings.ContainsAny(element, " \t") {
+				return nil, errorf(connect.CodeInternal, "header %q: element %q contains whitespace", key, element)
+			}
+			list = append(list, element)
+		}
+	}
+	return list, nil
+}
+
+// setHeader stores a single canonical key/value pair.
+func setHeader(headers map[string][]string, key, value string) {
+	canonical, ok := canonicalHeaderName(key)
+	if !ok {
+		// Programmer error: every key written by this package is a constant.
+		panic("connectnats: invalid reserved header name " + key)
+	}
+	headers[canonical] = []string{value}
+}
+
+// setHeaderInt stores a decimal value.
+func setHeaderInt(headers map[string][]string, key string, value int64) {
+	setHeader(headers, key, strconv.FormatInt(value, 10))
+}
+
+// setHeaderBool stores "1" for true and removes the key for false, so the
+// zero value of a header map and `Connect-X: 0` are indistinguishable on
+// decode. Optional booleans stay absent unless they are set.
+func setHeaderBool(headers map[string][]string, key string, value bool) {
+	if !value {
+		delete(headers, key)
+		return
+	}
+	setHeader(headers, key, "1")
+}
+
+// setHeaderList stores a comma-separated token list, dropping empties.
+func setHeaderList(headers map[string][]string, key string, values []string) {
+	cleaned := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		cleaned = append(cleaned, value)
+	}
+	if len(cleaned) == 0 {
+		delete(headers, key)
+		return
+	}
+	setHeader(headers, key, strings.Join(cleaned, ","))
+}

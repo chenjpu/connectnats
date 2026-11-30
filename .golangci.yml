@@ -1,0 +1,58 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - canonicalheader
+    - copyloopvar
+    - dupl
+    - errorlint
+    - gocritic
+    - gocyclo
+    - gosec
+    - misspell
+    - nilerr
+    - noctx
+    - prealloc
+    - predeclared
+    - revive
+    - thelper
+    - unconvert
+    - unparam
+    - usestdlibvars
+    - wastedassign
+    - whitespace
+  settings:
+    errcheck:
+      check-type-assertions: true
+    godox:
+      keywords:
+        - FIXME
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      - linters:
+          - dupl
+          - funlen
+          - gocyclo
+          - gosec
+          - unparam
+        path: _test.go
+      # Tests intentionally build non-canonical headers to prove that the wire
+      # layer canonicalizes them.
+      - linters:
+          - canonicalheader
+        path: _test.go
+
+formatters:
+  enable:
+    - gci
+    - gofmt
+  exclusions:
+    generated: lax

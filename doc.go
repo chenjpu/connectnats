@@ -14,10 +14,12 @@
 
 // Package connectnats provides a NATS transport for connect-go v2.
 //
-// The package is in the design phase: there is no implementation yet. The
-// architecture is described in docs/design.md, the normative wire protocol in
+// The package is being built milestone by milestone. The architecture is
+// described in docs/design.md, the normative wire protocol in
 // docs/protocol.md, and the implementation plan in
-// docs/development-plan.md.
+// docs/development-plan.md. The wire layer (frame parsing, header handling,
+// subject mapping, end-stream messages, flow-control arithmetic) is complete;
+// the server and client transports are not yet.
 //
 // In short, every RPC is a session made of two NATS subjects: one for
 // client-to-server frames and one for server-to-client frames. An open frame

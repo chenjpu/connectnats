@@ -112,7 +112,7 @@ service 名本身含 `.`（如 `connect.ping.v1.PingService`），因此订阅 `
 2. 该值 MUST NOT 含空白、`*`、`>`、`/`、以 `.` 结尾；
 3. `msg.Reply`（即 `respInbox`）同样满足 1、2；
 4. `reqInbox` 与 `respInbox` MUST 不同；
-5. 去掉 `<inboxPrefix>.` 前缀后，剩余部分 MUST 由至少 2 个 token 组成（`<nuid>.<stream>`），且最后一个 token MUST 与方向一致（`reqInbox` 以 `.req` 结尾，`respInbox` 以 `.resp` 结尾）。`inboxPrefix` 本身 MAY 含 `.`，因此校验必须按前缀拼接后的相对部分判断，不能假设总 token 数。
+5. 去掉 `<inboxPrefix>.` 前缀后，剩余部分 MUST 形如 `<nuid>.<stream>.<dir>`（即至少 3 个非空 token），且最后一个 token MUST 与方向一致（`reqInbox` 为 `req`，`respInbox` 为 `resp`）。`inboxPrefix` 本身 MAY 含 `.`，因此校验必须按前缀拼接后的相对部分判断，不能假设总 token 数。
 
 理由：否则客户端可让服务端订阅 `>`，或让服务端向 `$SYS.>` 发布。
 
@@ -281,8 +281,11 @@ close-send
 
 connect 的压缩是「每条流协商一次编码，每条消息决定是否压缩」。本协议照搬这两层：
 
-1. `open` MAY 带 `Connect-Content-Encoding`（请求编码，缺省 `identity`）与 `Connect-Accept-Encoding`（响应编码偏好列表）。
-2. `ready` MUST 带 `Connect-Content-Encoding`，其值 MUST 属于客户端提供的列表，或为 `identity`。该值用作 **所有** S→C 消息的编码。
+1. `open` MAY 带 `Connect-Content-Encoding`（请求编码，缺省 `identity`）与 `Connect-Accept-Encoding`（响应编码偏好列表，按偏好降序）。
+2. `ready` MUST 带 `Connect-Content-Encoding`，该值用作 **所有** S→C 消息的编码。选择顺序与 connect 的 `negotiateCompression`（`connecthttp/protocol.go:277`）完全一致：
+   1. 请求编码不是 `identity` 时，响应编码 **等于请求编码**（非对称压缩）；
+   2. 否则取 `Connect-Accept-Encoding` 中第一个服务端支持的编码；
+   3. 都不满足时为 `identity`。`identity` 始终可接受，因此「客户端偏好的编码我都不支持」不是错误，退化为不压缩即可。
 3. 只有带用户消息的帧（`open` 携带消息时、`msg`）可以压缩；控制帧与 `end` MUST NOT 压缩，保证 `nats sub` 可直接读取终止状态。
 4. `Connect-Compressed: 1` 表示该帧 payload 已压缩。编码为 `identity` 时该 header MUST NOT 出现；出现即判 `Internal`。编码非 `identity` 时该 header 缺省表示该帧未压缩（对应 connect 的 `compressMinBytes` 行为）。
 5. 压缩/解压失败 MUST 判为 `Internal`（与 `connecthttp` 的 codec/compression 错误一致）。
@@ -548,7 +551,7 @@ server: ← end
 | 6 | 收到的 subject 等于由 `Connect-Procedure` 正向计算的 `<subjectPrefix>.<serviceToken>.<methodToken>`（§2.1） | `InvalidArgument` |
 | 7 | subject 校验（§2.3） | `Internal` |
 | 8 | `Connect-Codec` 在支持列表内 | `Unimplemented` |
-| 9 | `Connect-Content-Encoding` / `Connect-Accept-Encoding` 可满足（§5.4） | `Unimplemented` |
+| 9 | `Connect-Content-Encoding` 在支持列表内（`identity` 恒支持） | `Unimplemented` |
 | 10 | `Connect-Window` 合法 | `InvalidArgument` |
 | 11 | `Connect-Has-Message` / payload 一致；`Connect-Compressed` 与编码一致 | `Internal` |
 | 12 | 并发信号量可获取 | `ResourceExhausted` |
