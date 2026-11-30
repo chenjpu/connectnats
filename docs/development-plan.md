@@ -217,7 +217,7 @@
 
 | ID | 任务 | 产出 | 验收 |
 |---|---|---|---|
-| M8-T1 | 契约测试骨架 | `conformance_test.go`：同一组用例对 `connectinprocess` 与 `connectnats` 各跑一遍 | 两者结果一致（`io.EOF`、code、header/trailer） |
+| M8-T1 | 契约测试骨架 | `conformance_test.go`：同一组用例对 `connectinprocess` 与 `connectnats` 各跑一遍 | 两者结果一致（`io.EOF`、code、details、header/trailer） |
 | M8-T2 | 与 `connecthttp` 行为对比表 | 文档表格 | 差异项（bidi 前提、流控单位、Send 语义）明确列出 |
 | M8-T3 | 基准与回归 | `bench_test.go`、`benchstat` | unary QPS、单流吞吐、ping-pong 延迟有基线数字 |
 | M8-T4 | README 与文档定稿 | README、docs/* | 与最终 API 一致；示例可编译（`Example*` 测试） |
@@ -403,5 +403,5 @@ go test -run Example ./...        # 文档示例可编译
 | M5 | 10 | 10 | bidi experimental：10k 交错 echo、`CloseSend` 后继续收、服务端 `Receive` EOF 后继续发、`close-send` 后 `msg` 判 `Internal`、终止顺序、`finalize` 单次、双向首发、0/0 流、deadline 解除 Send 停滞；顺带修掉 credit 只在 `credit` 帧解析的死锁（ADR-026） |
 | M6 | 11 | 11 | 窗口/credit 双侧限流、超窗与慢消费者判 `DataLoss`、共享 keepalive 循环（每 Transport/Service 至多 1 个 goroutine）、双侧超时判定、deadline 发 `end`、`Close` 取消传播、NATS 重启后 `Unavailable`、窗口 1/16/64/0 基准（结论写入 design.md §8） |
 | M7 | 11 | 11 | `Shutdown`：退订 → `end`+`Unavailable` → 取消 ctx → flush → 等 handler；并发调用共享完成；滚动重启下客户端重试落到替换实例；并发上限拒绝在建订阅前生效；size / `max_payload` 上限与压缩后字节判断；单帧 header 预算（默认 64 KiB，两侧）；subject 注入防护（通配符/系统 subject/错误前缀不建订阅）；`ServerInfo`/`ClientInfo` 字段、脱敏与查找语义；`WithLogger` 只记协议异常与 panic；双实例 queue group 分摊 unary、bidi 粘性；压缩端到端（控制帧明文、阈值两侧生效）；`WithMetrics` 回调（成对起止、终止码、credit 阻塞） |
-| M8 | 8 | 0 | |
-| 合计 | 91 | 83 | |
+| M8 | 8 | 1 | 契约测试：同一组用例（unary EOF、错误 details、header/trailer、三种流）在 `connectinprocess` 与 `connectnats` 上结果一致 |
+| 合计 | 91 | 84 | |

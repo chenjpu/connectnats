@@ -937,6 +937,8 @@ func WithMetrics(Metrics) Option
 | 故障注入 | 重连、订阅被拒、慢消费者、panic、非法帧 | nats-server |
 | 基准 | unary QPS、单流吞吐、ping-pong 延迟、窗口影响 | nats-server |
 
+`conformance_test.go` 覆盖：unary 的 `io.EOF`、带 details 的错误、请求/响应 header 与 trailer、server-streaming、client-streaming 与 bidi；每个用例分别在 `connectinprocess` 与 `connectnats` 上执行，结果必须一致。
+
 ### 15.2 测试矩阵
 
 见 [development-plan.md](development-plan.md) 的“测试矩阵”一节（M0–M7 中逐项列出）。

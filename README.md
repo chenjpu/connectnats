@@ -113,6 +113,7 @@ connectnats-go/
 ├── observability_test.go # ServerInfo/ClientInfo 字段、脱敏与查找语义
 ├── log_test.go         # WithLogger 的协议异常、丢帧与 panic 记录
 ├── metrics_test.go     # WithMetrics 的起止配对、终止码与 credit 阻塞
+├── conformance_test.go # 与 connectinprocess 对跑的行为一致性用例
 ├── cluster_test.go     # 双实例 queue group：unary 分摊、bidi 粘性
 ├── compression_test.go # 编码协商、控制帧明文与 compressMinBytes 两侧阈值
 ├── internal/natstest/  # 进程内 NATS 测试辅助
