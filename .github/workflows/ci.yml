@@ -11,38 +11,43 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      # connect-go v2 is consumed through a local replace while both modules
-      # are developed side by side.
-      - name: check out connect-go
-        run: git clone --depth 1 https://github.com/connectrpc/connect-go.git ../connect-go
       - run: go build ./...
       - run: go vet ./...
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: check out connect-go
-        run: git clone --depth 1 https://github.com/connectrpc/connect-go.git ../connect-go
-      - run: go test -race ./...
+      - run: go test -race -count=1 -timeout=20m ./...
 
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: check out connect-go
-        run: git clone --depth 1 https://github.com/connectrpc/connect-go.git ../connect-go
-      - uses: golangci/golangci-lint-action@v6
+      - uses: golangci/golangci-lint-action@v8
         with:
-          version: latest
+          version: v2.15.0
+
+  vuln:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: golang/govulncheck-action@v1
