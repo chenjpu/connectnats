@@ -189,6 +189,80 @@ func TestServerShutdownConcurrentCallersWait(t *testing.T) {
 	}
 }
 
+// TestServerShutdownClientRetriesElsewhere is M7-T10: during a rolling restart
+// an in-flight call is ended with Unavailable, and the client's retry reaches
+// the replacement instance and succeeds.
+func TestServerShutdownClientRetriesElsewhere(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	started := make(chan struct{})
+	draining := connect.NewServer()
+	draining.Register(shutdownMethod(testPingProcedure, started, func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}))
+	oldService, err := Mount(conn, draining)
+	if err != nil {
+		t.Fatalf("Mount draining: %v", err)
+	}
+	t.Cleanup(func() { _ = oldService.Shutdown(context.Background()) })
+
+	transport, err := NewTransport(conn)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	client := connect.NewClient(transport)
+
+	// Only the draining instance is subscribed, so this call is guaranteed to
+	// land on it.
+	var inFlight wrapperspb.StringValue
+	callErr := make(chan error, 1)
+	go func() {
+		callErr <- client.CallUnary(
+			context.Background(),
+			testSpec(),
+			&wrapperspb.StringValue{Value: "in flight"},
+			&inFlight,
+		)
+	}()
+	awaitClosed(t, started, "the draining handler to receive its request")
+
+	// The replacement joins the same queue group before the old instance
+	// leaves, so the subject is never without a subscriber.
+	replacement := connect.NewServer()
+	replacement.Register(echoMethod(testPingProcedure, "pong:"))
+	newService, err := Mount(conn, replacement)
+	if err != nil {
+		t.Fatalf("Mount replacement: %v", err)
+	}
+	t.Cleanup(func() { _ = newService.Shutdown(context.Background()) })
+
+	if err := oldService.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	select {
+	case err := <-callErr:
+		natstest.RequireCode(t, err, connect.CodeUnavailable)
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight call did not fail after its instance shut down")
+	}
+
+	// The retry uses the same Transport and reaches the replacement.
+	var retry wrapperspb.StringValue
+	if err := client.CallUnary(
+		context.Background(),
+		testSpec(),
+		&wrapperspb.StringValue{Value: "retry"},
+		&retry,
+	); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if got, want := retry.Value, "pong:retry"; got != want {
+		t.Fatalf("retry response = %q, want %q", got, want)
+	}
+}
+
 // TestServerShutdownIdleIgnoresExpiredContext checks that completion wins over
 // an expired context: with no calls to drain, Shutdown succeeds even when its
 // context is already canceled.
