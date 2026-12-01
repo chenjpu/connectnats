@@ -76,6 +76,9 @@ type Service struct {
 	// written by dispatchUnaryV3 and read by dispatchCancel, both on NATS
 	// callback goroutines, so a sync.Map keeps the broadcast path lock-free.
 	cancelRoutes sync.Map
+	// unaryLive counts version 3 unary calls. It is guarded by mu because
+	// Shutdown waits for it; cancelRoutes has no length.
+	unaryLive int
 
 	mu      sync.Mutex
 	streams map[*serverStream]struct{}
@@ -359,10 +362,14 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	if first {
 		subs := s.takeSubscriptions()
 		streams := s.snapshotStreams()
+		calls := s.snapshotUnaryCalls()
 		for _, stream := range streams {
 			stream.abortWith(errorf(connect.CodeUnavailable, "server is shutting down"))
 		}
-		if len(subs) > 0 || len(streams) > 0 {
+		for _, call := range calls {
+			call.abortWith(errorf(connect.CodeUnavailable, "server is shutting down"))
+		}
+		if len(subs) > 0 || len(streams) > 0 || len(calls) > 0 {
 			s.flushShutdown(ctx)
 		}
 	}
@@ -390,7 +397,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 // closeDrainedLocked closes drained once Shutdown has started and no calls
 // remain, waking every Shutdown caller. The caller must hold mu.
 func (s *Service) closeDrainedLocked() {
-	if s.closed && len(s.streams) == 0 {
+	if s.closed && len(s.streams) == 0 && s.unaryLive == 0 {
 		s.drainedOnce.Do(func() { close(s.drained) })
 	}
 }

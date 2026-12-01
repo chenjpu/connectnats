@@ -451,3 +451,11 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P10-D | 把 §13.1 的 subject 约束落到实现层：v3 的 `Mount` 拒绝 `_cancel/<子路径>` 形态（`reservedCancelMethod`），v2 不受影响；`_cancel` 本身仍合法。proto 层挡不住（`protoc` 接受首下划线标识符，`buf lint` 只是 lint），故校验放在 `Mount` | 已完成 |
 
 `v0.2.0` tag 与 Release 仍整体暂缓，依赖 CI 与集群验收；版本 3 在 v1.0.0 前不进入正式版本号。
+
+### 19.1 v3 原型缺陷修正（2026-12-02）
+
+原型验收后发现三处与 v2 语义不对称的缺陷，均不影响线格式，单独修正。
+
+| 任务 ID | 内容 | 状态 |
+|---|---|---|
+| V2-P11-A | `Shutdown` 与排空纳入 v3 一元调用：为每个在途调用发布 `Unavailable` 作为唯一响应、取消 handler ctx、等 handler 退出后才返回；登记与 `closed` 同锁，避免排空开始后仍启动 handler | 已完成 |

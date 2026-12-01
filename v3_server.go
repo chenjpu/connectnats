@@ -94,6 +94,7 @@ type serverUnaryCall struct {
 	request      *streamMessage
 	received     bool
 	sent         bool
+	aborted      bool
 	peerCanceled bool
 	err          error
 	publishedErr *connect.Error
@@ -242,9 +243,10 @@ func (c *serverUnaryCall) callServer() (err error) {
 func (c *serverUnaryCall) finish(handlerErr error) {
 	c.mu.Lock()
 	alreadySent := c.sent
+	aborted := c.aborted
 	peerCanceled := c.peerCanceled
 	c.mu.Unlock()
-	if alreadySent || peerCanceled {
+	if alreadySent || aborted || peerCanceled {
 		return
 	}
 	final := scrubHandlerError(handlerErr)
@@ -274,7 +276,7 @@ func (c *serverUnaryCall) Receive(msg any) error {
 		c.mu.Unlock()
 		return io.EOF
 	}
-	if c.peerCanceled {
+	if c.aborted || c.peerCanceled {
 		err := c.err
 		c.mu.Unlock()
 		return err
@@ -308,6 +310,10 @@ func (c *serverUnaryCall) SendHeaders() error { return nil }
 func (c *serverUnaryCall) Send(msg any) error {
 	c.mu.Lock()
 	if c.sent {
+		c.mu.Unlock()
+		return io.EOF
+	}
+	if c.aborted {
 		c.mu.Unlock()
 		return io.EOF
 	}
@@ -371,7 +377,7 @@ func (c *serverUnaryCall) writeTrailers(header map[string][]string) error {
 // the call has a route, so the broadcast is harmless on the others.
 func (c *serverUnaryCall) cancelFromPeer() {
 	c.mu.Lock()
-	if !c.sent {
+	if !c.sent && !c.aborted {
 		c.peerCanceled = true
 		c.err = context.Canceled
 		c.cancel()
@@ -379,15 +385,74 @@ func (c *serverUnaryCall) cancelFromPeer() {
 	c.mu.Unlock()
 }
 
+// abortWith terminates the call from the server side, as Shutdown does: the
+// client receives the status as its single response, the handler's context is
+// canceled, and a later Send reports io.EOF instead of publishing.
+func (c *serverUnaryCall) abortWith(err *connect.Error) {
+	c.mu.Lock()
+	if c.sent || c.aborted {
+		c.mu.Unlock()
+		return
+	}
+	c.aborted = true
+	c.err = err
+	c.publishedErr = err
+	c.cancel()
+	c.mu.Unlock()
+
+	header := map[string][]string{}
+	setHeader(header, headerErrorCode, err.Code().String())
+	if message := err.Message(); message != "" {
+		setHeader(header, headerErrorMessage, message)
+	}
+	_ = c.conn.PublishMsg(&nats.Msg{Subject: c.respInbox, Header: nats.Header(header)})
+}
+
 // cleanup unregisters the call, cancels the handler context, and releases the
 // concurrency slot exactly once.
 func (c *serverUnaryCall) cleanup() {
 	c.cleanupOnce.Do(func() {
-		c.service.cancelRoutes.Delete(c.streamID)
+		c.service.unregisterUnary(c.streamID)
 		c.cancel()
 		c.service.release()
 		c.opts.streamEnded(c.metricsEndInfo(), c.outcome())
 	})
+}
+
+// registerUnary adds a version 3 call to the cancel map and to the live count
+// Shutdown waits on. It reports false when the service is already closed, so a
+// dispatch that raced Shutdown cannot start a handler after drain began.
+func (s *Service) registerUnary(call *serverUnaryCall) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.cancelRoutes.Store(call.streamID, call)
+	s.unaryLive++
+	return true
+}
+
+// unregisterUnary removes the call and wakes Shutdown when it was the last one.
+func (s *Service) unregisterUnary(streamID string) {
+	s.cancelRoutes.Delete(streamID)
+	s.mu.Lock()
+	s.unaryLive--
+	s.closeDrainedLocked()
+	s.mu.Unlock()
+}
+
+// snapshotUnaryCalls returns the version 3 calls that were live when Shutdown
+// began. No call can register after closed is set, so the snapshot is complete.
+func (s *Service) snapshotUnaryCalls() []*serverUnaryCall {
+	var calls []*serverUnaryCall
+	s.cancelRoutes.Range(func(_, value any) bool {
+		if call, ok := value.(*serverUnaryCall); ok {
+			calls = append(calls, call)
+		}
+		return true
+	})
+	return calls
 }
 
 // dispatchUnaryV3 handles one version 3 single-message unary request. It runs
@@ -434,7 +499,11 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 		s.rejectUnary(msg.Reply, err)
 		return
 	}
-	s.cancelRoutes.Store(call.streamID, call)
+	if !s.registerUnary(call) {
+		s.release()
+		s.rejectUnary(msg.Reply, errorf(connect.CodeUnavailable, "server is not accepting calls"))
+		return
+	}
 	s.opts.streamStarted(call.metricsInfo())
 	go call.run()
 }

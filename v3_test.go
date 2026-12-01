@@ -503,3 +503,54 @@ func TestMountReservesTheCancelSubtree(t *testing.T) {
 		})
 	}
 }
+
+// TestShutdownAbortsUnaryV3Calls is the version 3 half of M7-T1: a version 3
+// call has a single response, so Shutdown publishes the status there instead of
+// an end frame, cancels the handler, and still waits for it to exit. Before the
+// calls were tracked, Shutdown returned while the handler was still running and
+// a client with no deadline waited forever.
+func TestShutdownAbortsUnaryV3Calls(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	const releaseDelay = 100 * time.Millisecond
+	started := make(chan struct{})
+	exited := make(chan struct{})
+	server := connect.NewServer()
+	server.Register(shutdownMethod(testPingProcedure, started, func(ctx context.Context) error {
+		<-ctx.Done()
+		time.Sleep(releaseDelay)
+		close(exited)
+		return ctx.Err()
+	}))
+	service, err := Mount(conn, server, WithProtocolVersion3())
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	transport, err := NewTransport(conn, WithProtocolVersion3())
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	client := connect.NewClient(transport)
+
+	// No deadline: only the status Shutdown publishes can end this call.
+	errCh := make(chan error, 1)
+	go func() {
+		var res wrapperspb.StringValue
+		errCh <- client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res)
+	}()
+	awaitClosed(t, started, "the handler to receive its request")
+
+	start := time.Now()
+	if err := service.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < releaseDelay/2 {
+		t.Fatalf("Shutdown returned after %v, want it to wait for the handler", elapsed)
+	}
+	select {
+	case <-exited:
+	default:
+		t.Fatal("Shutdown returned before the handler exited")
+	}
+	natstest.RequireCode(t, <-errCh, connect.CodeUnavailable)
+}
