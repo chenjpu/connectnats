@@ -1,0 +1,153 @@
+// Copyright 2026 The Connect Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connectnats
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nuid"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+)
+
+// clusterURLs2 returns the two seed URLs needed for a cross-node test, or
+// skips. A single-node deployment cannot exercise route interest propagation.
+func clusterURLs2(t *testing.T) (string, string) {
+	t.Helper()
+	urls := clusterURLs(t)
+	if len(urls) < 2 {
+		t.Skipf("%s needs at least two URLs for a cross-node test", clusterURLEnv)
+	}
+	return urls[0], urls[1]
+}
+
+// TestClusterPoolCrossNodeUnary is the Q5b acceptance gate for a real cluster:
+// 5000 unary calls across two nodes must all complete, so no ready frame is
+// lost to the queue-group/route interest wake-up.
+func TestClusterPoolCrossNodeUnary(t *testing.T) {
+	serverURL, clientURL := clusterURLs2(t)
+	pair := newClusterPair(t, clientURL, serverURL, "pool-cross-node-unary")
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	var res wrapperspb.StringValue
+	const calls = 5000
+	for i := 0; i < calls; i++ {
+		if err := pair.client.CallUnary(ctx, pair.spec(),
+			&wrapperspb.StringValue{Value: "hi"}, &res); err != nil {
+			t.Fatalf("call %d of %d across nodes: %v", i+1, calls, err)
+		}
+	}
+	if res.Value != "pong:hi" {
+		t.Fatalf("response = %q, want %q", res.Value, "pong:hi")
+	}
+}
+
+// newClusterBlockingPair mounts a unary service whose handler reports that it
+// started and then waits for release. It lets a test hold many calls in flight
+// long enough to count subscriptions at the service instance.
+func newClusterBlockingPair(
+	t *testing.T,
+	clientURL, serverURL string,
+	started chan<- struct{},
+	release <-chan struct{},
+) (*connect.Client, *nats.Conn, connect.Spec) {
+	t.Helper()
+	clientConn := clusterDial(t, clientURL, "client-pool-footprint")
+	serverConn := clusterDial(t, serverURL, "server-pool-footprint")
+
+	prefix := "bench.q5b." + strings.ToLower(nuid.Next()[:10])
+	procedure := "/bench.q5b.v1.PingService/Ping"
+	spec := connect.Spec{Procedure: procedure, StreamType: connect.StreamTypeUnary}
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: spec,
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			started <- struct{}{}
+			select {
+			case <-release:
+				return stream.Send(&wrapperspb.StringValue{Value: "pong:" + req.Value})
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	})
+	service, err := Mount(serverConn, server, WithSubjectPrefix(prefix))
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = service.Shutdown(context.Background())
+	})
+	transport, err := NewTransport(clientConn, WithSubjectPrefix(prefix))
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+	return connect.NewClient(transport), serverConn, spec
+}
+
+// TestClusterPoolFootprintAcrossNodes pins the other half of the Q5b gate:
+// hundreds of in-flight cross-node calls add no subscription on the service
+// instance. The unpooled server would need one reqInbox subscription per call
+// and would hit max_subscriptions long before this count.
+func TestClusterPoolFootprintAcrossNodes(t *testing.T) {
+	serverURL, clientURL := clusterURLs2(t)
+	const calls = 512
+	started := make(chan struct{}, calls)
+	release := make(chan struct{})
+	client, serverConn, spec := newClusterBlockingPair(t, clientURL, serverURL, started, release)
+
+	baseline := serverConn.NumSubscriptions()
+	errs := make(chan error, calls)
+	var wg sync.WaitGroup
+	for i := 0; i < calls; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var res wrapperspb.StringValue
+			errs <- client.CallUnary(context.Background(), spec,
+				&wrapperspb.StringValue{Value: "hi"}, &res)
+		}()
+	}
+	for i := 0; i < calls; i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Minute):
+			t.Fatalf("only %d of %d handlers started", i, calls)
+		}
+	}
+	if got := serverConn.NumSubscriptions(); got != baseline {
+		t.Fatalf("subscriptions with %d calls in flight = %d, want %d",
+			calls, got, baseline)
+	}
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("CallUnary: %v", err)
+		}
+	}
+}

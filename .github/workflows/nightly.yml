@@ -1,0 +1,36 @@
+name: nightly
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # The cluster tests skip themselves when the secrets are absent, so a
+      # fork or an unconfigured deployment still produces a green, informative
+      # run instead of a failure.
+      - name: Cross-node acceptance
+        run: go test -count=1 -timeout=60m ./...
+        env:
+          CONNECTNATS_CLUSTER_URL: ${{ secrets.CONNECTNATS_CLUSTER_URL }}
+          CONNECTNATS_CLUSTER_USER: ${{ secrets.CONNECTNATS_CLUSTER_USER }}
+          CONNECTNATS_CLUSTER_PASS: ${{ secrets.CONNECTNATS_CLUSTER_PASS }}
+
+      - name: Cluster benchmarks
+        run: go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
+        env:
+          CONNECTNATS_CLUSTER_URL: ${{ secrets.CONNECTNATS_CLUSTER_URL }}
+          CONNECTNATS_CLUSTER_USER: ${{ secrets.CONNECTNATS_CLUSTER_USER }}
+          CONNECTNATS_CLUSTER_PASS: ${{ secrets.CONNECTNATS_CLUSTER_PASS }}
