@@ -78,6 +78,8 @@ WithMetrics(Metrics{})  // 零值 = 不回调
 
 [`example_test.go`](example_test.go) 中的 `ExampleNewTransport`、`ExampleMount` 与 `ExampleWithMetrics` 展示客户端、服务端与指标接线，`go test` 会编译它们（示例假定 `nats.DefaultURL` 上有可用的 NATS）。
 
+需要一个可直接运行、覆盖四种 RPC 形状的端到端示例（含 `.proto`、生成代码与 `server`/`client` 两个命令）时，见 [`example/`](example/README.md)。
+
 ## 仓库结构
 
 ```
@@ -119,6 +121,7 @@ connectnats-go/
 ├── metrics_test.go     # WithMetrics 的起止配对、终止码与 credit 阻塞
 ├── conformance_test.go # 与 connectinprocess 对跑的行为一致性用例
 ├── example_test.go     # NewTransport / Mount / WithMetrics 的可编译示例
+├── example/            # 可运行示例：.proto + server/client 两个命令（见 example/README.md）
 ├── transport_bench_test.go # 发布基线：unary、bidi ping-pong、服务端流吞吐
 ├── cluster_test.go     # 双实例 queue group：unary 分摊、bidi 粘性
 ├── compression_test.go # 编码协商、控制帧明文与 compressMinBytes 两侧阈值

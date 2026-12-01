@@ -425,5 +425,6 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P1-3 | 指标补齐（pending、open latency、dropped、protocol errors） | 已完成 |
 | V2-P1-4 | 故障注入（分区/leaf/滚动升级）与夜间长稳 | 待开始 |
 | V2-P1-5 | 协议版本兼容矩阵与新旧互通测试 | 待开始 |
+| V2-EX-1 | 可运行示例（参考 connect-go 的 `internal/example`）：`.proto` + 生成代码 + `server`/`client` 命令 + 进程内 NATS 测试 | 已完成 |
 
 门禁：每个任务单独提交、diff ≤ 600 行、提交标题含任务 ID；协议/流控/生命周期改动先补测试；性能相关改动必须附前后基准。
