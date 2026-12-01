@@ -20,9 +20,10 @@
 - `WithStreamMaxBytes`：接收缓冲的本地上界，客户端与服务端都生效；按压缩后的线上字节计数，不含 header。
 - `StreamMetrics.PendingMessages`/`PendingBytes`：流结束时仍未被应用消费的消息数与 payload 字节数，在 `StreamEnded` 回调中报告。
 - 指标补齐到十项（活跃流与流时长由 Started/Ended 推导）：新增 `StreamMetrics.StartedAt`/`Duration`/`OpenLatency`/`SendWait` 时序字段与 `Metrics.StreamReady` 回调；新增 `DroppedMessages`（本流队列溢出）、`ProtocolErrors`（本地帧/header/状态违规，`DataLoss` 与业务错误不计）、`ReconnectFailure`（结束时连接仍在重连的 `Unavailable` 调用）与 `Subscriptions`。
-- `Transport.SubscriptionCount()` 与 `Service.SubscriptionCount()`：报告本侧订阅足迹（Transport 恒为 1；Service 为服务数 + 1），与并发无关，`Close`/`Shutdown` 后为 0。
+- `Transport.SubscriptionCount()` 与 `Service.SubscriptionCount()`：报告本侧订阅足迹（Transport 恒为 1；Service 为服务数 + 1，开启版本 3 时再为每个服务加一条取消订阅），与并发无关，`Close`/`Shutdown` 后为 0。
 - **可运行示例 `example/`**：参考 connect-go 的 `internal/example`，提供 `PingService` 的 `.proto`、生成代码、`server` 与 `client` 两个命令，覆盖一元、客户端流、服务端流与双向流；`go test ./example/...` 用进程内 NATS 跑通全部四种 RPC，不依赖外部进程。示例与库在同一 module 内，因此常规构建与测试门禁会持续覆盖它。
 - **故障注入与夜间长稳**：`fault_test.go` 覆盖「服务端在 `ready` 前消失」与「业务提交后实例失联」，两者都只能以 `Unavailable` 结束；`soak_test.go` 由 `CONNECTNATS_SOAK_DURATION` 开启，`nightly.yml` 新增独立 soak job（默认 1 小时、带 `-race`）。长稳在截止前停止发新调用，因此任何错误都判失败，并在运行中比对堆与 goroutine 增长。route/leaf 拓扑测试暂缓（2026-12-02 裁决，环境不具备）。
+- **协议版本 3 的单消息一元（原型，默认关闭）**：`WithProtocolVersion3` 去掉一元调用的 `open`/`ready` 握手与每调用 `reqInbox`，happy path 从 5 条消息、2 个 RTT 降到 2 条消息、1 个 RTT；取消改为服务级 `<prefix>.<service>._cancel.<streamID>`，每个服务一条常数订阅（不参与 queue group）、无 ack。仅覆盖一元，流式仍走版本 2 帧；与版本 2 的一元硬切不互通（双向 `Unimplemented`，无协商、无双解析），开启需两端同时设置。本机 loopback 双连接实测：每调用 2.00 对 5.00 条消息，饱和吞吐 2.0–2.3×，顺序延迟 1.18–1.30×——本机数字，不是跨机器承诺。
 
 ### 升级说明（v0.1 → v0.2，破坏性）
 
@@ -31,6 +32,7 @@
 - 服务端每个 `Service` 只保留一条 `<inboxPrefix>.<instanceToken>.*.req` 订阅；请按此调整 NATS ACL 与 `max_subscriptions` 预期，订阅足迹不再随并发增长。
 - 默认值：`WithReadMaxBytes` 为 4 MiB；`WithStreamMaxBytes` 默认关闭（`WithWindow(0)` 时必须显式设置）；`WithMaxConcurrentCalls(0)` 表示不限。
 - 新增 `Transport.Close` / `Transport.Shutdown`；不会关闭调用方持有的 `*nats.Conn`。
+- 版本 3 是可选原型，默认仍是版本 2；开启后一元调用与版本 2 不互通（混用得到 `Unimplemented`），流式调用仍互通。开启时调用方需要 `publish: <prefix>.<service>._cancel.>` 权限，且方法名不得以 `_cancel/` 开头。
 - 完整发布门禁与回滚步骤见 [`docs/v0.2-release-checklist.md`](docs/v0.2-release-checklist.md)。按 2026-12-02 裁决，CI/nightly 与发版动作搁置，`v0.2.0` 尚未打 tag；route/leaf 拓扑与网络分区未验证。
 
 ## [v0.1.0] - 2026-11-30

@@ -828,7 +828,7 @@ type StreamMetrics struct {
     Procedure     string
     StreamType    connect.StreamType
     Server        bool // true = Service 侧，false = Transport 侧
-    Subscriptions int  // 本侧当前订阅数：Transport 恒为 1，Service 为服务数 + 1
+    Subscriptions int  // 本侧当前订阅数：Transport 恒为 1，Service 为服务数 + 1（v3 时每服务再加一条取消订阅）
     // StreamStarted 只带 StartedAt；StreamEnded 补齐其余时间字段
     StartedAt   time.Time
     Duration    time.Duration

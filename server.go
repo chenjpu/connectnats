@@ -330,9 +330,10 @@ func (s *Service) closePool(err *connect.Error) {
 }
 
 // SubscriptionCount returns the number of NATS subscriptions this service
-// owns: one request-inbox pool plus one per registered service, and zero after
-// Shutdown. The connection may carry subscriptions created by other users;
-// only the ones Mount created are counted.
+// owns: one request-inbox pool plus one per registered service, plus one more
+// per service when WithProtocolVersion3 added its cancellation subtree. It is
+// zero after Shutdown. The connection may carry subscriptions created by other
+// users; only the ones Mount created are counted.
 func (s *Service) SubscriptionCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

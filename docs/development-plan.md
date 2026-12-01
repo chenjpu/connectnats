@@ -463,3 +463,4 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P11-C | v3 的拒绝状态发布前校验回复地址（`validateInbox`），非法地址丢弃并记 `msgDroppedStatus`；与 v2 的 `reject` 对齐，避免服务端向任意 subject 发布 | 已完成 |
 | V2-P11-D | 记录取消的可信边界：v3 的 `streamID` 来自请求 `Reply`（v2 的 `routeToken` 只在私有的 `ready` 里），取消不绑定调用者，`dispatchCancel` 不校验服务 token 故跨服务可达；有效边界只有 NATS 账号/ACL，另记录「调用者段 + ACL」这一未实现的将来选项与待确认项 | 已完成 |
 | V2-P11-D1 | 记录取消信任边界的部署前提（一个应用一套账号、不同应用隔离；调用方 subscribe 仅限自己的 inbox），据此把冒名取消从「需账号隔离才成立」降级为「前提成立时不可达」；残余风险为同应用内被攻陷的客户端与凭据泄露，只剩「网关是否限流 `_cancel.>`」待确认 | 已完成 |
+| V2-P11-E | 把版本 3 的定位写进 v0.2.0 的发布面：README 增加「协议版本 3（原型）」小节与 `WithProtocolVersion3` 选项、状态块注明；CHANGELOG 记入 `[Unreleased]` 新增与升级说明；发布清单增加「Release notes 声明 v3 定位」条目。口径为原型、默认关闭、仅一元、与 v2 一元硬切不互通，性能数字标注 loopback | 已完成 |

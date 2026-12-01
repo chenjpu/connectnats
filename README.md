@@ -6,6 +6,8 @@
 >
 > 已完成 M0–M8 与 v0.2 收敛：wire 层（帧、header/元数据、subject、end-stream、压缩协商、序号/窗口/credit）、服务端与客户端传输、一元/服务端流/客户端流/双向流、流控与保活、运维与安全（`Shutdown`、`Close`、并发上限、size 与 header 预算、subject 防注入、`ServerInfo`/`ClientInfo`、日志与指标）、客户端响应池与服务端请求池（订阅足迹与并发无关）、与 `connectinprocess` 的契约测试，以及发布基准。发布门禁见 [`docs/v0.2-release-checklist.md`](docs/v0.2-release-checklist.md)。
 >
+> **v0.3 原型已在树内**：版本 3 的单消息一元（`WithProtocolVersion3`）默认关闭，只改一元调用，流式仍是版本 2 帧；与版本 2 的一元硬切不互通，开启需两端同时设置。见下文「协议版本 3（原型）」与 [`docs/protocol.md`](docs/protocol.md) §13.1。
+>
 > **2026-12-02 裁决**：CI/nightly 与发版动作搁置（仓库无 remote，`-race` 本地不可用）。当前门禁以本地 `gofmt`/`go vet`/`go test`/`golangci-lint` 为准；`v0.2.0` 尚未打 tag。route/leaf 拓扑与网络分区未验证。
 
 ## 为什么
@@ -31,6 +33,29 @@ connect-go v2 已经把 handler 与传输分离：
 - **诚实的语义**：core NATS 是 at-most-once，序号缺口会映射为 `DataLoss`，不做静默重试。
 
 完整设计见 [docs/design.md](docs/design.md)，线协议规范见 [docs/protocol.md](docs/protocol.md)。
+
+## 协议版本 3（原型，默认关闭）
+
+`WithProtocolVersion3` 把一元调用改成「一条请求、一条响应」：没有 `open`/`ready`，也没有每调用的 `reqInbox`，happy path 从 5 条消息、2 个 RTT 降到 2 条消息、1 个 RTT。取消不再走 `cancel` 帧，而是服务级 subject `<prefix>.<service>._cancel.<streamID>`：客户端从自己的响应 inbox 派生 key，服务端每个服务一条常数订阅（不参与 queue group，未持有该调用的副本只做一次 map 查表后丢弃）。
+
+定位与限制：
+
+- **仅一元**。流式调用完全按版本 2 的帧形态执行，即使两端都开启该选项。
+- **默认关闭**。不设置时行为与 v0.2 一致；开启需客户端与服务端同时设置。
+- **硬切，不互通**。v3 服务端对 v2 的一元请求回 `Unimplemented`，v2 服务端对 v3 的一元请求同样；不做双解析、不做能力协商、不提供灰度互通模式。
+- **取消不绑定调用者身份**。有效边界是 NATS 账号与 ACL（一个应用一套账号，调用方 `subscribe` 仅限自己的 inbox），细节与残余风险见 [`docs/decisions.md`](docs/decisions.md)「Q3 补充：取消的可信边界」。
+- **运维前提**。调用方需有 `publish: <prefix>.<service>._cancel.>` 权限；方法名不得以 `_cancel/` 开头（v3 的 `Mount` 以 `InvalidArgument` 拒绝），名字恰好是 `_cancel` 仍合法。
+- **未验证**。route/leaf 拓扑、网络分区与跨机器 RTT 均未测；版本 3 不是 v0.2.0 的发布承诺。
+
+本机 loopback、外部 `nats-server`、双连接下的一元对比（来源 [`docs/decisions.md`](docs/decisions.md)「Q3 实测结论」）：
+
+| | v2 | v3 |
+|---|---|---|
+| 每调用消息数 | 5.00 | 2.00 |
+| 顺序延迟 | ≈126µs | ≈96µs |
+| 饱和吞吐（96–384 goroutine） | 基准 | 2.0–2.3× |
+
+以上是本机 CPU/loopback 成本，不是跨机器、跨网络或跨版本的性能承诺。
 
 ## API
 
@@ -76,6 +101,7 @@ WithMaxConcurrentCalls(1024) // 服务端与客户端通用；0 = 不限
 WithSendStallTimeout(0) // 0 = 关闭
 WithLogger(nil)         // nil = 不输出日志
 WithMetrics(Metrics{})  // 零值 = 不回调
+WithProtocolVersion3()  // 一元走 v3 单消息；流式仍为 v2 帧；默认关闭
 ```
 
 [`example_test.go`](example_test.go) 中的 `ExampleNewTransport`、`ExampleMount` 与 `ExampleWithMetrics` 展示客户端、服务端与指标接线，`go test` 会编译它们（示例假定 `nats.DefaultURL` 上有可用的 NATS）。
