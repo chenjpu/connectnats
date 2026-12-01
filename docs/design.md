@@ -1065,6 +1065,6 @@ func WithMetrics(Metrics) Option
 | Q5a | 客户端是否对响应收件箱做多路复用（每 `Transport` 一条通配订阅） | 已关闭：v0.2 已实现（ADR-028）。实测收益 ≈ 每次调用省 1 RTT：本机 11–33µs，真实集群（RTT 0.25ms）0.40ms、占顺序一元 17–19%，见 decisions.md「Q5a 收益实测」 |
 | Q5b | 服务端是否对请求收件箱做多路复用（每服务一条通配订阅） | 已关闭：v0.2 已实现（ADR-029），随协议 v2 硬切；订阅足迹与并发无关 |
 | Q6 | 是否内置 unary 重试拦截器（仅当 `IdempotencyLevel` 允许） | 已关闭：不做；重试留在用户侧 |
-| Q7 | 是否引入 `Connect-Retryable` header（仅未派发时置位） | 待决 |
+| Q7 | 是否引入 `Connect-Retryable` header（仅未派发时置位） | 搁置（2026-12-02）：暂不引入，不排进 v0.2/v0.3 计划（decisions.md「v0.2 范围裁决」） |
 
 已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-029。
