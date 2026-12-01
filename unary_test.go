@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -30,7 +31,7 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-func TestUnaryV3RoundTrip(t *testing.T) {
+func TestUnaryRoundTrip(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
@@ -46,7 +47,7 @@ func TestUnaryV3RoundTrip(t *testing.T) {
 	}
 }
 
-func TestUnaryV3MethodError(t *testing.T) {
+func TestUnaryMethodError(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	server.Register(connect.Method{
@@ -63,7 +64,7 @@ func TestUnaryV3MethodError(t *testing.T) {
 	natstest.RequireCode(t, err, connect.CodeNotFound)
 }
 
-func TestUnaryV3MetadataAndTrailer(t *testing.T) {
+func TestUnaryMetadataAndTrailer(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	server.Register(connect.Method{
@@ -100,7 +101,7 @@ func TestUnaryV3MetadataAndTrailer(t *testing.T) {
 	}
 }
 
-func TestUnaryV3Compressed(t *testing.T) {
+func TestUnaryCompressed(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
@@ -117,7 +118,7 @@ func TestUnaryV3Compressed(t *testing.T) {
 	}
 }
 
-func TestUnaryV3NoResponders(t *testing.T) {
+func TestUnaryNoResponders(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
 	transport, err := NewTransport(conn)
@@ -131,7 +132,7 @@ func TestUnaryV3NoResponders(t *testing.T) {
 	natstest.RequireCode(t, err, connect.CodeUnavailable)
 }
 
-func TestUnaryV3ClientCancel(t *testing.T) {
+func TestUnaryClientCancel(t *testing.T) {
 	t.Parallel()
 	handlerStarted := make(chan struct{})
 	handlerDone := make(chan error, 1)
@@ -176,11 +177,11 @@ func TestUnaryV3ClientCancel(t *testing.T) {
 	}
 }
 
-// TestUnaryV3CancelReachesTheReplicaThatHoldsTheCall checks the D′ claim: the
+// TestUnaryCancelReachesTheReplicaThatHoldsTheCall checks the D′ claim: the
 // request is queue-delivered to one replica, but the cancellation is a plain
 // subscription, so every replica sees it. Only the holder has a route and acts,
 // and the handler that is actually running observes the cancellation.
-func TestUnaryV3CancelReachesTheReplicaThatHoldsTheCall(t *testing.T) {
+func TestUnaryCancelReachesTheReplicaThatHoldsTheCall(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
 	handlerStarted := make(chan struct{}, 1)
@@ -246,9 +247,9 @@ func TestUnaryV3CancelReachesTheReplicaThatHoldsTheCall(t *testing.T) {
 	}
 }
 
-// TestUnaryV3ReportsMetrics checks that both sides report a version 3 call, so
-// enabling the option does not leave a hole in the Metrics stream lifecycle.
-func TestUnaryV3ReportsMetrics(t *testing.T) {
+// TestUnaryReportsMetrics checks that both sides report a single-message unary
+// call, so the transport does not leave a hole in the Metrics lifecycle.
+func TestUnaryReportsMetrics(t *testing.T) {
 	t.Parallel()
 	type event struct {
 		info   StreamMetrics
@@ -392,12 +393,12 @@ func TestMountReservesTheCancelSubtree(t *testing.T) {
 	}
 }
 
-// TestShutdownAbortsUnaryV3Calls is the version 3 half of M7-T1: a version 3
+// TestShutdownAbortsUnaryCalls is the single-message half of M7-T1: such a
 // call has a single response, so Shutdown publishes the status there instead of
 // an end frame, cancels the handler, and still waits for it to exit. Before the
 // calls were tracked, Shutdown returned while the handler was still running and
 // a client with no deadline waited forever.
-func TestShutdownAbortsUnaryV3Calls(t *testing.T) {
+func TestShutdownAbortsUnaryCalls(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
 	const releaseDelay = 100 * time.Millisecond
@@ -459,12 +460,12 @@ func countedMethod(procedure string, runs *atomic.Int64) connect.Method {
 	}
 }
 
-// TestUnaryV3NestedServiceNamesExecuteOnce pins the ownership check. When one
+// TestUnaryNestedServiceNamesExecuteOnce pins the ownership check. When one
 // mounted service name is a prefix of another, a call to the longer one also
 // matches the shorter subscription; without the check both subscriptions ran
 // the handler, so every side effect happened twice while the client saw one
 // success. Version 2 rejects the same case with errServiceMismatch.
-func TestUnaryV3NestedServiceNamesExecuteOnce(t *testing.T) {
+func TestUnaryNestedServiceNamesExecuteOnce(t *testing.T) {
 	t.Parallel()
 	var outerRuns, innerRuns atomic.Int64
 	server := connect.NewServer()
@@ -501,9 +502,9 @@ func TestUnaryV3NestedServiceNamesExecuteOnce(t *testing.T) {
 }
 
 // TestRejectUnaryDropsInvalidReply pins the trust boundary on the status reply:
-// a version 3 request for an unknown procedure must not turn the server into a
-// publisher into an arbitrary subject chosen by the peer. A well-formed client
-// inbox still receives the status, so the drop does not hide real errors.
+// a single-message request for an unknown procedure must not turn the server
+// into a publisher into an arbitrary subject chosen by the peer. A well-formed
+// client inbox still receives the status, so the drop does not hide real errors.
 func TestRejectUnaryDropsInvalidReply(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
@@ -535,7 +536,7 @@ func TestRejectUnaryDropsInvalidReply(t *testing.T) {
 	}
 
 	header := nats.Header{
-		headerProtocolVersion: {"3"}, // protocolVersion3
+		headerProtocolVersion: {strconv.Itoa(protocolVersion)},
 		headerProcedure:       {"/acme.ping.v1.PingService/Missing"},
 		headerCodec:           {"proto"},
 	}
@@ -562,10 +563,10 @@ func TestRejectUnaryDropsInvalidReply(t *testing.T) {
 	}
 }
 
-// TestUnaryV3KeepsErrorDetails pins the error payload: the code and message
+// TestUnaryKeepsErrorDetails pins the error payload: the code and message
 // travel as headers, and the body carries the end-stream object so details are
 // not dropped by the single-message form.
-func TestUnaryV3KeepsErrorDetails(t *testing.T) {
+func TestUnaryKeepsErrorDetails(t *testing.T) {
 	t.Parallel()
 	detail, err := proto.Marshal(&wrapperspb.StringValue{Value: "why"})
 	if err != nil {
@@ -608,9 +609,9 @@ func TestUnaryV3KeepsErrorDetails(t *testing.T) {
 	}
 }
 
-// TestUnaryV3ResponseEndsTheStream checks that the single response is followed
+// TestUnaryResponseEndsTheStream checks that the single response is followed
 // by io.EOF, which is what CallUnary and a second Receive expect.
-func TestUnaryV3ResponseEndsTheStream(t *testing.T) {
+func TestUnaryResponseEndsTheStream(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
@@ -639,9 +640,9 @@ func TestUnaryV3ResponseEndsTheStream(t *testing.T) {
 	}
 }
 
-// TestUnaryV3EnforcesStreamBudget checks that WithStreamMaxBytes applies to the
+// TestUnaryEnforcesStreamBudget checks that WithStreamMaxBytes applies to the
 // single request message before the handler runs, as the frame dispatcher does.
-func TestUnaryV3EnforcesStreamBudget(t *testing.T) {
+func TestUnaryEnforcesStreamBudget(t *testing.T) {
 	t.Parallel()
 	ran := make(chan struct{}, 1)
 	server := connect.NewServer()
@@ -669,10 +670,10 @@ func TestUnaryV3EnforcesStreamBudget(t *testing.T) {
 	}
 }
 
-// TestUnaryV3HandlerWithoutResponse checks that a handler which returns without
+// TestUnaryHandlerWithoutResponse checks that a handler which returns without
 // sending is reported instead of looking like an empty success: a single-message
 // response cannot distinguish "no message" from a message with an empty body.
-func TestUnaryV3HandlerWithoutResponse(t *testing.T) {
+func TestUnaryHandlerWithoutResponse(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	server.Register(connect.Method{
@@ -690,10 +691,10 @@ func TestUnaryV3HandlerWithoutResponse(t *testing.T) {
 	natstest.RequireCode(t, err, connect.CodeInternal)
 }
 
-// TestUnaryV3RejectsInvalidRequests pins the request validation the frame path
+// TestUnaryRejectsInvalidRequests pins the request validation the frame path
 // applies to an open frame. The single-message form carries the same headers
 // minus the frame marker, so a bad request must fail with the same codes.
-func TestUnaryV3RejectsInvalidRequests(t *testing.T) {
+func TestUnaryRejectsInvalidRequests(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name   string
@@ -755,10 +756,10 @@ func TestUnaryV3RejectsInvalidRequests(t *testing.T) {
 	}
 }
 
-// TestUnaryV3UnknownProcedureReachesTheUnknownHandler checks the connect Server
+// TestUnaryUnknownProcedureReachesTheUnknownHandler checks the connect Server
 // contract: an unregistered procedure goes to SetUnknownHandler, which receives
 // its own bidi Spec, not a transport error.
-func TestUnaryV3UnknownProcedureReachesTheUnknownHandler(t *testing.T) {
+func TestUnaryUnknownProcedureReachesTheUnknownHandler(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	// The unknown method lives under a registered service, because Mount
@@ -797,10 +798,10 @@ func TestUnaryV3UnknownProcedureReachesTheUnknownHandler(t *testing.T) {
 	}
 }
 
-// TestUnaryV3NegotiatesResponseEncoding checks that the single-message path
+// TestUnaryNegotiatesResponseEncoding checks that the single-message path
 // honors Connect-Accept-Encoding: the client advertises gzip and the server
 // compresses the response even without WithSendCompression.
-func TestUnaryV3NegotiatesResponseEncoding(t *testing.T) {
+func TestUnaryNegotiatesResponseEncoding(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))

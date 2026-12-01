@@ -22,16 +22,11 @@ import (
 )
 
 const (
-	// protocolVersion3 is the single-message unary wire version. A version 3
-	// unary call has no open, ready, request inbox, or frame headers: one
-	// request message and one response message carry the whole call.
-	protocolVersion3 = 3
-
 	// headerErrorCode and headerErrorMessage carry the terminal status of a
-	// version 3 unary response. A successful response omits both.
+	// single-message unary response. A successful response omits both.
 	headerErrorCode    = "Connect-Error-Code"
 	headerErrorMessage = "Connect-Error-Message"
-	// headerTrailerPrefix marks trailer metadata of a version 3 unary
+	// headerTrailerPrefix marks trailer metadata of a single-message unary
 	// response.
 	headerTrailerPrefix = "Connect-Trailer-"
 )
@@ -69,8 +64,8 @@ func parseConnectCode(name string) connect.Code {
 }
 
 // singleHeaderValue returns the only value of key, or "" when the key is absent
-// or repeated. Version 3 optional headers use it where a repeated value can
-// only be ignored.
+// or repeated. Single-message optional headers use it where a repeated value
+// can only be ignored.
 func singleHeaderValue(headers map[string][]string, key string) string {
 	if values := headers[key]; len(values) == 1 {
 		return values[0]

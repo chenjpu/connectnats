@@ -385,11 +385,3 @@ func WithMetrics(metrics Metrics) Option {
 func WithSendStallTimeout(timeout time.Duration) Option {
 	return optionFunc(func(settings *options) { settings.sendStallTimeout = timeout })
 }
-
-// WithProtocolVersion3 is a no-op: unary calls already use the single-message
-// form, and streaming calls keep the frame form.
-//
-// Deprecated: it has no effect and will be removed before v1.0.0.
-func WithProtocolVersion3() Option {
-	return optionFunc(func(*options) {})
-}

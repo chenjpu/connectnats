@@ -184,9 +184,8 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		startedAt: startedAt,
 		streamID:  streamID,
 		subject:   subject,
-		// The request inbox is server-owned in version 2: it arrives in ready
-		// and is filled in by handleReady before any follow-up frame can be
-		// published.
+		// The request inbox is server-owned: it arrives in ready and is filled
+		// in by handleReady before any follow-up frame can be published.
 		reqInbox:       "",
 		respInbox:      t.poolPrefix + streamID + "." + inboxResponseSuffix,
 		codec:          t.opts.codec(t.opts.sendCodec),

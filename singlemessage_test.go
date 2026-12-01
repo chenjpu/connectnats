@@ -71,7 +71,7 @@ func newRawUnaryCall(t *testing.T, conn *nats.Conn, procedure string) *rawUnaryC
 // carry. Tests may add to it, or build their own and call publish directly.
 func (c *rawUnaryCall) headers() nats.Header {
 	header := nats.Header{}
-	setHeaderInt(header, headerProtocolVersion, protocolVersion3)
+	setHeaderInt(header, headerProtocolVersion, protocolVersion)
 	setHeader(header, headerProcedure, c.procedure)
 	setHeader(header, headerCodec, connect.CodecNameProto)
 	return header

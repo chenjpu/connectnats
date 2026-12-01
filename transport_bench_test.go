@@ -122,7 +122,12 @@ func benchServerStream(b *testing.B, window, count int) *connect.Client {
 	return connect.NewClient(transport)
 }
 
-// BenchmarkUnary is one complete unary RPC: open, subscriptions, response, end.
+// BenchmarkUnary is one complete unary RPC: one request message and one
+// response message, with no open/ready handshake and no request inbox. Both
+// sides share one connection here, which no deployment does, so use it for the
+// allocation profile; the External pair carries the latency and throughput
+// numbers. Timing in this shape varies enough between runs that a single sample
+// proves nothing.
 func BenchmarkUnary(b *testing.B) {
 	client := benchEcho(b)
 	spec := testSpec()
@@ -137,51 +142,10 @@ func BenchmarkUnary(b *testing.B) {
 	}
 }
 
-// BenchmarkUnaryParallel runs unary RPCs concurrently, so subscription churn
-// is exercised on the shared connection.
+// BenchmarkUnaryParallel runs unary RPCs concurrently. Each call publishes one
+// request, so the shared connection carries no per-call subscription churn.
 func BenchmarkUnaryParallel(b *testing.B) {
 	client := benchEcho(b)
-	spec := testSpec()
-	b.ReportAllocs()
-	b.SetParallelism(benchParallelism(b))
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		req := &wrapperspb.StringValue{Value: "ping"}
-		var res wrapperspb.StringValue
-		for pb.Next() {
-			if err := client.CallUnary(context.Background(), spec, req, &res); err != nil {
-				b.Error(err)
-				return
-			}
-		}
-	})
-}
-
-// BenchmarkUnaryV3 is the version 3 counterpart of BenchmarkUnary: one request
-// message, one response message, no open/ready handshake and no request inbox.
-// Both sides share one connection here, which no deployment does, so use it for
-// the allocation profile; the External pair carries the latency and throughput
-// numbers. Timing in this shape varies enough between runs that a single sample
-// proves nothing.
-func BenchmarkUnaryV3(b *testing.B) {
-	client := benchEcho(b, WithProtocolVersion3())
-	spec := testSpec()
-	req := &wrapperspb.StringValue{Value: "ping"}
-	var res wrapperspb.StringValue
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := client.CallUnary(context.Background(), spec, req, &res); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// BenchmarkUnaryV3Parallel is the version 3 counterpart of
-// BenchmarkUnaryParallel. The version 3 gain comes from removing the ready
-// barrier, so this is the shape where it should show up.
-func BenchmarkUnaryV3Parallel(b *testing.B) {
-	client := benchEcho(b, WithProtocolVersion3())
 	spec := testSpec()
 	b.ReportAllocs()
 	b.SetParallelism(benchParallelism(b))
@@ -508,52 +472,13 @@ func BenchmarkUnaryExternalParallel(b *testing.B) {
 	})
 }
 
-// BenchmarkUnaryV3External is the version 3 counterpart of
-// BenchmarkUnaryExternal on the same two-connection topology. Compare the two
-// directly: this pair is the deployment-shaped sequential number.
-func BenchmarkUnaryV3External(b *testing.B) {
-	client := benchExternalEcho(b, WithProtocolVersion3())
-	spec := testSpec()
-	req := &wrapperspb.StringValue{Value: "ping"}
-	var res wrapperspb.StringValue
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := client.CallUnary(context.Background(), spec, req, &res); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// BenchmarkUnaryV3ExternalParallel is the version 3 counterpart of
-// BenchmarkUnaryExternalParallel. With CONNECTNATS_BENCH_PARALLELISM it maps the
-// throughput curve that the version 3 decision is judged on.
-func BenchmarkUnaryV3ExternalParallel(b *testing.B) {
-	client := benchExternalEcho(b, WithProtocolVersion3())
-	spec := testSpec()
-	b.ReportAllocs()
-	b.SetParallelism(benchParallelism(b))
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		req := &wrapperspb.StringValue{Value: "ping"}
-		var res wrapperspb.StringValue
-		for pb.Next() {
-			if err := client.CallUnary(context.Background(), spec, req, &res); err != nil {
-				b.Error(err)
-				return
-			}
-		}
-	})
-}
-
-// BenchmarkTwoMessageFloorExternal is not the transport. It measures the shape a
-// request/reply unary protocol would have: one request and one response, each
-// carrying Connect headers, with the protobuf codec in the loop. The point is to
-// bound what dropping open, ready, close-send, and end could buy before anyone
-// writes protocol version 3.
+// BenchmarkTwoMessageFloorExternal is not the transport. It measures the shape
+// the single-message unary path has: one request and one response, each carrying
+// Connect headers, with the protobuf codec in the loop. The point is to bound
+// what the transport's own bookkeeping adds on top of the bare request/reply.
 //
-// The subscription is created and flushed once, at setup, which is what such a
-// protocol would do at Mount time; per-call publishes therefore never race the
+// The subscription is created and flushed once, at setup, which is what the
+// transport does at Mount time; per-call publishes therefore never race the
 // SUB. Without that flush the first request can arrive before the server has
 // registered the subscription and fails with "no responders available".
 func BenchmarkTwoMessageFloorExternal(b *testing.B) {
@@ -568,7 +493,7 @@ func BenchmarkTwoMessageFloorExternal(b *testing.B) {
 		b.Fatalf("marshal response: %v", err)
 	}
 	header := nats.Header{}
-	header.Set("Connect-Protocol-Version", "3")
+	header.Set("Connect-Protocol-Version", "1")
 	header.Set("Connect-Content-Type", "application/proto")
 	sub, err := serverConn.Subscribe(subject, func(msg *nats.Msg) {
 		_ = msg.RespondMsg(&nats.Msg{Header: header, Data: resBytes})
@@ -603,7 +528,7 @@ func BenchmarkTwoMessageFloorExternal(b *testing.B) {
 // BenchmarkTwoMessageFloorExternalParallel is BenchmarkTwoMessageFloorExternal
 // with the same concurrency as BenchmarkUnaryExternalParallel. nats.go serves
 // every pending request from one wildcard subscription and one demux map, so
-// this is also the shape a version 3 protocol would have to match.
+// this is also the shape the transport's own unary path has to match.
 func BenchmarkTwoMessageFloorExternalParallel(b *testing.B) {
 	url := benchServerURL(b)
 	serverConn := benchDial(b, url, "server")
@@ -655,7 +580,7 @@ func BenchmarkTwoMessageFloorExternalParallel(b *testing.B) {
 }
 
 // BenchmarkCancelPublish is the client cost of one cancellation message. The
-// subject carries no reply, because the version 3 cancellation has no
+// subject carries no reply, because the single-message cancellation has no
 // acknowledgement.
 func BenchmarkCancelPublish(b *testing.B) {
 	conn, _ := natstest.RunServer(b)

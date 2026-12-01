@@ -16,6 +16,7 @@ package connectnats
 
 import (
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -47,7 +48,7 @@ func testOpenPolicy() openPolicy {
 func testOpenHeaders() map[string][]string {
 	return map[string][]string{
 		headerFrame:           {string(frameOpen)},
-		headerProtocolVersion: {"2"},
+		headerProtocolVersion: {strconv.Itoa(protocolVersion)},
 		headerStream:          {"token"},
 		headerProcedure:       {testProcedure},
 		headerStreamType:      {"unary"},
@@ -187,7 +188,7 @@ func TestValidateOpenFailures(t *testing.T) {
 		},
 		{
 			name:   "unsupported version",
-			mutate: func(h map[string][]string) { h[headerProtocolVersion] = []string{"1"} },
+			mutate: func(h map[string][]string) { h[headerProtocolVersion] = []string{"2"} },
 			code:   connect.CodeUnimplemented,
 		},
 		{
@@ -391,7 +392,7 @@ func TestValidateReady(t *testing.T) {
 	t.Parallel()
 	headers := map[string][]string{
 		headerFrame:                         {string(frameReady)},
-		headerProtocolVersion:               {"2"},
+		headerProtocolVersion:               {strconv.Itoa(protocolVersion)},
 		headerCodec:                         {"proto"},
 		headerContentEncoding:               {"gzip"},
 		headerWindow:                        {"8"},
@@ -433,10 +434,10 @@ func TestValidateReady(t *testing.T) {
 }
 
 // TestValidateReadyProtocolVersion pins the client-side version policy: the
-// header is optional (a server may omit it, so v2 clients accept a v1-shaped
-// ready), but when present it must parse to the version this package speaks. A
-// mismatch is a local protocol error, not CodeUnimplemented: the peer answered
-// this call, so it did implement the method.
+// header is optional (a server may omit it), but when present it must parse to
+// the version this package speaks. A mismatch is a local protocol error, not
+// CodeUnimplemented: the peer answered this call, so it did implement the
+// method.
 func TestValidateReadyProtocolVersion(t *testing.T) {
 	t.Parallel()
 	headers := func(version string) map[string][]string {
@@ -458,9 +459,9 @@ func TestValidateReadyProtocolVersion(t *testing.T) {
 		want    connect.Code
 	}{
 		{name: "missing is accepted", version: ""},
-		{name: "matching", version: "2"},
-		{name: "newer", version: "3", want: connect.CodeInternal},
-		{name: "older", version: "1", want: connect.CodeInternal},
+		{name: "matching", version: "1"},
+		{name: "newer", version: "2", want: connect.CodeInternal},
+		{name: "older", version: "0", want: connect.CodeInternal},
 		{name: "unparseable", version: "two", want: connect.CodeInternal},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {

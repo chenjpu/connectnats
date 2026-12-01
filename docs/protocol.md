@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v0.2 待发布（规范性文档） |
-| 协议版本 | `2`（`Connect-Protocol-Version: 2`） |
+| 状态 | v1.0.0（规范性文档，已冻结） |
+| 协议版本 | `1`（`Connect-Protocol-Version: 1`），唯一的线协议版本 |
 | 语义基准 | connect-go v2 的 `connect.Spec` / `connect.ClientStream` / `connect.ServerStream` / `connect.CallInfo` / `connect.Error` |
 | 关联文档 | [design.md](design.md)、[development-plan.md](development-plan.md)、[decisions.md](decisions.md) |
 
@@ -19,7 +19,7 @@
 |---|---|
 | procedure | connect 的 RPC 路径，形如 `/pkg.Service/Method`，首字符为 `/` |
 | open subject | 由 procedure 派生、承载 `open` 帧的 NATS subject |
-| `reqInbox` | 单个 RPC 内客户端发布、服务端订阅的 subject；v2 由服务端分配并在 `ready` 中返回 |
+| `reqInbox` | 单个 RPC 内客户端发布、服务端订阅的 subject；由服务端分配并在 `ready` 中返回（仅流式调用有） |
 | `respInbox` | 单个 RPC 内服务端发布、客户端订阅的 subject |
 | C→S / S→C | 客户端到服务端 / 服务端到客户端 |
 | 数据方向 | 只承载 `msg` 帧的语义方向；由 `close-send` 结束 |
@@ -42,11 +42,15 @@
 
 ```
 open subject : <subjectPrefix>.<serviceToken>.<methodToken>
+unary request: <subjectPrefix>.<serviceToken>.<methodToken>   （无 Connect-Frame）
+cancel       : <subjectPrefix>.<serviceToken>._cancel.<streamToken>
 service sub  : <subjectPrefix>.<serviceToken>.>
 server pool  : <inboxPrefix>.<instanceToken>.*.req
 reqInbox     : <inboxPrefix>.<instanceToken>.<routeToken>.req
 respInbox    : <inboxPrefix>.<transportToken>.<streamToken>.resp
 ```
+
+一元请求与 `open` 共用方法 subject，因此同为一条 queue group 订阅；区别只在 payload 形态（§13）。取消 subject 由客户端从 `respInbox` 的 `streamToken` 派生，用同一 token 指代一次调用（§13.3）。
 
 - `subjectPrefix` 默认 `connect.rpc`，可配置，MUST 不含通配符与空白。
 - `serviceToken` = procedure 去掉前导 `/` 后、第一个 `/` 之前的部分。
@@ -58,7 +62,7 @@ respInbox    : <inboxPrefix>.<transportToken>.<streamToken>.resp
 - `transportToken` 为每个客户端 `Transport` 一个的 22 字符以上不可预测随机串，在 `Transport` 生命周期内不变。它把同一个 `Transport` 的全部响应 inbox 聚到 `<inboxPrefix>.<transportToken>.*.resp` 下，使客户端只需一条通配订阅（§2.2）。
 - `streamToken` 为每个 RPC 一个的 22 字符以上不可预测随机串（推荐 NUID 或 16 字节 base32）。
 
-> v1 把 `reqInbox` 放在 `open` 的 `Connect-Request-Subject` 里，服务端必须为每个调用新建一条订阅。v2 改为服务端实例级池 + 每调用一个 `routeToken`，订阅足迹与并发无关（§2.2）。这是**不兼容变更**：v2 服务端拒绝 v1 的 `open`（§11 第 3 步），v1 服务端也无法理解 v2 的 `ready`。
+> `reqInbox` 由服务端生成，服务端实例级池订阅 `<inboxPrefix>.<instanceToken>.*.req` 加每调用一个 `routeToken`，因此订阅足迹与并发无关（§2.2）。客户端在 `open` 里给出的 `Connect-Request-Subject` 被忽略：请求路由不能再由对端选择，否则一次 `open` 就能把后续帧投到另一个调用的通道上。一元调用没有请求方向的后续帧，也就不需要 `reqInbox`（§13.1）。
 
 > 为什么 method 里不允许 `.`：protobuf 生成代码的 method 名恒为单个标识符，不含 `.` 也不含 `/`。禁止 `.` 消除了**同一 service 内**的碰撞——否则 `/a/B.c`（method `B.c`）与 `/a/B/c`（method `B/c`）会落到同一个 subject 上，服务端拿到 `prefix.a.B.c` 时无法知道客户端想调哪个方法。
 >
@@ -122,7 +126,7 @@ service 名本身含 `.`（如 `connect.ping.v1.PingService`），因此订阅 `
 2. 该值 MUST NOT 含空白、`*`、`>`、`/`、以 `.` 结尾；
 3. 去掉 `<inboxPrefix>.` 前缀后，剩余部分 MUST 形如 `<transport>.<stream>.resp`（即至少 3 个非空 token），且最后一个 token MUST 为 `resp`。`inboxPrefix` 本身 MAY 含 `.`，因此校验必须按前缀拼接后的相对部分判断，不能假设总 token 数。
 
-`open` 中的 `Connect-Request-Subject` **不参与校验**：服务端 MUST 忽略它的值，即使它缺失、越界或含通配符。v2 的 `reqInbox` 完全由服务端生成，形如 `<inboxPrefix>.<instanceToken>.<routeToken>.req`，MUST 不含通配符、MUST 与 `respInbox` 不同。
+`open` 中的 `Connect-Request-Subject` **不参与校验**：服务端 MUST 忽略它的值，即使它缺失、越界或含通配符。`reqInbox` 完全由服务端生成，形如 `<inboxPrefix>.<instanceToken>.<routeToken>.req`，MUST 不含通配符、MUST 与 `respInbox` 不同。
 
 `ready` 是客户端唯一获知 `reqInbox` 的位置。客户端收到 `ready` 后 MUST 做结构性校验，任一失败即 `Internal` 终止：
 
@@ -132,7 +136,7 @@ service 名本身含 `.`（如 `connect.ping.v1.PingService`），因此订阅 `
 
 客户端不知道服务端的 `inboxPrefix`，因此只能做结构校验；真正的边界是 NATS ACL——客户端凭据可能没有向该子树发布的权限，此时错误由 NATS 返回。
 
-理由：v1 若不校验对端提供的请求 inbox，客户端可让服务端订阅 `>`；v2 把请求 inbox 变成服务端自行生成的值，这半边攻击面随之消失，只剩 `respInbox` 仍需防注入（否则客户端可让服务端向 `$SYS.>` 发布）。
+理由：若请求 inbox 由对端提供，客户端可让服务端订阅 `>`；现在它是服务端自行生成的值，这半边攻击面随之消失，只剩 `respInbox` 仍需防注入（否则客户端可让服务端向 `$SYS.>` 发布）。
 
 ---
 
@@ -188,17 +192,17 @@ payload:
 
 ### 4.1 帧清单
 
-> 本节描述**帧形态**，即协议版本 2。协议版本 3 的一元调用只有一条请求与一条响应，没有 `open`/`ready`/`reqInbox`，因此下列依赖 `reqInbox` 的规则（规则 4、6、10 等）不适用于 v3；v3 的取消寻址见 §13.1。
+> 本节描述**帧形态**，即流式调用（服务端流、客户端流、双向流）。一元调用不是帧：一条请求消息、一条响应消息，没有 `open`/`ready`/`reqInbox`，形状见 §13.1。下列依赖 `reqInbox` 或 `ready` 的规则（规则 2、4、6、10 等）只适用于流式调用。
 
 | `Connect-Frame` | 方向 | payload | 说明 |
 |---|---|---|---|
-| `open` | C→S | 可选：一条请求消息 | 会话首帧；唯一走 open subject 的帧；`Connect-Request-Subject` 在 v2 中已被忽略 |
+| `open` | C→S | 可选：一条请求消息 | 会话首帧；唯一走 open subject 的流式帧；`Connect-Request-Subject` 被忽略 |
 | `ready` | S→C | 空 | 服务端已建立请求路由；携带响应编码、接收窗口与 `Connect-Request-Subject`（服务端分配的 `reqInbox`） |
 | `headers` | 双向 | 空 | 只发布一组 header，无消息（对应 `SendHeaders`） |
 | `msg` | 双向 | 一条请求/响应消息 | 必须带 `Connect-Seq` |
 | `close-send` | C→S | 空 | 请求方向结束（对应 `CloseSend`） |
 | `end` | S→C | end-stream message（§7） | 终止帧，`respInbox` 上的最后一条 |
-| `cancel` | C→S | 空 | 客户端放弃整个 RPC，`reqInbox` 上的最后一条。**仅存在于版本 2**：版本 3 没有 `reqInbox`，取消改为服务级 subject（§13.1） |
+| `cancel` | C→S | 空 | 客户端放弃整个流式调用，`reqInbox` 上的最后一条。一元调用没有 `reqInbox`，取消走服务级 subject（§13.3） |
 | `credit` | 双向 | 空 | 携带 `Connect-Consumed` |
 | `ping` | 双向 | 空 | 保活；NATS 无连接级存活通知，因此显式化 |
 
@@ -217,13 +221,13 @@ payload:
 9. 任何缺少 `Connect-Frame` 的帧 MUST 被判为协议错误（`Internal`），但 §3.1 的 NATS 状态消息除外。
 10. `credit`/`ping` 在 `ready` 之前到达属于发送方违规。接收方当前宽容接受（合并 `Connect-Consumed` 或只刷新 `lastSeen`），以便从丢帧或重排中恢复；未来如收紧为 `Internal`，MUST 提升协议版本或在 §12.5 记录为兼容性变更。
 
-> 规则 6 是 unary 场景下的一条易错点：`CallUnary` 会在 `Send` 之后立刻调用 `CloseSend`（`connect.go:244`），此时 `ready` 尚未到达。传输层 MUST 把 `close-send` 排队到 `ready` 之后再发布，并把目标 subject 换成 `ready` 返回的 `reqInbox`。
+> 规则 6 对客户端流与双向流同样成立：`CloseSend` 可能在 `ready` 到达前被调用（首条消息随 `open` 发出后立即半关闭）。传输层 MUST 把 `close-send` 排队到 `ready` 之后再发布，并把目标 subject 换成 `ready` 返回的 `reqInbox`。
 
 ### 4.2 各帧的必需与可选 header
 
 | 帧 | 必需 | 可选 |
 |---|---|---|
-| `open` | `Connect-Frame`、`Connect-Protocol-Version`、`Connect-Stream`、`Connect-Procedure`、`Connect-Stream-Type`、`Connect-Codec`、`Connect-Window` | `Connect-Content-Encoding`、`Connect-Accept-Encoding`、`Connect-Timeout-Ms`、`Connect-Has-Message`、`Connect-Compressed`、`Connect-Req-*`、`Connect-Request-Subject`（v2 忽略） |
+| `open` | `Connect-Frame`、`Connect-Protocol-Version`、`Connect-Stream`、`Connect-Procedure`、`Connect-Stream-Type`、`Connect-Codec`、`Connect-Window` | `Connect-Content-Encoding`、`Connect-Accept-Encoding`、`Connect-Timeout-Ms`、`Connect-Has-Message`、`Connect-Compressed`、`Connect-Req-*`、`Connect-Request-Subject`（忽略） |
 | `ready` | `Connect-Frame`、`Connect-Protocol-Version`、`Connect-Codec`、`Connect-Content-Encoding`、`Connect-Window`、`Connect-Request-Subject` | `Connect-Res-*` |
 | `headers` | `Connect-Frame` | `Connect-Consumed`、`Connect-Req-*` / `Connect-Res-*` |
 | `msg` | `Connect-Frame`、`Connect-Seq` | `Connect-Compressed`、`Connect-Consumed`、`Connect-Req-*` / `Connect-Res-*` |
@@ -242,7 +246,7 @@ payload:
 | Header | 类型 | 帧 | 语义 |
 |---|---|---|---|
 | `Connect-Frame` | token | 全部 | 帧名 |
-| `Connect-Protocol-Version` | int | `open`（必需）、`ready`（回显） | Connect-over-NATS 协议版本，本文为 `2` |
+| `Connect-Protocol-Version` | int | 单消息请求（必需）；`open`（必需）、`ready`（可选回显） | Connect-over-NATS 协议版本，本文为 `1` |
 | `Connect-Stream` | token | `open` | 流 ID，用于日志/追踪；后续帧 MAY 省略 |
 | `Connect-Procedure` | string | `open` | 完整 procedure，含前导 `/`；服务端 MUST 校验与订阅路由一致 |
 | `Connect-Stream-Type` | token | `open` | `unary` / `server` / `client` / `bidi` |
@@ -293,10 +297,11 @@ close-send
 - 服务端 MUST 以自身注册表（`Server.Specs()`）中的 `StreamType` 为权威；`Connect-Stream-Type` 只用于排障与「未知 procedure」这一条路径。
 - 若两者冲突，服务端 MUST 用注册表的值继续，SHOULD 记录一条警告。
 - 未知 procedure 时，`Server.Call` 会以 `Spec{Procedure, StreamType: StreamTypeBidi}` 调用 unknown handler（`connect.go:357`），传输层无法改变这个 `Spec`。但传输层**自己**的「请求方向何时结束」判定 MUST 使用客户端声明的 `Connect-Stream-Type`（缺省或非法时为 `bidi`）：
-  - 声明为 `unary` / `server`：收到第 1 条请求即视为请求方向结束，不等 `close-send`；
+  - 声明为 `server`：收到第 1 条请求即视为请求方向结束，不等 `close-send`；
   - 声明为 `client` / `bidi`：只由 `close-send` 结束。
 
-  否则客户端按 unary 语义只发一条请求、不发 `close-send`，服务端按 `bidi` 处理会永久等待请求方向结束。
+  否则客户端按服务端流语义只发一条请求、不发 `close-send`，服务端按 `bidi` 处理会永久等待请求方向结束。
+- 声明为 `unary` 的帧式 `open` 不是本协议服务的形态：一元调用必须是单消息（§13.1），服务端 MUST 以 `Unimplemented` 拒绝该 `open`，不运行 handler。
 
 ### 5.4 压缩协商
 
@@ -493,24 +498,24 @@ NATS 不提供「订阅者消失」的通知，发布者无法感知对端死亡
 
 记号：`→` 为 C→S，`←` 为 S→C。
 
-任何流型都可能在 `ready` 之前收到 `end`（§4.1 的提前终止）。客户端在发布 `open` 之前必须已具备响应池订阅（`Transport` 创建时建立）并注册好该 `streamToken` 的路由，在 reader 里把这种 `end` 与正常 `end` 同等处理——区别只在于它之前没有 `ready`，因此 `CallInfo.ResponseEncoding`/`Codec` 保持未协商状态。
+§10.1 描述一元调用；§10.2–§10.5 描述帧形态，只适用于流式调用。流式调用可能在 `ready` 之前收到 `end`（§4.1 的提前终止）。客户端在发布 `open` 之前必须已具备响应池订阅（`Transport` 创建时建立）并注册好该 `streamToken` 的路由，在 reader 里把这种 `end` 与正常 `end` 同等处理——区别只在于它之前没有 `ready`，因此 `CallInfo.ResponseEncoding`/`Codec` 保持未协商状态。
 
-### 10.1 Unary
+### 10.1 Unary（单消息）
 
 ```
 client: （响应池已订阅；注册 streamToken 路由）
-client: → open   Reply=respInbox  Has-Message=1  Window=Wc   payload=req
-server: （请求路由已在实例池中注册）
-server: ← ready  Window=Ws  Content-Encoding=...  Request-Subject=reqInbox
-client: → close-send                    ← 由 open 之后的 CloseSend 排队而来，发往 reqInbox
-server: ← msg    Seq=1  (响应头随此帧)
-server: ← end    (error 缺省, 无 trailer)
+client: → <prefix>.<service>.<method>  Reply=respInbox   一条请求消息（无 Connect-Frame）
+server: ← respInbox                                      一条响应消息（无 Connect-Frame）
 client: Receive → res ；Receive → io.EOF
 ```
 
-- 服务端 MUST 恰好发布 1 条 `msg`；0 条或多条时，客户端按 connect 语义报 `Unimplemented`（`"unary stream has zero messages"` / `"unary stream has multiple messages"`）。
-- 服务端 `Receive` MUST 恰好读到 1 条；0 条或多条时，服务端 `finalize` 为 `Unimplemented`。因为 `Spec.StreamType` 是 unary，服务端在收到第 1 条后即可把请求方向视为结束，**不必等待** `close-send`；随后到达的 `close-send` MUST 被忽略。
-- 客户端在 `end` 之后 MUST 把该 `streamToken` 从池路由表移除；两侧都不再存在按调用的订阅。
+- 请求消息的 header 携带 `Connect-Protocol-Version`、`Connect-Procedure`、`Connect-Codec`、`Connect-Stream-Type`、超时与元数据；成功响应的 header 携带 `Connect-Res-*` 与 `Connect-Trailer-*`，正文是 codec 编码的消息。
+- 错误响应没有消息正文：`Connect-Error-Code` / `Connect-Error-Message` 在 header 上，正文是 §7 的 end-stream JSON，因此 `details` 与 `debug` 不丢失（§13.1）。
+- 服务端 MUST 恰好发布 1 条响应。handler 正常返回但未 `Send` 时，服务端发布 `Internal`（`"unary handler returned no response message"`）：单消息形态没有第二条消息可以承载这个信号，只能由服务端报告。
+- 客户端 MUST 恰好 `Receive` 1 条消息；第二次 `Receive` 返回 `io.EOF`，与帧形态 `end` 之后的行为一致。
+- 服务端 MUST 恰好 `Receive` 1 条请求；第二次返回 `io.EOF`。请求已随该条消息完整到达，不需要 `close-send`。
+- 两侧都不是按调用的订阅：请求发布到方法 subject（queue group），响应发布到请求方给定的 `respInbox`（`<inboxPrefix>.<transportToken>.<streamToken>.resp`）。
+- 客户端放弃调用时发布一条取消到 `<prefix>.<service>._cancel.<streamToken>`，见 §13.3。
 
 ### 10.2 服务端流
 
@@ -522,7 +527,7 @@ server: ← msg Seq=1..N   (每 N 条等待 credit)
 server: ← end
 ```
 
-- 与 unary 相同：`StreamType` 为 server-stream 时，服务端收到 1 条请求后即视为请求结束。
+- 服务端只接受 1 条请求：`StreamType` 为 server-stream 时，收到 1 条请求后即视为请求结束。
 - `Close`（客户端提前放弃）时 MUST 发 `cancel`。
 
 ### 10.3 客户端流
@@ -577,7 +582,7 @@ server: ← end
 |---|---|---|
 | 1 | 帧可解析、含 `Connect-Frame` | `Internal` |
 | 2 | `Connect-Protocol-Version` 存在且可解析为整数 | `InvalidArgument` |
-| 3 | `Connect-Protocol-Version == 2` | `Unimplemented` |
+| 3 | `Connect-Protocol-Version == 1` | `Unimplemented` |
 | 4 | `Connect-Procedure` 存在、以 `/` 开头、可拆成非空 service/method，且 method 不含 `.` | `InvalidArgument` |
 | 5 | `Connect-Procedure` 的 service 与当前订阅所属 service 相同 | 静默丢弃（不回 `end`，见 §2.2.1） |
 | 6 | 收到的 subject 等于由 `Connect-Procedure` 正向计算的 `<subjectPrefix>.<serviceToken>.<methodToken>`（§2.1） | `InvalidArgument` |
@@ -586,12 +591,13 @@ server: ← end
 | 9 | `Connect-Content-Encoding` 在支持列表内（`identity` 恒支持） | `Unimplemented` |
 | 10 | `Connect-Window` 合法 | `InvalidArgument` |
 | 11 | `Connect-Has-Message` / payload 一致；`Connect-Compressed` 与编码一致 | `Internal` |
-| 12 | 并发信号量可获取 | `ResourceExhausted` |
-| 13 | 请求路由注册成功（实例池仍在接受调用） | `Unavailable` |
+| 12 | 声明的 `Connect-Stream-Type` 不是 `unary`（一元必须是单消息，§13.1） | `Unimplemented` |
+| 13 | 并发信号量可获取 | `ResourceExhausted` |
+| 14 | 请求路由注册成功（实例池仍在接受调用） | `Unavailable` |
 
 > 第 2、3 行的拆分是对 connect 的一处有意扩展：connect 对「缺 header」和「版本不符」都返回 `InvalidArgument`（`connecthttp/protocol_connect.go:1497`）。NATS 没有 HTTP 内容协商可做降级，因此需要把「服务端根本不认识这个版本」区分出来，让客户端有机会换实现或换版本。
 
-除第 5 步外，任一失败都发生在 `ready` 之前，因此发布的 `end` 属于 §4.1 的**提前终止**：它不是 `ready` 的后续，而是 `respInbox` 上的第一条帧。客户端仍然能收到它，因为它在发布 `open` 之前就已经订阅了 `respInbox`（§10.1）。
+除第 5 步外，任一失败都发生在 `ready` 之前，因此发布的 `end` 属于 §4.1 的**提前终止**：它不是 `ready` 的后续，而是 `respInbox` 上的第一条帧。客户端仍然能收到它，因为它在发布 `open` 之前就已经订阅了 `respInbox`（§10 开头）。
 
 通过全部检查之后：已知方法按注册表派发；未知方法走 unknown handler，core 传入的 `Spec.StreamType` 固定为 `bidi`（§5.3），但传输层 reader 仍按客户端声明值判定请求方向何时结束。
 
@@ -665,8 +671,8 @@ server: ← end
 | 对端在本端 keepalive 超时内没有任何帧 | 双方 | 客户端 `Unavailable`；服务端取消 handler ctx 且不发 `end`（§9） |
 | `ready` 之前收到 `end` | 客户端 | 接受（提前终止），按 payload 的 `error` 终止 |
 | `ready` 重复出现 | 客户端 | `Internal` |
-| `ready` 缺 `Connect-Protocol-Version` | 客户端 | 接受（v2 起该 header 在 `ready` 上可选，见 §13） |
-| `ready` 的 `Connect-Protocol-Version` 不可解析或不等于 `2` | 客户端 | `Internal`（对端已回应本次调用，不是「方法未实现」） |
+| `ready` 缺 `Connect-Protocol-Version` | 客户端 | 接受（该 header 在 `ready` 上可选，见 §13.5） |
+| `ready` 的 `Connect-Protocol-Version` 不可解析或不等于 `1` | 客户端 | `Internal`（对端已回应本次调用，不是「方法未实现」） |
 | `msg` 或 `headers` 在 `ready` 之前出现 | 客户端 | `Internal` |
 | `credit` 或 `ping` 在 `ready` 之前出现 | 客户端/服务端 | 宽容接受（发送方仍 MUST NOT 提前发送，见 §4.1 规则 10） |
 | `Connect-Seq` 跳号 | 双方 | `DataLoss` |
@@ -690,46 +696,79 @@ server: ← end
 
 ---
 
-## 13. 版本演进
+## 13. 版本、形态与取消
 
-当前发布版本：`2`（帧形态）。单消息一元（§13.1）已是默认形态，版本号仍是原型中的 `3`；1.0 将统一为 `1`。
+### 13.1 唯一版本：`1`
 
-- **v3（原型，默认开启，尚未发布为正式版本）**：一元调用改为「一条请求、一条响应」，无 `open`/`ready`/`reqInbox`；取消改为服务级 subject，不再使用 `cancel` 帧。流式调用仍使用 v2 的帧形态。单消息一元从 C1 起是默认形态；`WithProtocolVersion3` 保留为空操作，1.0 前删除，详见 §13.1。
-- **v2（v0.2）**：`reqInbox` 改为服务端实例级通配订阅 `<inboxPrefix>.<instanceToken>.*.req`，每调用用服务端生成的 `routeToken` 分发；`open` 的 `Connect-Request-Subject` 被忽略，`ready` 必须携带服务端分配的 `Connect-Request-Subject`。破坏性变更：v2 服务端对 v1 `open` 回 `Unimplemented`，v1 客户端无法与 v2 服务端互通（ADR-029）。
-- **v1**：`open` 携带客户端分配的 `reqInbox`，服务端每调用订阅一次。
+本协议只有一个线协议版本：`Connect-Protocol-Version: 1`。1.0.0 冻结它；不兼容的修改必须提升版本号并在那时才定义下一版的内容与兼容策略（§13.5）——1.x 不维护双版本、不做能力协商、不提供兼容矩阵。
 
-> **兼容性策略**：v1.0.0 之前不承诺跨版本兼容——不维护双版本、不做能力协商、不提供兼容矩阵；在帧形态中，任何非 `2` 的 `Connect-Protocol-Version` 在 `open` 处以 `Unimplemented` 拒绝（§11 步骤 3）；版本 3 的一元请求不带 `open`，按结构判别拒绝，见 §13.1。v0.1 与 v0.2 之间没有需要处理的互通问题，上面 v1 一行只描述历史形态。
+同一版本内有两种请求形态，由消息是否带 `Connect-Frame` 区分：
 
-`Connect-Protocol-Version` 的强制程度两侧不对称（以下均指帧形态）：`open` 上必需，缺失或不可解析为 `InvalidArgument`（§11 步骤 2）；`ready` 上可选。理由是客户端已在 `open` 中声明自己的版本，`ready` 的版本只是回执而非协商输入；出现时必须等于 `2`，不可解析或不符按本地协议错误 `Internal` 终止（§12.5），而不是 `Unimplemented`——对端已经回应了本次调用，说明方法存在。
+| 流型 | 形态 | 请求方向 | 响应方向 |
+|---|---|---|---|
+| Unary | 单消息 | 一条消息发布到 `<prefix>.<service>.<method>`（参与 queue group） | 一条消息发布到请求方的 `respInbox` |
+| Server / Client / Bidi | 帧 | `open` + 帧序列（§4） | `ready` + 帧序列 + `end` |
 
-1. 破坏性变更 MUST 提升 `Connect-Protocol-Version`。该版本号描述的是「Connect-over-NATS」这一协议的版本，不是 Connect 协议本身的版本，也不与 HTTP 上的 `Connect-Protocol-Version` 互相约束。沿用同名是因为两者都表示「本次交互所用的 Connect 系线协议版本」；本协议只跑在 NATS subject 空间上，与 HTTP 上的 Connect 报文互不交集，因此同名不会产生跨传输的歧义。
-2. 新增 **可选 header** 属于兼容变更；接收方 MUST 忽略未知的 `Connect-*` header（`Connect-Frame` 除外）。
-3. 新增 **帧名** 不属于兼容变更：v1 接收方 MUST 把未知 `Connect-Frame` 判为 `Internal`。因此新帧必须通过提升版本号引入，而不是「忽略即兼容」。
-4. 新增 `Stream-Type` 值属于兼容变更；接收方按注册表权威处理（§5.3）。
-5. `end` 的 JSON 允许新增字段；接收方 MUST 忽略未知字段。
-6. `end` 的顶层结构（`error` / `metadata`）与 connect 的 end-stream message 一致，因此**不得**在本协议内改名或重排语义；若要换编码，MUST 提升版本号。
+判别是结构性的：服务端先看 `Connect-Frame`。带该 header 的按 §11 走帧式 `open`；不带则按单消息一元处理。两者不互相降级——声明为 `unary` 的 `open` 回 `Unimplemented`（§11 步骤 12），流式方法收到单消息请求同样回 `Unimplemented`（`"the single-message form is unary only"`），都不会运行 handler。
 
-### 13.1 版本 3 的单消息一元与取消寻址（原型）
-
-> 状态：从 C1 起默认开启；`WithProtocolVersion3` 保留为空操作，1.0 前删除。本节记录当前实现，以及一条**尚未定论**的设计约束，供后续评审使用。
-
-版本 3 目前只改一元调用，流式调用仍完全按版本 2 的帧形态执行。
+单消息形态不是「帧形态的子集」：它没有 `open`、`ready`、`reqInbox`、`close-send`、`credit`、`ping`、`end`。请求方向与响应方向的结束、状态与 trailer 都由那一条消息承担（§10.1）。
 
 | 成员 | 载体 | 说明 |
 |---|---|---|
-| 请求 | 一条消息发布到 `<prefix>.<service>.<method>`（参与 queue group） | 不带 `Connect-Frame`，以 `Connect-Protocol-Version: 3` 与帧式请求区分；`Connect-Procedure`、`Connect-Codec`、压缩、超时、请求元数据都在 header 上 |
-| 响应 | 一条消息发布到请求方给定的 `respInbox` | 正文是 codec 编码的消息；错误用 `Connect-Error-Code` / `Connect-Error-Message` 表达，trailer 用 `Connect-Trailer-*` 表达 |
-| 取消 | `<prefix>.<service>._cancel.<streamID>` | 客户端从 `respInbox` 的 token 派生 `streamID`；服务端每个实例对该子树一条常数订阅，无 ack，未持有该调用的副本直接丢弃 |
+| 请求 | 一条消息发布到 `<prefix>.<service>.<method>` | 无 `Connect-Frame`；`Connect-Protocol-Version`、`Connect-Procedure`、`Connect-Codec`、`Connect-Content-Encoding`、`Connect-Accept-Encoding`、`Connect-Timeout-Ms`、`Connect-Req-*` 在 header 上 |
+| 响应 | 一条消息发布到请求方给出的 `respInbox` | 成功：正文是 codec 编码的消息，header 带 `Connect-Res-*` 与 `Connect-Trailer-*`；失败：`Connect-Error-Code` / `Connect-Error-Message` 在 header 上，正文是 end-stream JSON（§7），因此 `details` 与 `debug` 不丢失 |
+| 取消 | `<prefix>.<service>._cancel.<streamID>` | 客户端从 `respInbox` 的 token 派生 `streamID`；服务端每个实例对该子树一条常数订阅，无 ack，未持有该调用的副本直接丢弃（§13.3） |
 
-因为版本 3 没有 `open`/`ready`/`reqInbox`，§4.1 中依赖 `reqInbox` 或 `ready` 的规则（2、4、6、10）不适用于 v3 一元调用；规则 5 的语义（收到终止响应后不再发取消）仍然成立。
+单消息请求的 header 校验：
 
-**硬切**：开启 v3 的服务端对帧式一元 `open` 回 `Unimplemented`；v2 服务端对单消息一元请求回 `Unimplemented`（用 v2 的 `end` 帧表达，v3 客户端可以解码）。两侧都不做双解析、不做能力协商；回滚靠版本控制整体回退。
+- `Connect-Protocol-Version` 必需：缺失或不可解析为整数是 `InvalidArgument`，不等于 `1` 是 `Unimplemented`。与帧形态一致，理由见 §11 第 2、3 行的拆分。
+- `Connect-Procedure` 必需，且 MUST 能解析为 `/service/method`、正向映射回收到的 subject、service 等于当前订阅所属服务。服务名可嵌套，同一 subject 可能命中多条订阅（§13.2）。
+- `Connect-Codec` 与压缩沿用 §5.4 的协商：响应编码由 `negotiateCompression` 选出，错误码与帧形态相同。
+- 请求元数据用 `Connect-Req-*`，trailer 用 `Connect-Trailer-*`；值的合法性同 §6.4。
 
-**关闭与排空**：v3 一元调用没有 `end` 帧，因此 `Shutdown` 对每个在途调用发布一条 `Unavailable` 状态，作为它唯一的响应，同时取消 handler 的 ctx，并等 handler 真正退出后才返回——与 v2 的 `end` + `Unavailable` 同义（`TestShutdownAbortsUnaryV3Calls`）。登记发生在 `closed` 检查之内，所以与 `Shutdown` 竞态的请求会被拒绝，而不是在排空开始后启动 handler。
+### 13.2 单消息一元的服务端处理顺序
 
-**服务名嵌套时只有一个属主**：服务名允许含点，`acme.ping` 与 `acme.ping.v1.PingService` 可以同时挂载，此时对后者的调用也会命中前者的订阅。单消息请求携带 `Connect-Procedure`，服务端像校验 `open` 一样校验它：能解析为 `/service/method`、映射回收到的 subject、且 service 等于当前订阅的服务名；非属主订阅在解码前静默丢弃（`TestUnaryV3NestedServiceNamesExecuteOnce`）。少了这条判断，同一个请求会被两条订阅各执行一次 handler，客户端只看到其中一条响应，副作用却发生了两遍。`Mount` 同时维护 `subject → 属主服务名` 的表，用于已注册方法的快速判定；未注册方法由 procedure header 判定归属并交给 `Server` 的 unknown handler。
+服务端按顺序判定，任一失败只发一条状态消息，或在无法安全回复时直接丢弃；不运行 handler：
 
-**拒绝路径也要校验回复地址**：未知版本、未注册方法、不支持的流型、并发超限这几种拒绝都只发一条状态消息，地址取自请求的 `Reply`。它来自对端，所以发布前必须通过 `validateInbox`（必须以 `<inboxPrefix>.` 开头、无通配符、以 `.resp` 结尾）；非法地址直接丢弃，否则服务端会被当成任意 subject 的发布者（`TestRejectUnaryDropsInvalidReply`）。v2 的 `reject` 一直如此，v3 此前漏掉了这一步。
+| 序号 | 检查 | 失败处理 |
+|---|---|---|
+| 1 | `msg.Reply` 非空 | 丢弃（没有可回复的地址） |
+| 2 | subject 的属主是当前订阅 | 丢弃（非属主不应答） |
+| 3 | header 可 canonicalize | `Internal` |
+| 4 | header 总量不超过 `WithHeaderMaxBytes` | `ResourceExhausted` |
+| 5 | `Connect-Protocol-Version` 存在且可解析 | `InvalidArgument` |
+| 6 | `Connect-Protocol-Version == 1` | `Unimplemented` |
+| 7 | `Connect-Procedure` 存在、可解析为 `/service/method` | `InvalidArgument` |
+| 8 | procedure 的 service 等于当前订阅所属 service | 丢弃（嵌套服务的另一条订阅会应答） |
+| 9 | procedure 正向映射回收到的 subject | `InvalidArgument` |
+| 10 | 注册的流型是 `unary` | `Unimplemented` |
+| 11 | 请求正文不超过 `WithStreamMaxBytes` | `ResourceExhausted` |
+| 12 | 并发信号量可获取 | `ResourceExhausted` |
+| 13 | `Connect-Codec` 在支持列表内、压缩可协商、`Connect-Timeout-Ms` 合法、`respInbox` 结构合法 | `Unimplemented` / `InvalidArgument` / `Internal` |
+| 14 | 调用登记成功（服务未关闭） | `Unavailable` |
+
+**服务名嵌套时只有一个属主**：服务名允许含点，`acme.ping` 与 `acme.ping.v1.PingService` 可以同时挂载，此时对后者的调用也会命中前者的订阅。单消息请求携带 `Connect-Procedure`，服务端像校验 `open` 一样校验它：能解析为 `/service/method`、映射回收到的 subject、且 service 等于当前订阅的服务名；非属主订阅在解码前静默丢弃（`TestUnaryNestedServiceNamesExecuteOnce`）。少了这条判断，同一个请求会被两条订阅各执行一次 handler，客户端只看到其中一条响应，副作用却发生了两遍。`Mount` 同时维护 `subject → 属主服务名` 的表，用于已注册方法的快速判定；未注册方法由 procedure header 判定归属并交给 `Server` 的 unknown handler。
+
+**拒绝路径也要校验回复地址**：未知版本、不支持的流型、并发超限，以及 unknown handler 拒绝的方法，最终都只发一条状态消息，地址取自请求的 `Reply`。它来自对端，所以发布前必须通过 `validateInbox`（必须以 `<inboxPrefix>.` 开头、无通配符、以 `.resp` 结尾）；非法地址直接丢弃，否则服务端会被当成任意 subject 的发布者（`TestRejectUnaryDropsInvalidReply`）。帧形态的 `reject` 一直如此，单消息形态必须自己补上。
+
+**关闭与排空**：单消息一元没有 `end` 帧，因此 `Shutdown` 对每个在途调用发布一条 `Unavailable` 状态，作为它唯一的响应，同时取消 handler 的 ctx，并等 handler 真正退出后才返回——与帧形态的 `end` + `Unavailable` 同义（`TestShutdownAbortsUnaryCalls`）。登记发生在 `closed` 检查之内，所以与 `Shutdown` 竞态的请求会被拒绝，而不是在排空开始后启动 handler。
+
+### 13.3 取消寻址与可信边界
+
+取消的信道取决于是否存在每调用的请求方向通道：
+
+| 形态 | 取消寻址 | 建链往返 | 一条取消的投递数 |
+|---|---|---|---|
+| 流式（帧） | `reqInbox` 上的 `cancel` 帧 | 2 RTT（`open` → `ready`） | 1（精确命中持有者） |
+| 一元（单消息） | 服务级 `_cancel.>` 订阅 | 1 RTT | 该服务的副本数 N |
+
+流式调用已经有 `ready` 建立的每调用 `reqInbox`，取消沿用它，代价为零；一元调用刻意去掉了 `ready`，也就没有那条通道。客户端在收到响应前不知道哪个副本持有该调用，要么先问一次（一次 ack，多一个往返），要么向该服务的所有副本广播（扇出 N）。因此「帧 + 扇出 1 + 1 RTT」不存在。当前的取舍是保留「无握手、1 RTT」，接受取消扇出 N：N 由 queue group 的副本数决定，取消是低频事件。
+
+留待后续讨论的选项（未定，不改变当前实现）：
+
+1. 若愿意付一次 ack，可把取消收回帧形态，扇出回到 1；与流式取消的差别是用 ack 替代 `ready`，而不是复用 `reqInbox`。
+2. 若坚持「取消必须是帧」的命名，唯一自洽的形态是请求里携带 `Connect-Cancel-Subject`、由服务端按调用订阅；那是 ADR-028/029 明确排除的每调用订阅，订阅数随并发增长，不采纳。
+3. 若未来出现第二条控制消息且写者不同（服务端 → 客户端 ack、drain、真正的 credit 控制），再评估是否为控制指令单独设一个 subject 根；触发条件与 `$` 前缀的实测结论见 `decisions.md` Q3。
 
 **取消不绑定调用者身份**：`streamID` 来自请求的 `Reply`，同一账号内能看到该请求的客户端都能拼出 `<prefix>.<service>._cancel.<streamID>`；服务端也不校验取消 subject 里的服务 token，同一连接挂载多个服务时跨服务取消可达。能取消的前提是「能看到请求 + 能写 `_cancel.>`」，不需要猜 token，也不需要知道哪个副本持有调用。因此这一层的边界只能由 NATS 账号与 ACL 提供；当前部署是一个应用一个账号、调用方 subscribe 只到自己的 inbox，`Reply` 对其他调用方不可见，这条路径不可达，残余风险是同应用内被攻陷的客户端。取消在响应发出后失效，暴露窗口等于调用持续时间。对端取消不回响应（正常取消时调用者本地已经结束），所以被冒名取消的一方看到的是：服务端 handler 被中止、指标记为 `Canceled`，自己却仍在等，直到自己的 deadline。细节、实测与一个未实现的将来选项见 `decisions.md`「Q3 补充：取消的可信边界」。
 
@@ -739,25 +778,30 @@ server: ← end
 - Proto 侧挡不住这条：`protoc` 接受以 `_` 开头的标识符（实测 `rpc _cancel` 编过，描述符与生成代码都保留 `_cancel`），但 `buf lint` 的 STANDARD 规则要求 PascalCase 并报错。规范工具链会劝退、`protoc` 不会、手写 `connect.Spec` 更不会，所以校验只能落在 `Mount`。
 - 服务名中不得出现 `._cancel.` 这一段（服务名允许含点）。它不会影响路由，但会让取消 subject 出现两个 `_cancel` 标记；当前实现取最后一个标记，因此只是可读性问题。
 
-#### 取消的寻址：帧、subject 与扇出（未来探讨方向，未定）
+1.0.0 固定为上表第 2 行（一元 = 服务级取消广播），理由是去掉 `ready` 屏障正是单消息一元的收益来源；消息数与饱和吞吐的门槛（≥1.6×、顺序延迟不回归）与实测见 `decisions.md` 的「Q3 实测结论」一节。
 
-v2 的取消是帧（`Connect-Frame: cancel` 发到该调用的 `reqInbox`），v3 的取消是 subject。差别不在编码，而在「是否存在每调用的请求方向通道」：
+### 13.4 与 1.0 之前形态的关系
 
-| 组合 | 取消寻址 | 建链往返 | 一条取消的投递数 |
-|---|---|---|---|
-| v2（现状） | `reqInbox` 上的 `cancel` 帧 | 2 RTT（`open` → `ready`） | 1（精确命中持有者） |
-| v3（原型） | 服务级 `_cancel.>` 订阅 | 1 RTT | 该服务的副本数 N |
-| v3 复用帧 | 需要每调用 `reqInbox` | 退回 2 RTT | 1 |
+1.0.0 之前，同一份代码里存在过两种一元写法：v0.2 的帧式一元（`open`/`ready`/`reqInbox`，`Connect-Protocol-Version: 2`），与原型中的版本 3 单消息一元。1.0.0 把它们合并成 §13.1 的两种形态：
 
-三者不可兼得：客户端在收到响应前不知道哪个副本持有该调用，要么先问一次（`ready`，或 B 方案的 ack，多一次往返），要么向该服务的所有副本广播（扇出 N）。因此「帧 + 扇出 1 + 1 RTT」不存在。
+- 一元 = 单消息（原版本 3 的形状）；
+- 流式 = 帧（原版本 2 的形状，服务端持有 `reqInbox`）；
+- 两者都声明 `Connect-Protocol-Version: 1`。
 
-留待后续讨论的选项（未定，不改变当前实现）：
+这次合并不提供任何兼容代码：帧式一元的入口、`WithProtocolVersion3`、版本的字面量都已删除。0.x 的线协议没有承诺过稳定，1.0.0 是第一份冻结的规范。
 
-1. 若愿意付一次 ack，可把取消收回帧形态，扇出回到 1。它与 v2 的差别是用 ack 替代 `ready`，而不是复用 `reqInbox`。
-2. 若坚持「取消必须是帧」的命名，唯一自洽的形态是请求里携带 `Connect-Cancel-Subject`、由服务端按调用订阅；那是 ADR-028/029 明确排除的每调用订阅，订阅数随并发增长，不采纳。
-3. 若未来出现第二条控制消息且写者不同（服务端 → 客户端 ack、drain、真正的 credit 控制），再评估是否为控制指令单独设一个 subject 根；触发条件与 `$` 前缀的实测结论见 `decisions.md` Q3。
+### 13.5 兼容性规则
 
-当前实现固定为上表第 2 行（v3 原型），理由是去掉 `ready` 屏障正是 v3 收益的来源；门槛的定义（消息数为主判据、饱和吞吐 ≥1.6×、顺序延迟不回归）与实测见 `decisions.md` 的「Q3 实测结论」一节。
+`Connect-Protocol-Version` 的强制程度两侧不对称：帧形态中 `open` 上必需，缺失或不可解析为 `InvalidArgument`（§11 步骤 2）；`ready` 上可选，理由是客户端已在 `open` 中声明自己的版本，`ready` 的版本只是回执而非协商输入；出现时必须等于 `1`，不可解析或不符按本地协议错误 `Internal` 终止（§12.5），而不是 `Unimplemented`——对端已经回应了本次调用，说明方法存在。单消息形态只有一条请求，版本在请求上必需，判定见 §13.1。
+
+1. 破坏性变更 MUST 提升 `Connect-Protocol-Version`。该版本号描述的是「Connect-over-NATS」这一协议的版本，不是 Connect 协议本身的版本，也不与 HTTP 上的 `Connect-Protocol-Version` 互相约束。沿用同名是因为两者都表示「本次交互所用的 Connect 系线协议版本」；本协议只跑在 NATS subject 空间上，与 HTTP 上的 Connect 报文互不交集，因此同名不会产生跨传输的歧义。
+2. 新增 **可选 header** 属于兼容变更；接收方 MUST 忽略未知的 `Connect-*` header（`Connect-Frame` 除外）。
+3. 新增 **帧名** 不属于兼容变更：接收方 MUST 把未知 `Connect-Frame` 判为 `Internal`。因此新帧必须通过提升版本号引入，而不是「忽略即兼容」。
+4. 新增 `Stream-Type` 值属于兼容变更；接收方按注册表权威处理（§5.3）。
+5. `end` 的 JSON 允许新增字段；接收方 MUST 忽略未知字段。
+6. `end` 的顶层结构（`error` / `metadata`）与 connect 的 end-stream message 一致，因此**不得**在本协议内改名或重排语义；若要换编码，MUST 提升版本号。
+
+下一版（出现不兼容需求时）才定义 v2 的内容与兼容策略；1.x 只发布兼容变更，不预埋双版本代码。
 
 ---
 
@@ -770,7 +814,7 @@ v2 的取消是帧（`Connect-Frame: cancel` 发到该调用的 `reqInbox`），
 | 1 | `open` 内嵌消息占用 `Seq=1`，后续帧从 `2` 开始 | `TestSeqGate`、`TestServerUnaryRoundTrip` |
 | 2 | `ready` 之前只允许 `open`，`close-send`/`credit`/`ping` 均排队到 `ready` 之后 | `TestClientRejectsFramesBeforeReady`、`TestClientToleratesControlFramesBeforeReady` |
 | 3 | `open` 内嵌消息时 `Connect-Has-Message: 1` 与 payload 同时存在；空消息不被误判为「无消息」 | `TestValidateOpenEmptyMessage`、`TestValidateOpenExtras`、`TestServerEarlyTermination` |
-| 4 | `end` 是 `respInbox` 的最后一条，`cancel` 是 `reqInbox` 的最后一条 | `TestServerClientCancelSendsNoEnd`、`TestClientLateFrameAfterEndInvisible`、`TestServerFramesAfterCancelInvisible` |
+| 4 | `end` 是 `respInbox` 的最后一条，`cancel` 是 `reqInbox` 的最后一条 | `TestServerFramesAfterCancelInvisible`、`TestClientLateFrameAfterEndInvisible` |
 | 5 | `end` 的 `metadata` 在 `Receive` 返回 `io.EOF` 之前写入 `ResponseTrailer` | `TestServerStreamTrailers` |
 | 6 | `end` 的 `error.code` 未知时保留 message/details 并落到 `Unknown` | `TestEndStreamUnknownCode` |
 | 7 | 客户端从 `end` 解出的错误标记了 `WithRemote()` | `TestEndStreamRoundTrip` |
@@ -781,25 +825,24 @@ v2 的取消是帧（`Connect-Frame: cancel` 发到该调用的 `reqInbox`），
 | 12 | `Connect-Window`/`Connect-Seq`/`Connect-Consumed` 的数值解析拒绝负数与溢出 | `TestParseDecimal`、`TestHeaderInt` |
 | 13 | 服务端对 `respInbox` 做前缀与通配符校验；`ready` 中的 `reqInbox` 做结构校验 | `TestServerIgnoresInvalidReply`、`TestValidateReadyRejectsBadRequestSubject`、`TestValidateInbox` |
 | 14 | `open` 中出现 `Connect-Request-Subject` 时被忽略，不影响路由或校验 | `TestValidateOpenIgnoresRequestSubject`、`TestServerIgnoresInjectedRequestInbox` |
-| 15 | v1 的 `open`（`Connect-Protocol-Version: 1`）返回 `Unimplemented` | `TestServerRejectsVersionOneOpen`、`TestServerEarlyTermination` |
+| 15 | `open` 的 `Connect-Protocol-Version` 缺失或不可解析为 `InvalidArgument`，不等于 `1` 返回 `Unimplemented` | `TestServerEarlyTermination`、`TestValidateOpenFailures` |
 | 16 | 控制帧与 `end` 不压缩；`Connect-Compressed` 只在编码非 `identity` 时出现 | `TestCompressionOnlyWrapsMessages` |
 | 17 | `end` 的 JSON 不经过消息 codec，因此 codec 协商失败时错误仍能表达 | `TestServerEarlyTermination`（`unknown codec` 子用例只靠 `end` 回传错误） |
 | 18 | `ready` 之前的 `end`（提前终止）被当作正常终止处理，reader 不会卡在等 `ready` | `TestClientAcceptsEarlyEnd` |
 | 19 | `Status` 状态消息（尤其 `503`）在解析帧之前被识别，映射为 `Unavailable` | `TestClientUnaryNoResponders` |
 | 20 | 客户端响应池与服务端请求池都检查 `subscription.Dropped()`；每流队列满时以非阻塞方式报告 `DataLoss`，不影响其他流 | `TestNextPoolDrop`、`TestTransportPoolOverflowIsIsolated`、`TestStreamBudgetClientRejectsSlowConsumer` |
 
-条目 1–20 针对帧形态（版本 2）。版本 3 的单消息一元（§13.1，原型，默认关闭）由下列条目覆盖：
+条目 1–20 针对帧形态（流式调用）。单消息一元（§13.1）由下列条目覆盖：
 
 | # | 检查项 | 证据 |
 |---|---|---|
-| 21 | v3 一元是一条请求、一条响应，不存在 `open`/`ready`/`reqInbox` | `TestUnaryV3RoundTrip` |
-| 22 | v3 的错误码与 trailer 由那一条响应承载，不经 `end` 帧 | `TestUnaryV3MethodError`、`TestUnaryV3MetadataAndTrailer` |
-| 23 | v3 沿用同一套消息编码与压缩；无订阅者时 `503` 映射为 `Unavailable` | `TestUnaryV3Compressed`、`TestUnaryV3NoResponders` |
-| 24 | 双向硬切：v3 服务端拒帧式一元 `open`，v2 服务端拒单消息一元请求（后者用 v2 `end` 帧表达） | `TestUnaryV3ServerRejectsVersion2Unary`、`TestVersion2ServerRejectsUnaryV3` |
-| 25 | 取消经服务级 `_cancel.>` 广播，只有持有该调用的副本被取消，其余丢弃 | `TestUnaryV3CancelReachesTheReplicaThatHoldsTheCall`、`TestUnaryV3ClientCancel` |
-| 26 | 名为 `_cancel` 的方法与取消 subject 互不投递；v3 的 `Mount` 拒绝落在取消子树里的方法名，v2 不受影响 | `TestCancelSubjectDoesNotOverlapMethodSubjects`、`TestMountReservesTheCancelSubtree` |
-| 27 | v3 调用在客户端与服务端各报告一次 `StreamStarted` 与 `StreamEnded` | `TestUnaryV3ReportsMetrics` |
-| 28 | 开启 v3 后流式调用仍走版本 2 帧 | `TestUnaryV3KeepsStreamingOnVersion2Frames` |
-| 29 | v3 调用被 `Shutdown` 终止：客户端收到 `Unavailable` 作为唯一响应，`Shutdown` 等 handler 退出后才返回 | `TestShutdownAbortsUnaryV3Calls` |
-| 30 | 服务名嵌套时只有属主订阅应答，非属主在解码前丢弃，同一请求不会执行两次 | `TestUnaryV3NestedServiceNamesExecuteOnce` |
-| 31 | v3 的拒绝状态只发往通过 `validateInbox` 的回复地址；非法地址丢弃，服务端不会向任意 subject 发布 | `TestRejectUnaryDropsInvalidReply` |
+| 21 | 一元是一条请求、一条响应，不存在 `open`/`ready`/`reqInbox` | `TestUnaryRoundTrip` |
+| 22 | 错误码与 trailer 由那一条响应承载，不经 `end` 帧 | `TestUnaryMethodError`、`TestUnaryMetadataAndTrailer` |
+| 23 | 沿用同一套消息编码与压缩；无订阅者时 `503` 映射为 `Unavailable` | `TestUnaryCompressed`、`TestUnaryNoResponders` |
+| 24 | 帧式一元 `open` 被拒为 `Unimplemented`，且不运行 handler | `TestServerRejectsFrameUnaryOpen` |
+| 25 | 取消经服务级 `_cancel.>` 广播，只有持有该调用的副本被取消，其余丢弃 | `TestUnaryCancelReachesTheReplicaThatHoldsTheCall`、`TestUnaryClientCancel` |
+| 26 | 名为 `_cancel` 的方法与取消 subject 互不投递；`Mount` 拒绝落在取消子树里的方法名 | `TestCancelSubjectDoesNotOverlapMethodSubjects`、`TestMountReservesTheCancelSubtree` |
+| 27 | 一元调用在客户端与服务端各报告一次 `StreamStarted` 与 `StreamEnded` | `TestUnaryReportsMetrics` |
+| 28 | 一元调用被 `Shutdown` 终止：客户端收到 `Unavailable` 作为唯一响应，`Shutdown` 等 handler 退出后才返回 | `TestShutdownAbortsUnaryCalls` |
+| 29 | 服务名嵌套时只有属主订阅应答，非属主在解码前丢弃，同一请求不会执行两次 | `TestUnaryNestedServiceNamesExecuteOnce` |
+| 30 | 单消息形态的拒绝状态只发往通过 `validateInbox` 的回复地址；非法地址丢弃，服务端不会向任意 subject 发布 | `TestRejectUnaryDropsInvalidReply` |

@@ -77,11 +77,11 @@ type Service struct {
 	// poolRoutes maps a route token to its call without taking mu on the
 	// delivery path. Entries are added by register and removed by cleanup.
 	poolRoutes sync.Map
-	// cancelRoutes maps a client stream token to a version 3 unary call. It is
-	// written by dispatchUnaryV3 and read by dispatchCancel, both on NATS
+	// cancelRoutes maps a client stream token to a single-message unary call. It
+	// is written by dispatchUnary and read by dispatchCancel, both on NATS
 	// callback goroutines, so a sync.Map keeps the broadcast path lock-free.
 	cancelRoutes sync.Map
-	// unaryLive counts version 3 unary calls. It is guarded by mu because
+	// unaryLive counts single-message unary calls. It is guarded by mu because
 	// Shutdown waits for it; cancelRoutes has no length.
 	unaryLive int
 

@@ -41,10 +41,10 @@ func cancelCallSubject(prefix, service, streamID string) string {
 	return prefix + "." + service + "." + cancelToken + "." + streamID
 }
 
-// unaryCall is the client side of a version 3 unary RPC: one request message
-// and one response message, with no handshake and no server-owned request
-// inbox. It shares the transport's response-inbox pool with the frame-based
-// calls, so the subscription footprint is unchanged.
+// unaryCall is the client side of a single-message unary RPC: one request
+// message and one response message, with no handshake and no server-owned
+// request inbox. It shares the transport's response-inbox pool with the
+// frame-based calls, so the subscription footprint is unchanged.
 //
 // Send publishes the request once; Receive blocks until the single response is
 // delivered, the call's context ends, or the transport shuts the call down.
@@ -86,8 +86,8 @@ type unaryCall struct {
 var _ connect.ClientStream = (*unaryCall)(nil)
 var _ clientCall = (*unaryCall)(nil)
 
-// newUnaryCall builds one version 3 unary call and registers its token in the
-// transport's response-inbox pool.
+// newUnaryCall builds one single-message unary call and registers its token in
+// the transport's response-inbox pool.
 func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryCall, error) {
 	subject, err := subjectForProcedure(t.opts.subjectPrefix, spec.Procedure)
 	if err != nil {
@@ -200,7 +200,8 @@ func (c *unaryCall) abort(err error) {
 	c.cleanup()
 }
 
-// SendHeaders is a no-op: a version 3 unary call has no separate header frame.
+// SendHeaders is a no-op: a single-message unary call has no separate header
+// frame.
 func (c *unaryCall) SendHeaders() error { return nil }
 
 // CloseSend is a no-op: the single request message already ended the request
@@ -218,7 +219,7 @@ func (c *unaryCall) Send(msg any) error {
 	}
 	if c.sent {
 		c.mu.Unlock()
-		return errorf(connect.CodeInternal, "a version 3 unary call accepts exactly one request message")
+		return errorf(connect.CodeInternal, "a single-message unary call accepts exactly one request message")
 	}
 	c.mu.Unlock()
 
@@ -234,7 +235,7 @@ func (c *unaryCall) Send(msg any) error {
 		return err
 	}
 	header := map[string][]string{}
-	setHeaderInt(header, headerProtocolVersion, protocolVersion3)
+	setHeaderInt(header, headerProtocolVersion, protocolVersion)
 	setHeader(header, headerProcedure, c.spec.Procedure)
 	setHeader(header, headerCodec, c.opts.sendCodec)
 	setHeader(header, headerContentEncoding, c.requestCoding)
@@ -338,19 +339,6 @@ func (c *unaryCall) Receive(msg any) (retErr error) {
 			}
 		}
 		c.applyTrailers(header)
-		return remote
-	}
-	// A version 2 server answers an unrecognized request with an end frame, so
-	// a version 3 client talking to it reports the server's status instead of
-	// a decode failure. That is one side of the version 3 hard cut.
-	if kind := singleHeaderValue(header, headerFrame); kind == string(frameEnd) {
-		remote, _, decodeErr := decodeEndStream(raw.Data)
-		if decodeErr != nil {
-			return decodeErr
-		}
-		if remote == nil {
-			return errorf(connect.CodeInternal, "server closed the call without a response")
-		}
 		return remote
 	}
 	// The frame path counts message payloads against the stream budget; one

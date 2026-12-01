@@ -36,7 +36,7 @@ func cancelServiceSubject(prefix, service string) string {
 }
 
 // reservedCancelMethod reports whether a procedure's method name collides with
-// the version 3 cancellation subtree. A method named "_cancel" is safe: the
+// the cancellation subtree. A method named "_cancel" is safe: the
 // cancellation wildcard requires a token after "_cancel", so the two subjects
 // never overlap. A slashed method such as "_cancel/status" is not safe: its
 // subject is <prefix>.<service>._cancel.status, which matches the cancellation
@@ -45,10 +45,9 @@ func reservedCancelMethod(method string) bool {
 	return strings.HasPrefix(method, cancelToken+"/")
 }
 
-// streamIDFromResponseInbox extracts the per-call token from a version 2 style
-// response inbox: <inboxPrefix>.<transport>.<streamID>.resp. A version 3 client
-// reuses that shape, so the server can address the call's cancellation without
-// the client having told it anything extra.
+// streamIDFromResponseInbox extracts the per-call token from a response inbox:
+// <inboxPrefix>.<transport>.<streamID>.resp. The server can address the call's
+// cancellation without the client having told it anything extra.
 func streamIDFromResponseInbox(inboxPrefix, subject string) (string, error) {
 	rest, ok := strings.CutPrefix(subject, inboxPrefix+".")
 	if !ok {
@@ -64,12 +63,12 @@ func streamIDFromResponseInbox(inboxPrefix, subject string) (string, error) {
 	return tokens[1], nil
 }
 
-// serverUnaryCall is the server side of a version 3 unary RPC. It implements
-// the three methods connect.Server needs and publishes exactly one response
-// message: the successful body, or a status in the headers.
+// serverUnaryCall is the server side of a single-message unary RPC. It
+// implements the three methods connect.Server needs and publishes exactly one
+// response message: the successful body, or a status in the headers.
 //
-// Receive never blocks: the request already arrived with the open, so it
-// decodes the buffered payload. Send publishes immediately.
+// Receive never blocks: the request already arrived as the single request
+// message, so it decodes the buffered payload. Send publishes immediately.
 type serverUnaryCall struct {
 	service *Service
 	conn    *nats.Conn
@@ -105,8 +104,8 @@ type serverUnaryCall struct {
 
 var _ connect.ServerStream = (*serverUnaryCall)(nil)
 
-// newServerUnaryCall decodes the request headers of one version 3 message and
-// prepares the call. It never blocks.
+// newServerUnaryCall decodes the request headers of one single-message request
+// and prepares the call. It never blocks.
 func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats.Msg) (*serverUnaryCall, error) {
 	header, err := canonicalizeHeaders(msg.Header)
 	if err != nil {
@@ -329,8 +328,8 @@ func (c *serverUnaryCall) Receive(msg any) error {
 	return nil
 }
 
-// SendHeaders is a no-op: a version 3 unary response is one message, and its
-// headers travel with it.
+// SendHeaders is a no-op: a single-message unary response is one message, and
+// its headers travel with it.
 func (c *serverUnaryCall) SendHeaders() error { return nil }
 
 // Send publishes the single response message. A second Send is a programming
@@ -442,9 +441,10 @@ func (c *serverUnaryCall) cleanup() {
 	})
 }
 
-// registerUnary adds a version 3 call to the cancel map and to the live count
-// Shutdown waits on. It reports false when the service is already closed, so a
-// dispatch that raced Shutdown cannot start a handler after drain began.
+// registerUnary adds a single-message unary call to the cancel map and to the
+// live count Shutdown waits on. It reports false when the service is already
+// closed, so a dispatch that raced Shutdown cannot start a handler after drain
+// began.
 func (s *Service) registerUnary(call *serverUnaryCall) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -465,8 +465,9 @@ func (s *Service) unregisterUnary(streamID string) {
 	s.mu.Unlock()
 }
 
-// snapshotUnaryCalls returns the version 3 calls that were live when Shutdown
-// began. No call can register after closed is set, so the snapshot is complete.
+// snapshotUnaryCalls returns the single-message unary calls that were live when
+// Shutdown began. No call can register after closed is set, so the snapshot is
+// complete.
 func (s *Service) snapshotUnaryCalls() []*serverUnaryCall {
 	var calls []*serverUnaryCall
 	s.cancelRoutes.Range(func(_, value any) bool {
@@ -478,10 +479,10 @@ func (s *Service) snapshotUnaryCalls() []*serverUnaryCall {
 	return calls
 }
 
-// dispatchUnaryV3 handles one version 3 single-message unary request. It runs
+// dispatchUnary handles one single-message unary request. It runs
 // on the subscription callback goroutine, so everything except starting the
 // handler goroutine stays local and non-blocking.
-func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
+func (s *Service) dispatchUnary(service string, msg *nats.Msg) {
 	if msg.Reply == "" {
 		return
 	}
@@ -522,13 +523,13 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 		))
 		return
 	}
-	if version != protocolVersion3 {
+	if version != protocolVersion {
 		s.rejectUnaryRequest(msg, procedure, errorf(
 			connect.CodeUnimplemented,
 			"unsupported %s %d: this server speaks version %d",
 			headerProtocolVersion,
 			version,
-			protocolVersion3,
+			protocolVersion,
 		))
 		return
 	}
@@ -603,10 +604,10 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 	go call.run()
 }
 
-// rejectUnary answers a rejected version 3 request with a status response: one
-// message, no body. The reply subject came from the peer, so it is validated
-// before it is used as a publish target; an invalid one is dropped, exactly as
-// the version 2 reject path does.
+// rejectUnary answers a rejected single-message request with a status response:
+// one message, no body. The reply subject came from the peer, so it is
+// validated before it is used as a publish target; an invalid one is dropped,
+// exactly as the frame reject path does.
 func (s *Service) rejectUnary(reply string, err error) {
 	if invalid := validateInbox(s.opts.inboxPrefix, reply, serverToClient); invalid != nil {
 		if s.opts.logger != nil {

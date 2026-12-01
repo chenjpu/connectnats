@@ -506,6 +506,40 @@ func TestServerEarlyTermination(t *testing.T) {
 	}
 }
 
+// TestServerRejectsFrameUnaryOpen pins the shape discriminator: unary is a
+// single message, so an open frame that declares unary is not served. Rejecting
+// it here keeps the handler from running and the server from publishing a frame
+// response no peer reads (protocol.md §13.1).
+func TestServerRejectsFrameUnaryOpen(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	ran := make(chan struct{}, 1)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: connect.Spec{Procedure: testPingProcedure, StreamType: connect.StreamTypeUnary},
+		Handler: func(context.Context, connect.Spec, connect.ServerStream) error {
+			ran <- struct{}{}
+			return nil
+		},
+	})
+	service, err := Mount(conn, server)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawCall(t, conn, testPingProcedure, "unary")
+	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
+	endErr, _ := call.expectEnd()
+	natstest.RequireCode(t, endErr, connect.CodeUnimplemented)
+	select {
+	case <-ran:
+		t.Fatal("handler ran for a frame-based unary open")
+	default:
+	}
+	call.expectSilence()
+}
+
 func TestServerIgnoresInvalidReply(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)

@@ -30,8 +30,8 @@ import (
 // could answer. The caller can only observe Canceled, so it must not infer
 // that the business operation did not happen.
 //
-// That no end frame follows a cancel is covered separately by
-// TestServerClientCancelSendsNoEnd; this test records the business-side
+// That no frame follows a cancel is covered separately by
+// TestServerFramesAfterCancelInvisible; this test records the business-side
 // commit and the client-side failure in the same RPC.
 func TestCommittedButCanceled(t *testing.T) {
 	t.Parallel()

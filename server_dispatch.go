@@ -35,7 +35,7 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 	// A single-message request has no Connect-Frame. Its absence is the
 	// discriminator for the unary form; the version header is checked inside.
 	if _, isFrame := msg.Header[headerFrame]; !isFrame {
-		s.dispatchUnaryV3(service, msg)
+		s.dispatchUnary(service, msg)
 		return
 	}
 	frame, err := parseFrame(msg.Header, msg.Data)
@@ -109,9 +109,9 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 		))
 		return
 	}
-	// The server owns the request inbox in version 2: the client learns the
-	// full subject from ready. The token is server-generated so a client cannot
-	// choose (or collide with) another call's routing key.
+	// The server owns the request inbox: the client learns the full subject
+	// from ready. The token is server-generated so a client cannot choose (or
+	// collide with) another call's routing key.
 	routeToken := nuid.Next()
 	reqInbox := s.poolPrefix + routeToken + "." + inboxRequestSuffix
 	stream := newServerStream(
