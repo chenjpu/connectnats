@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | Draft v0.2（设计阶段） |
+| 状态 | v0.2 待发布（设计已收敛） |
 | 适用版本 | connect-go v2（`connectrpc.com/connect/v2`）、nats.go v1.56+ |
 | 语义基准 | connect 协议与服务端/客户端契约；不引入 connect 之外的概念 |
 | 关联文档 | [protocol.md](protocol.md)、[development-plan.md](development-plan.md)、[decisions.md](decisions.md) |
@@ -1043,9 +1043,9 @@ func WithMetrics(Metrics) Option
 | Q2 | v1 是否引入字节窗口，还是仅消息窗口 | 待决 |
 | Q3 | 未知方法的 `Spec.StreamType` 是否允许客户端声明 | 已关闭：core 固定 `Bidi`，改由传输层 reader 按声明值判定（protocol.md §5.3） |
 | Q4 | `Mount` 之后如何支持动态注册（`Service.Reload`） | 待决 |
-| Q5a | 客户端是否对响应收件箱做多路复用（每 `Transport` 一条通配订阅） | 待决；不改线协议，后向兼容。实测收益 ≈ 每次调用省 1 RTT：本机 11–33µs，真实集群（RTT 0.25ms）0.40ms、占顺序一元 17–19%，见 decisions.md「Q5a 收益实测」 |
-| Q5b | 服务端是否对请求收件箱做多路复用（每服务一条通配订阅） | 待决；属于破坏性变更，v0.2 之后再评估 |
+| Q5a | 客户端是否对响应收件箱做多路复用（每 `Transport` 一条通配订阅） | 已关闭：v0.2 已实现（ADR-028）。实测收益 ≈ 每次调用省 1 RTT：本机 11–33µs，真实集群（RTT 0.25ms）0.40ms、占顺序一元 17–19%，见 decisions.md「Q5a 收益实测」 |
+| Q5b | 服务端是否对请求收件箱做多路复用（每服务一条通配订阅） | 已关闭：v0.2 已实现（ADR-029），随协议 v2 硬切；订阅足迹与并发无关 |
 | Q6 | 是否内置 unary 重试拦截器（仅当 `IdempotencyLevel` 允许） | 待决 |
 | Q7 | 是否引入 `Connect-Retryable` header（仅未派发时置位） | 待决 |
 
-已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-026。
+已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-029。

@@ -19,6 +19,15 @@
 - `WithStreamMaxBytes`：接收缓冲的本地上界，客户端与服务端都生效；按压缩后的线上字节计数，不含 header。
 - `StreamMetrics.PendingMessages`/`PendingBytes`：流结束时仍未被应用消费的消息数与 payload 字节数，在 `StreamEnded` 回调中报告。
 
+### 升级说明（v0.1 → v0.2，破坏性）
+
+- 协议硬切到 v2，v0.1 与 v0.2 不互通；客户端与服务端必须同时升级。v2 服务端对 v1 的 `open` 返回 `Unimplemented`。
+- `open` 不再携带 `Connect-Request-Subject`；服务端在 `ready` 中返回分配的请求 subject。客户端在 `ready` 之前只能发送 `open`。
+- 服务端每个 `Service` 只保留一条 `<inboxPrefix>.<instanceToken>.*.req` 订阅；请按此调整 NATS ACL 与 `max_subscriptions` 预期，订阅足迹不再随并发增长。
+- 默认值：`WithReadMaxBytes` 为 4 MiB；`WithStreamMaxBytes` 默认关闭（`WithWindow(0)` 时必须显式设置）；`WithMaxConcurrentCalls(0)` 表示不限。
+- 新增 `Transport.Close` / `Transport.Shutdown`；不会关闭调用方持有的 `*nats.Conn`。
+- 完整发布门禁与回滚步骤见 [`docs/v0.2-release-checklist.md`](docs/v0.2-release-checklist.md)。
+
 ## [v0.1.0] - 2026-11-30
 
 首个可用版本：基于 connect-go v2 的 NATS 传输。

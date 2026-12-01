@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | Draft v0.2（规范性文档） |
+| 状态 | v0.2 待发布（规范性文档） |
 | 协议版本 | `2`（`Connect-Protocol-Version: 2`） |
 | 语义基准 | connect-go v2 的 `connect.Spec` / `connect.ClientStream` / `connect.ServerStream` / `connect.CallInfo` / `connect.Error` |
 | 关联文档 | [design.md](design.md)、[development-plan.md](development-plan.md)、[decisions.md](decisions.md) |
@@ -703,23 +703,27 @@ server: ← end
 
 ## 14. 一致性检查清单（实现自测）
 
-- [ ] `open` 内嵌消息占用 `Seq=1`，后续帧从 `2` 开始。
-- [ ] `ready` 之前只允许 `open`，`close-send`/`credit`/`ping` 均排队到 `ready` 之后。
-- [ ] `open` 内嵌消息时 `Connect-Has-Message: 1` 与 payload 同时存在；空消息不被误判为「无消息」。
-- [ ] `end` 是 `respInbox` 的最后一条，`cancel` 是 `reqInbox` 的最后一条。
-- [ ] `end` 的 `metadata` 在 `Receive` 返回 `io.EOF` 之前写入 `ResponseTrailer`。
-- [ ] `end` 的 `error.code` 未知时保留 message/details 并落到 `Unknown`。
-- [ ] 客户端从 `end` 解出的错误标记了 `WithRemote()`。
-- [ ] `Connect-Consumed` 单调不减，丢一帧不会导致永久卡死。
-- [ ] `sent - consumed <= peerWindow` 在发送前校验。
-- [ ] header 名 canonicalize 后再比较；CR/LF 在发送前拒绝。
-- [ ] `-Bin` 值使用 `connect.EncodeBinaryHeader`；`error.details[].debug` 是 JSON 值而非 base64。
-- [ ] `Connect-Window`/`Connect-Seq`/`Connect-Consumed` 的数值解析拒绝负数与溢出。
-- [ ] 服务端对 `respInbox` 做前缀与通配符校验；`ready` 中的 `reqInbox` 做结构校验。
-- [ ] `open` 中出现 `Connect-Request-Subject` 时被忽略，不影响路由或校验。
-- [ ] v1 的 `open`（`Connect-Protocol-Version: 1`）返回 `Unimplemented`。
-- [ ] 控制帧与 `end` 不压缩；`Connect-Compressed` 只在编码非 `identity` 时出现。
-- [ ] `end` 的 JSON 不经过消息 codec，因此 codec 协商失败时错误仍能表达。
-- [ ] `ready` 之前的 `end`（提前终止）被当作正常终止处理，reader 不会卡在等 `ready`。
-- [ ] `Status` 状态消息（尤其 `503`）在解析帧之前被识别，映射为 `Unavailable`。
-- [ ] 客户端响应池与服务端请求池都检查 `subscription.Dropped()`；每流队列满时以非阻塞方式报告 `DataLoss`，不影响其他流。
+「证据」列指向覆盖该条的测试；`go test -count=1 ./...` 全绿即表示这些条目通过。`TestServerEarlyTermination` 的 `unknown codec` 子用例只通过 `end` 回传错误，不经过消息 codec。
+
+| # | 检查项 | 证据 |
+|---|---|---|
+| 1 | `open` 内嵌消息占用 `Seq=1`，后续帧从 `2` 开始 | `TestSeqGate`、`TestServerUnaryRoundTrip` |
+| 2 | `ready` 之前只允许 `open`，`close-send`/`credit`/`ping` 均排队到 `ready` 之后 | `TestClientRejectsFramesBeforeReady`、`TestClientToleratesControlFramesBeforeReady` |
+| 3 | `open` 内嵌消息时 `Connect-Has-Message: 1` 与 payload 同时存在；空消息不被误判为「无消息」 | `TestValidateOpenEmptyMessage`、`TestValidateOpenExtras`、`TestServerEarlyTermination` |
+| 4 | `end` 是 `respInbox` 的最后一条，`cancel` 是 `reqInbox` 的最后一条 | `TestServerClientCancelSendsNoEnd`、`TestClientLateFrameAfterEndInvisible`、`TestServerFramesAfterCancelInvisible` |
+| 5 | `end` 的 `metadata` 在 `Receive` 返回 `io.EOF` 之前写入 `ResponseTrailer` | `TestServerStreamTrailers` |
+| 6 | `end` 的 `error.code` 未知时保留 message/details 并落到 `Unknown` | `TestEndStreamUnknownCode` |
+| 7 | 客户端从 `end` 解出的错误标记了 `WithRemote()` | `TestEndStreamRoundTrip` |
+| 8 | `Connect-Consumed` 单调不减，丢一帧不会导致永久卡死 | `TestSendWindow`、`TestFlowControlDetectsDroppedFrames` |
+| 9 | `sent - consumed <= peerWindow` 在发送前校验 | `TestFlowControlPeerExceedsWindow`、`TestFlowControlClientRejectsExcessMessages` |
+| 10 | header 名 canonicalize 后再比较；CR/LF 在发送前拒绝 | `TestCanonicalizeHeaders`、`TestMetadataRejectsCRLF` |
+| 11 | `-Bin` 值使用 `connect.EncodeBinaryHeader`；`error.details[].debug` 是 JSON 值而非 base64 | `TestMetadataRoundTrip`、`TestEndStreamRoundTrip` |
+| 12 | `Connect-Window`/`Connect-Seq`/`Connect-Consumed` 的数值解析拒绝负数与溢出 | `TestParseDecimal`、`TestHeaderInt` |
+| 13 | 服务端对 `respInbox` 做前缀与通配符校验；`ready` 中的 `reqInbox` 做结构校验 | `TestServerIgnoresInvalidReply`、`TestValidateReadyRejectsBadRequestSubject`、`TestValidateInbox` |
+| 14 | `open` 中出现 `Connect-Request-Subject` 时被忽略，不影响路由或校验 | `TestValidateOpenIgnoresRequestSubject`、`TestServerIgnoresInjectedRequestInbox` |
+| 15 | v1 的 `open`（`Connect-Protocol-Version: 1`）返回 `Unimplemented` | `TestServerRejectsVersionOneOpen`、`TestServerEarlyTermination` |
+| 16 | 控制帧与 `end` 不压缩；`Connect-Compressed` 只在编码非 `identity` 时出现 | `TestCompressionOnlyWrapsMessages` |
+| 17 | `end` 的 JSON 不经过消息 codec，因此 codec 协商失败时错误仍能表达 | `TestServerEarlyTermination`（`unknown codec` 子用例只靠 `end` 回传错误） |
+| 18 | `ready` 之前的 `end`（提前终止）被当作正常终止处理，reader 不会卡在等 `ready` | `TestClientAcceptsEarlyEnd` |
+| 19 | `Status` 状态消息（尤其 `503`）在解析帧之前被识别，映射为 `Unavailable` | `TestClientUnaryNoResponders` |
+| 20 | 客户端响应池与服务端请求池都检查 `subscription.Dropped()`；每流队列满时以非阻塞方式报告 `DataLoss`，不影响其他流 | `TestNextPoolDrop`、`TestTransportPoolOverflowIsIsolated`、`TestStreamBudgetClientRejectsSlowConsumer` |
