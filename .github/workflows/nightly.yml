@@ -49,10 +49,11 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # In-process NATS, all four RPC shapes, plus transport churn. The test
-      # fails on any DataLoss/Internal/Unavailable terminal code, so this is a
-      # regression gate, not a load report. Race detection is affordable here
-      # because the run is bounded by wall-clock time.
+      # In-process NATS, all four RPC shapes, plus transport churn. Workers stop
+      # issuing calls before the deadline, so the test treats every error as a
+      # regression; it also fails if live heap or goroutine counts grow during
+      # the run. Race detection is affordable because the run is bounded by
+      # wall-clock time.
       #
       # A 24h pass is a manual run on a long-lived machine:
       #   CONNECTNATS_SOAK_DURATION=24h go test -race -run '^TestSoak$' -timeout=25h .

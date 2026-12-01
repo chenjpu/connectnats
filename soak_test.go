@@ -40,19 +40,35 @@ const soakDurationEnv = "CONNECTNATS_SOAK_DURATION"
 // CONNECTNATS_SOAK_DURATION is set, so ordinary CI stays fast.
 //
 // The test drives all four RPC shapes from several goroutines and churns client
-// transports alongside them. It fails on any terminal code that indicates a
-// transport or protocol fault (DataLoss, Internal, Unavailable, Unknown);
-// Canceled and DeadlineExceeded are expected from the deliberately abandoned
-// calls. Goroutine leaks are caught by TestMain's goleak check.
+// transports alongside them. Workers stop issuing calls one call-timeout before
+// the soak ends, so the soak's own deadline never aborts a call and every error
+// is treated as a transport or protocol fault; a call that silently hangs for
+// its per-call budget fails the run. Late in the run it compares live heap and
+// goroutine counts against a warmup sample, so a leak that scales with the call
+// count fails instead of only showing up in the log. Goroutine leaks are also
+// caught by TestMain's goleak check.
 func TestSoak(t *testing.T) {
 	raw := strings.TrimSpace(os.Getenv(soakDurationEnv))
 	if raw == "" {
 		t.Skipf("%s is not set; the nightly workflow runs this for an hour", soakDurationEnv)
 	}
 	duration, err := time.ParseDuration(raw)
-	if err != nil || duration < time.Second {
-		t.Fatalf("%s = %q, want a Go duration of at least 1s", soakDurationEnv, raw)
+	if err != nil || duration < 5*time.Second {
+		t.Fatalf("%s = %q, want a Go duration of at least 5s", soakDurationEnv, raw)
 	}
+
+	// Workers stop issuing calls one call-timeout before the soak ends, so the
+	// soak's own deadline never aborts a call. Any error is therefore a real
+	// fault; a normal shutdown cannot be mistaken for one.
+	callTimeout := duration / 10
+	if callTimeout > 5*time.Second {
+		callTimeout = 5 * time.Second
+	}
+	if callTimeout < time.Second {
+		callTimeout = time.Second
+	}
+	start := time.Now()
+	issueUntil := start.Add(duration - callTimeout - 500*time.Millisecond)
 
 	conn, _ := natstest.RunServer(t)
 	server := connect.NewServer()
@@ -117,10 +133,20 @@ func TestSoak(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), duration)
 	defer cancel()
+	issueCtx, stopIssuing := context.WithDeadline(ctx, issueUntil)
+	defer stopIssuing()
+
+	warmup := duration / 10
+	if warmup < 250*time.Millisecond {
+		warmup = 250 * time.Millisecond
+	}
+	if warmup > 30*time.Second {
+		warmup = 30 * time.Second
+	}
+	steadyAt := start.Add(issueUntil.Sub(start) * 9 / 10)
 
 	var (
 		ok       atomic.Int64
-		canceled atomic.Int64
 		errMu    sync.Mutex
 		firstErr error
 	)
@@ -129,6 +155,8 @@ func TestSoak(t *testing.T) {
 		defer errMu.Unlock()
 		if firstErr == nil {
 			firstErr = err
+			// Stop the other workers instead of running out the whole soak.
+			cancel()
 		}
 	}
 
@@ -138,19 +166,17 @@ func TestSoak(t *testing.T) {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			for i := 0; ctx.Err() == nil; i++ {
-				callCtx, cancelCall := context.WithTimeout(ctx, 5*time.Second)
+			for i := 0; issueCtx.Err() == nil; i++ {
+				callCtx, cancelCall := context.WithTimeout(ctx, callTimeout)
 				err := soakCall(callCtx, client, i)
 				cancelCall()
-				switch {
-				case err == nil:
-					ok.Add(1)
-				case soakExpected(err):
-					canceled.Add(1)
-				default:
+				if err != nil {
+					// Calls are no longer issued near the end, so any error is a
+					// transport or protocol fault rather than an orderly stop.
 					record(fmt.Errorf("worker %d call %d: %w", worker, i, err))
 					return
 				}
+				ok.Add(1)
 			}
 		}(worker)
 	}
@@ -164,7 +190,7 @@ func TestSoak(t *testing.T) {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-issueCtx.Done():
 				return
 			case <-ticker.C:
 			}
@@ -173,7 +199,7 @@ func TestSoak(t *testing.T) {
 				record(fmt.Errorf("churn NewTransport: %w", err))
 				return
 			}
-			callCtx, churnCancel := context.WithTimeout(ctx, 5*time.Second)
+			callCtx, churnCancel := context.WithTimeout(ctx, callTimeout)
 			var res wrapperspb.StringValue
 			err = connect.NewClient(churn).CallUnary(
 				callCtx,
@@ -186,7 +212,7 @@ func TestSoak(t *testing.T) {
 				record(fmt.Errorf("churn Close: %w", closeErr))
 				return
 			}
-			if err != nil && !soakExpected(err) {
+			if err != nil {
 				record(fmt.Errorf("churn call: %w", err))
 				return
 			}
@@ -194,7 +220,28 @@ func TestSoak(t *testing.T) {
 		}
 	}()
 
+	// Sample live resources while the soak is running: a leak that grows with
+	// the call count must fail here, not only after the process exits.
+	samples := make(chan soakSample, 2)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if !waitUntil(ctx, start.Add(warmup)) {
+			return
+		}
+		samples <- sampleSoakResources()
+		if !waitUntil(ctx, steadyAt) {
+			return
+		}
+		samples <- sampleSoakResources()
+	}()
+
 	wg.Wait()
+	close(samples)
+	var measured []soakSample
+	for sample := range samples {
+		measured = append(measured, sample)
+	}
 
 	if firstErr != nil {
 		t.Fatalf("soak failed: %v", firstErr)
@@ -202,16 +249,66 @@ func TestSoak(t *testing.T) {
 	if ok.Load() == 0 {
 		t.Fatal("soak completed no calls")
 	}
-	var mem runtime.MemStats
-	runtime.ReadMemStats(&mem)
+	if len(measured) == 2 {
+		baseline, steady := measured[0], measured[1]
+		if grown := steady.goroutines - baseline.goroutines; grown > 8 {
+			t.Errorf("goroutines grew from %d to %d during the soak", baseline.goroutines, steady.goroutines)
+		}
+		if steady.heapBytes > baseline.heapBytes*4+(64<<20) {
+			t.Errorf(
+				"live heap grew from %d MiB to %d MiB during the soak",
+				baseline.heapBytes>>20,
+				steady.heapBytes>>20,
+			)
+		}
+		t.Logf(
+			"soak growth: heap %dMiB -> %dMiB, goroutines %d -> %d",
+			baseline.heapBytes>>20,
+			steady.heapBytes>>20,
+			baseline.goroutines,
+			steady.goroutines,
+		)
+	}
+	final := sampleSoakResources()
 	t.Logf(
-		"soak: duration=%v ok=%d canceled=%d heap=%dMiB goroutines=%d",
+		"soak: duration=%v ok=%d heap=%dMiB goroutines=%d",
 		duration,
 		ok.Load(),
-		canceled.Load(),
-		mem.HeapAlloc>>20,
-		runtime.NumGoroutine(),
+		final.heapBytes>>20,
+		final.goroutines,
 	)
+}
+
+// soakSample is one live-resource reading. HeapBytes comes from HeapAlloc
+// immediately after a forced collection, so it approximates live data rather
+// than allocation rate.
+type soakSample struct {
+	goroutines int
+	heapBytes  uint64
+}
+
+func sampleSoakResources() soakSample {
+	runtime.GC()
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	return soakSample{goroutines: runtime.NumGoroutine(), heapBytes: mem.HeapAlloc}
+}
+
+// waitUntil sleeps until deadline and reports whether it got there before the
+// context ended.
+func waitUntil(ctx context.Context, deadline time.Time) bool {
+	delay := time.Until(deadline)
+	if delay <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // soakCall runs one RPC shape, cycling with the iteration so every shape gets
@@ -294,17 +391,4 @@ func soakCall(ctx context.Context, client *connect.Client, i int) error {
 		}
 		return nil
 	}
-}
-
-// soakExpected reports whether err is a normal consequence of a canceled or
-// expired call rather than a transport or protocol fault.
-func soakExpected(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	switch connect.CodeOf(err) {
-	case connect.CodeCanceled, connect.CodeDeadlineExceeded:
-		return true
-	}
-	return false
 }

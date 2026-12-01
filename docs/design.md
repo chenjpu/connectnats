@@ -694,7 +694,7 @@ handler 返回 → 发 `end` → 从实例池移除该调用的路由。客户�
 - 跨越重连的流若序号出现缺口 → `DataLoss`；若服务端实例与流的订阅一并消失（重启）→ 客户端在保活超时内以 `Unavailable` 终止，不挂起；
 - `reconnect_test.go` 用固定端口重启进程内 nats-server 覆盖后一种情况：旧服务端连接 `NoReconnect`，客户端 `MaxReconnects(-1)` 并挂 `ReconnectHandler`，重连后仅靠保活超时结束流；
 - `fault_test.go` 覆盖两个没有终止帧可等的故障：服务端在 `ready` 前消失（客户端只能靠保活超时得到 `Unavailable`），以及业务已提交后实例失联（调用方看到 `Unavailable`，不能据此判断业务是否执行）；
-- `soak_test.go` 由 `CONNECTNATS_SOAK_DURATION` 开启，夜间跑 1 小时：四种 RPC 加传输层 churn，出现 `DataLoss`/`Internal`/`Unavailable` 即失败；24 小时长稳在长驻机器上手动执行；
+- `soak_test.go` 由 `CONNECTNATS_SOAK_DURATION` 开启，夜间跑 1 小时：四种 RPC 加传输层 churn；在截止前一个调用超时处停止发新调用，因此任何错误都判失败，并比对运行中的堆与 goroutine 增长；24 小时长稳在长驻机器上手动执行；
 - route/leaf 拓扑断开与网络分区的复现按 2026-12-02 裁决搁置（没有可用的外部环境），整机重启与滚动重试已分别由上面两个用例保留等价证据；
 - v1 不做断点续传；需要续传用 JetStream 或由应用重新开流。
 
