@@ -133,8 +133,41 @@ func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryC
 		t.abandon()
 		return nil, err
 	}
+	t.opts.streamStarted(call.metricsInfo())
 	go call.watchContext()
 	return call, nil
+}
+
+// metricsInfo is the immutable identity reported to Metrics callbacks.
+func (c *unaryCall) metricsInfo() StreamMetrics {
+	return StreamMetrics{
+		StreamID:      c.streamID,
+		Procedure:     c.spec.Procedure,
+		StreamType:    c.spec.StreamType,
+		Subscriptions: c.t.SubscriptionCount(),
+		StartedAt:     c.startedAt,
+	}
+}
+
+// metricsEndInfo adds the duration of a released call.
+func (c *unaryCall) metricsEndInfo() StreamMetrics {
+	info := c.metricsInfo()
+	info.Duration = time.Since(c.startedAt)
+	return info
+}
+
+// outcome is the terminal error reported to Metrics: nil for a call that
+// received its response, and the terminal error otherwise.
+func (c *unaryCall) outcome() *connect.Error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.terminalErr != nil {
+		return connectErrorOf(c.terminalErr)
+	}
+	if c.received {
+		return nil
+	}
+	return errorf(connect.CodeUnknown, "call released before a response arrived")
 }
 
 // id returns the token the transport routes this call's responses by.
@@ -393,5 +426,6 @@ func (c *unaryCall) cleanup() {
 	c.cleanupOnce.Do(func() {
 		c.cancel()
 		c.releaseSlot()
+		c.opts.streamEnded(c.metricsEndInfo(), c.outcome())
 	})
 }

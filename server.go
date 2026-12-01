@@ -72,6 +72,10 @@ type Service struct {
 	// poolRoutes maps a route token to its call without taking mu on the
 	// delivery path. Entries are added by register and removed by cleanup.
 	poolRoutes sync.Map
+	// cancelRoutes maps a client stream token to a version 3 unary call. It is
+	// written by dispatchUnaryV3 and read by dispatchCancel, both on NATS
+	// callback goroutines, so a sync.Map keeps the broadcast path lock-free.
+	cancelRoutes sync.Map
 
 	mu      sync.Mutex
 	streams map[*serverStream]struct{}
@@ -152,6 +156,22 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 			return nil, fmt.Errorf("connectnats: subscribe %q: %w", subject, subErr)
 		}
 		service.subs = append(service.subs, subscription)
+	}
+	if opts.protocolVersion3 {
+		// The cancellation subtree is a plain subscription, not a queue group:
+		// a replica must see every cancel because it cannot know which replica
+		// the queue group picked. The handler only does a map lookup.
+		for _, name := range services {
+			cancelSubject := cancelServiceSubject(opts.subjectPrefix, name)
+			cancelSub, cancelErr := conn.Subscribe(cancelSubject, func(msg *nats.Msg) {
+				service.dispatchCancel(msg)
+			})
+			if cancelErr != nil {
+				service.unsubscribeAll()
+				return nil, fmt.Errorf("connectnats: subscribe %q: %w", cancelSubject, cancelErr)
+			}
+			service.subs = append(service.subs, cancelSub)
+		}
 	}
 	// The pool flush covers the service subscriptions as well, so a client
 	// cannot open a call before both are visible to the NATS server.

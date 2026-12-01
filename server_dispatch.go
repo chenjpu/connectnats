@@ -32,6 +32,22 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 	if msg == nil || s.isClosed() {
 		return
 	}
+	// A version 3 single-message request has no Connect-Frame. Its absence is
+	// the discriminator; the version header is checked inside.
+	if _, isFrame := msg.Header[headerFrame]; !isFrame {
+		if !s.opts.protocolVersion3 {
+			// Version 2 has no single-message form. Answer in the version 2
+			// shape so a version 3 client can still read the status.
+			s.rejectOpen(msg, errorf(
+				connect.CodeUnimplemented,
+				"protocol version %d is not enabled on this server",
+				protocolVersion3,
+			))
+			return
+		}
+		s.dispatchUnaryV3(service, msg)
+		return
+	}
 	frame, err := parseFrame(msg.Header, msg.Data)
 	if err != nil {
 		s.rejectOpen(msg, err)
@@ -65,6 +81,16 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 	}
 	singleRequest := spec.StreamType == connect.StreamTypeUnary ||
 		spec.StreamType == connect.StreamTypeServer
+	if s.opts.protocolVersion3 && req.streamType == connect.StreamTypeUnary {
+		// Unary is a hard cut in version 3: a frame-based unary open is a
+		// version 2 call, and this server does not serve version 2 unary.
+		s.rejectOpen(msg, errorf(
+			connect.CodeUnimplemented,
+			"unary calls must use protocol version %d",
+			protocolVersion3,
+		))
+		return
+	}
 
 	requestCoding, responseCoding, err := negotiateCompression(
 		req.contentCoding,
