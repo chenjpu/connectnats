@@ -82,11 +82,12 @@ CumSum: sent 3, running total 6
 `.pb.go` 与 `ping.connect.go` 已提交，克隆后无需生成即可运行。修改 `.proto` 后重新生成：
 
 ```bash
+go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
 go install connectrpc.com/connect/v2/cmd/protoc-gen-connect-go@v2.0.0
 go generate ./example
 ```
 
-需要 `protoc`、`protoc-gen-go` 与 `protoc-gen-connect-go` 都在 `PATH` 上。生成命令在
+需要 `protoc`（生成文件记录为 v6.33.5）、`protoc-gen-go` 与 `protoc-gen-connect-go` 都在 `PATH` 上。版本要与 `ping.pb.go` 头部的注释一致，否则重新生成会产生与语义无关的 diff。生成命令在
 [`generate.go`](generate.go)，采用 `paths=source_relative`，输出位置与 `.proto` 目录对应。
 
 ## 测试
