@@ -281,7 +281,7 @@ func TestMountGroupsProceduresByService(t *testing.T) {
 		echoMethod("/acme.one.v1.One/Bar", "bar:"),
 		echoMethod("/acme.two.v1.Two/Baz", "baz:"),
 	)
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -321,7 +321,7 @@ func TestMountRejectsInvalidOptions(t *testing.T) {
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
-			if service, err := legacyMount(conn, server, testCase.opt); err == nil {
+			if service, err := Mount(conn, server, testCase.opt); err == nil {
 				_ = service.Shutdown(context.Background())
 				t.Fatal("want error, got nil")
 			}
