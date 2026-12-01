@@ -19,6 +19,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nuid"
 )
 
 // dispatch handles one open frame delivered on the subscription for service.
@@ -77,7 +78,7 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 
 	if req.hasMessage {
 		// The message embedded in open occupies the stream budget before a
-		// handler exists; reject it here so no slot or subscription is created.
+		// handler exists; reject it here so no slot or route is created.
 		if budgetErr := (streamBudget{limit: s.opts.streamMaxBytes}).admit(0, len(req.payload)); budgetErr != nil {
 			s.reject(msg.Reply, budgetErr)
 			return
@@ -92,10 +93,18 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 		))
 		return
 	}
-	stream := newServerStream(s, req, spec, singleRequest, requestCoding, responseCoding, msg.Subject, msg.Reply)
+	// The server owns the request inbox in version 2: the client learns the
+	// full subject from ready. The token is server-generated so a client cannot
+	// choose (or collide with) another call's routing key.
+	routeToken := nuid.Next()
+	reqInbox := s.poolPrefix + routeToken + "." + inboxRequestSuffix
+	stream := newServerStream(
+		s, req, spec, singleRequest, requestCoding, responseCoding,
+		msg.Subject, msg.Reply, routeToken, reqInbox,
+	)
 	if !s.register(stream) {
 		s.release()
-		s.reject(msg.Reply, errorf(connect.CodeUnavailable, "server is shutting down"))
+		s.reject(msg.Reply, errorf(connect.CodeUnavailable, "server is not accepting calls"))
 		return
 	}
 	s.opts.streamStarted(stream.metricsInfo())
@@ -159,15 +168,18 @@ func (s *Service) release() {
 	s.sem.release()
 }
 
-// register adds stream to the active set. It reports false when the service is
-// shutting down, in which case the caller must not start the stream.
+// register adds stream to the active set and installs its pool route, so the
+// request-inbox demux can reach it. It reports false when the service is
+// shutting down or the pool is gone, in which case the caller must not start
+// the stream.
 func (s *Service) register(stream *serverStream) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || s.poolClosed {
 		return false
 	}
 	s.streams[stream] = struct{}{}
+	s.poolRoutes.Store(stream.routeToken, stream)
 	return true
 }
 

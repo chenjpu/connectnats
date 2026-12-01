@@ -125,9 +125,10 @@ func validateSubjectPrefix(prefix string) error {
 }
 
 // validateInbox checks that subject is a well-formed inbox for the given
-// direction under inboxPrefix. The server subscribes to the client's request
-// inbox and publishes to the client's response inbox, so a lax check here
-// would let a peer make the server subscribe to ">" or publish into "$SYS.>".
+// direction under inboxPrefix. The server validates the response inbox before
+// publishing to it, so a lax check would let a peer make the server publish
+// into "$SYS.>" or a wildcard. Version 2 generates the request inbox on the
+// server, so only response inboxes cross the trust boundary.
 func validateInbox(inboxPrefix, subject string, dir direction) error {
 	if subject == "" {
 		return errorf(connect.CodeInternal, "inbox subject must not be empty")
@@ -136,8 +137,8 @@ func validateInbox(inboxPrefix, subject string, dir direction) error {
 	if !strings.HasPrefix(subject, prefix) {
 		return errorf(connect.CodeInternal, "inbox %q must start with %q", subject, prefix)
 	}
-	if strings.ContainsAny(subject, " \t\r\n*>") {
-		return errorf(connect.CodeInternal, "inbox %q must not contain whitespace or wildcards", subject)
+	if strings.ContainsAny(subject, " \t\r\n*/>") {
+		return errorf(connect.CodeInternal, "inbox %q must not contain whitespace, wildcards, or '/'", subject)
 	}
 	if strings.HasSuffix(subject, ".") {
 		return errorf(connect.CodeInternal, "inbox %q must not end with '.'", subject)
@@ -158,6 +159,33 @@ func validateInbox(inboxPrefix, subject string, dir direction) error {
 	}
 	if got := tokens[len(tokens)-1]; got != want {
 		return errorf(connect.CodeInternal, "inbox %q must end with %q, got %q", subject, want, got)
+	}
+	return nil
+}
+
+// validateRequestSubject checks the request inbox a server returns in ready.
+// The client does not know the server's inbox prefix, so this is a structural
+// check: a non-empty, wildcard-free subject with at least three tokens that
+// ends in ".req". ACLs remain the boundary against publishing into a subtree
+// the client's credentials may not write to.
+func validateRequestSubject(subject string) error {
+	if subject == "" {
+		return errorf(connect.CodeInternal, "request inbox must not be empty")
+	}
+	if strings.ContainsAny(subject, " \t\r\n*>") {
+		return errorf(connect.CodeInternal, "request inbox %q must not contain whitespace or wildcards", subject)
+	}
+	if strings.HasSuffix(subject, ".") || !strings.HasSuffix(subject, "."+inboxRequestSuffix) {
+		return errorf(connect.CodeInternal, "request inbox %q must end with %q", subject, "."+inboxRequestSuffix)
+	}
+	tokens := strings.Split(subject, ".")
+	if len(tokens) < 3 {
+		return errorf(connect.CodeInternal, "request inbox %q must have at least three tokens", subject)
+	}
+	for _, token := range tokens {
+		if token == "" {
+			return errorf(connect.CodeInternal, "request inbox %q contains an empty token", subject)
+		}
 	}
 	return nil
 }

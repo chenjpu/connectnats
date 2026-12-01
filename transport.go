@@ -148,7 +148,7 @@ func (t *Transport) openPool() error {
 	flushErr := t.conn.FlushWithContext(flushCtx)
 	flushCancel()
 	if flushErr == nil {
-		if rejected := poolRejection(previous, t.conn.LastError()); rejected != nil {
+		if rejected := poolRejection(previous, t.conn.LastError(), "response inbox pool"); rejected != nil {
 			_ = sub.Unsubscribe()
 			return rejected
 		}
@@ -162,19 +162,19 @@ func (t *Transport) openPool() error {
 	return nil
 }
 
-// poolRejection maps an asynchronous SUB error that appeared while the pool
+// poolRejection maps an asynchronous SUB error that appeared while a pool
 // subscription was being set up. nats.go delivers both codes connection-wide,
 // without a subject, so this is the only point where a rejected pool can be
-// detected.
-func poolRejection(previous, current error) error {
+// detected. what names the pool in the error message.
+func poolRejection(previous, current error, what string) error {
 	if current == nil || (previous != nil && errors.Is(current, previous)) {
 		return nil
 	}
 	switch {
 	case errors.Is(current, nats.ErrMaxSubscriptionsExceeded):
-		return errorf(connect.CodeResourceExhausted, "NATS rejected the response inbox pool: %v", current).WithCause(current)
+		return errorf(connect.CodeResourceExhausted, "NATS rejected the %s: %v", what, current).WithCause(current)
 	case errors.Is(current, nats.ErrPermissionViolation):
-		return errorf(connect.CodePermissionDenied, "NATS denied the response inbox pool: %v", current).WithCause(current)
+		return errorf(connect.CodePermissionDenied, "NATS denied the %s: %v", what, current).WithCause(current)
 	default:
 		return nil
 	}

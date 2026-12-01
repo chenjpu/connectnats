@@ -19,11 +19,13 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"connectrpc.com/connect/v2"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nuid"
 )
 
 // protocolName is the value reported in CallInfo.Protocol.
@@ -52,9 +54,30 @@ type Service struct {
 	sem       callLimiter
 	keepalive *keepaliveLoop
 
+	// poolPrefix roots every request inbox this instance hands out:
+	// <inboxPrefix>.<instanceToken>. The client learns the full subject from
+	// ready. In version 2 the server owns the request inbox, so credit, cancel,
+	// and close-send can only reach the instance that accepted the open.
+	poolPrefix string
+	poolSub    *nats.Subscription
+	// poolFrames is the connection buffer for the whole instance. Messages are
+	// demultiplexed to a per-call queue and never block the NATS callback.
+	poolFrames chan *nats.Msg
+	// poolGone closes when the pool subscription disappears: Shutdown ran, the
+	// connection closed, or NATS closed the subscription.
+	poolGone     chan struct{}
+	poolGoneOnce sync.Once
+	// poolDone closes when the demux goroutine has exited.
+	poolDone chan struct{}
+	// poolRoutes maps a route token to its call without taking mu on the
+	// delivery path. Entries are added by register and removed by cleanup.
+	poolRoutes sync.Map
+
 	mu      sync.Mutex
 	streams map[*serverStream]struct{}
 	closed  bool
+	// poolClosed reports that the pool is gone, so no new call can be routed.
+	poolClosed bool
 	// drained closes once Shutdown has started and the last in-flight call has
 	// finished. Every Shutdown caller waits on it, so concurrent calls observe
 	// the same completion without extra goroutines.
@@ -102,14 +125,18 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 	sort.Strings(services)
 
 	service := &Service{
-		conn:      conn,
-		server:    server,
-		opts:      opts,
-		routes:    routes,
-		sem:       newCallLimiter(opts.maxConcurrent),
-		keepalive: newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout),
-		streams:   make(map[*serverStream]struct{}),
-		drained:   make(chan struct{}),
+		conn:       conn,
+		server:     server,
+		opts:       opts,
+		routes:     routes,
+		sem:        newCallLimiter(opts.maxConcurrent),
+		keepalive:  newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout),
+		poolPrefix: opts.inboxPrefix + "." + nuid.Next() + ".",
+		poolFrames: make(chan *nats.Msg, poolQueueCapacity(opts)),
+		poolGone:   make(chan struct{}),
+		poolDone:   make(chan struct{}),
+		streams:    make(map[*serverStream]struct{}),
+		drained:    make(chan struct{}),
 	}
 	for _, name := range services {
 		subject := serviceSubject(opts.subjectPrefix, name)
@@ -126,11 +153,118 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		}
 		service.subs = append(service.subs, subscription)
 	}
-	if err := conn.FlushTimeout(mountFlushTimeout); err != nil {
+	// The pool flush covers the service subscriptions as well, so a client
+	// cannot open a call before both are visible to the NATS server.
+	if err := service.openPool(); err != nil {
 		service.unsubscribeAll()
-		return nil, fmt.Errorf("connectnats: flush subscriptions: %w", err)
+		return nil, err
 	}
 	return service, nil
+}
+
+// openPool subscribes to the request-inbox pool and flushes it. Every call this
+// instance accepts is addressed through one wildcard subscription,
+// <inboxPrefix>.<instanceToken>.*.req, so the subscription footprint does not
+// grow with concurrency.
+//
+// A rejected pool is reported at Mount instead of surfacing later as a call
+// that never receives its follow-up frames: nats.go delivers the SUB error at
+// connection level, so a flush and a LastError comparison are the only signal.
+func (s *Service) openPool() error {
+	subject := s.poolPrefix + "*." + inboxRequestSuffix
+	previous := s.conn.LastError()
+	sub, err := s.conn.ChanSubscribe(subject, s.poolFrames)
+	if err != nil {
+		return errorf(connect.CodeUnavailable, "subscribe request inbox pool %q: %v", subject, err).WithCause(err)
+	}
+	sub.SetClosedHandler(func(string) { s.onPoolClosed() })
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), mountFlushTimeout)
+	flushErr := s.conn.FlushWithContext(flushCtx)
+	flushCancel()
+	if flushErr == nil {
+		if rejected := poolRejection(previous, s.conn.LastError(), "request inbox pool"); rejected != nil {
+			_ = sub.Unsubscribe()
+			return rejected
+		}
+	}
+	if flushErr != nil {
+		_ = sub.Unsubscribe()
+		return errorf(connect.CodeUnavailable, "flush request inbox pool %q: %v", subject, flushErr).WithCause(flushErr)
+	}
+	s.poolSub = sub
+	go s.runPool(sub)
+	return nil
+}
+
+// onPoolClosed records that the subscription is gone. It runs on the
+// connection's close path with the connection lock held, so it only signals the
+// demux goroutine (ADR-023).
+func (s *Service) onPoolClosed() {
+	s.poolGoneOnce.Do(func() { close(s.poolGone) })
+}
+
+// runPool demultiplexes the request-inbox pool until it disappears. Messages
+// are routed by the server-generated route token only; Connect-Stream stays a
+// diagnostic header and is never trusted for addressing. sub is passed in so
+// the demux never reads a field that Shutdown clears.
+func (s *Service) runPool(sub *nats.Subscription) {
+	defer close(s.poolDone)
+	for {
+		select {
+		case <-s.poolGone:
+			s.abortAllStreams(errorf(connect.CodeUnavailable, "request inbox pool closed"))
+			return
+		case msg := <-s.poolFrames:
+			if dropped, err := sub.Dropped(); err == nil && dropped > 0 {
+				// Frames were lost inside nats.go, so no call can know which
+				// ones went missing. Fail every call rather than let it hang.
+				s.abortAllStreams(errorf(
+					connect.CodeDataLoss,
+					"request inbox pool dropped %d messages", dropped,
+				))
+				return
+			}
+			s.dispatchPool(msg)
+		}
+	}
+}
+
+// dispatchPool delivers one pool message to its call without blocking. A call
+// that is no longer registered has already published its end frame, so dropping
+// the message here is safe.
+func (s *Service) dispatchPool(msg *nats.Msg) {
+	rest, ok := strings.CutPrefix(msg.Subject, s.poolPrefix)
+	if !ok {
+		return
+	}
+	token, ok := strings.CutSuffix(rest, "."+inboxRequestSuffix)
+	if !ok || token == "" || strings.Contains(token, ".") {
+		return
+	}
+	value, ok := s.poolRoutes.Load(token)
+	if !ok {
+		return
+	}
+	stream, ok := value.(*serverStream)
+	if !ok {
+		return
+	}
+	stream.deliver(msg)
+}
+
+// abortAllStreams ends every registered call with err and refuses new ones. It
+// runs when the pool disappears and on Shutdown.
+func (s *Service) abortAllStreams(err *connect.Error) {
+	s.mu.Lock()
+	s.poolClosed = true
+	streams := make([]*serverStream, 0, len(s.streams))
+	for stream := range s.streams {
+		streams = append(streams, stream)
+	}
+	s.mu.Unlock()
+	for _, stream := range streams {
+		stream.abortWith(err)
+	}
 }
 
 // Shutdown stops accepting new RPCs and ends the ones in flight.
@@ -212,12 +346,17 @@ func (s *Service) flushShutdown(ctx context.Context) {
 
 // takeSubscriptions removes the service subscriptions and returns the ones it
 // removed, so the caller can flush once for the unsubscribes and its own
-// publishes.
+// publishes. The request-inbox pool is removed with them.
 func (s *Service) takeSubscriptions() []*nats.Subscription {
 	s.mu.Lock()
 	subs := s.subs
 	s.subs = nil
+	poolSub := s.poolSub
+	s.poolSub = nil
 	s.mu.Unlock()
+	if poolSub != nil {
+		subs = append(subs, poolSub)
+	}
 	for _, subscription := range subs {
 		_ = subscription.Unsubscribe()
 	}

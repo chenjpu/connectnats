@@ -164,12 +164,15 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		capacity = t.opts.readBuffer + controlSlack
 	}
 	stream := &clientStream{
-		conn:           t.conn,
-		opts:           t.opts,
-		spec:           spec,
-		streamID:       streamID,
-		subject:        subject,
-		reqInbox:       t.poolPrefix + streamID + "." + inboxRequestSuffix,
+		conn:     t.conn,
+		opts:     t.opts,
+		spec:     spec,
+		streamID: streamID,
+		subject:  subject,
+		// The request inbox is server-owned in version 2: it arrives in ready
+		// and is filled in by handleReady before any follow-up frame can be
+		// published.
+		reqInbox:       "",
 		respInbox:      t.poolPrefix + streamID + "." + inboxResponseSuffix,
 		codec:          t.opts.codec(t.opts.sendCodec),
 		compressor:     t.opts.compressor(t.opts.sendCompression),
@@ -197,7 +200,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		info.ResponseEncoding = encodingIdentity
 		info.TransportInfo = &ClientInfo{
 			StreamID:        streamID,
-			RequestSubject:  stream.reqInbox,
+			RequestSubject:  "", // filled in by ready: the server owns it
 			ResponseSubject: stream.respInbox,
 			ServerURL:       t.conn.ConnectedUrlRedacted(),
 		}
@@ -592,7 +595,6 @@ func (s *clientStream) publishOpenLocked(hasMessage bool, payload []byte, compre
 	setHeader(frame.header, headerStreamType, streamTypeToken(s.spec.StreamType))
 	setHeader(frame.header, headerCodec, s.opts.sendCodec)
 	setHeader(frame.header, headerContentEncoding, s.requestCoding)
-	setHeader(frame.header, headerRequestSubject, s.reqInbox)
 	setHeaderInt(frame.header, headerWindow, int64(s.recv.limit))
 	setHeaderBool(frame.header, headerHasMessage, hasMessage)
 	setHeaderBool(frame.header, headerCompressed, compressed)
@@ -799,6 +801,11 @@ func (s *clientStream) handleReady(frame *frame) bool {
 		return false
 	}
 
+	if ready.requestInbox == s.respInbox {
+		s.abort(errorf(connect.CodeInternal, "request inbox and response inbox must differ"))
+		return false
+	}
+
 	s.mu.Lock()
 	if s.ready {
 		s.mu.Unlock()
@@ -806,12 +813,16 @@ func (s *clientStream) handleReady(frame *frame) bool {
 		return false
 	}
 	s.ready = true
+	s.reqInbox = ready.requestInbox
 	s.responseCoding = ready.contentCoding
 	s.decompressor = s.opts.compressor(ready.contentCoding)
 	s.send.limit = ready.window
 	if s.info != nil {
 		s.info.Codec = ready.codec
 		s.info.ResponseEncoding = ready.contentCoding
+		if clientInfo, ok := s.info.TransportInfo.(*ClientInfo); ok && clientInfo != nil {
+			clientInfo.RequestSubject = ready.requestInbox
+		}
 		for key, values := range ready.responseHeader.All() {
 			s.info.ResponseHeader().SetValues(key, append([]string(nil), values...))
 		}
@@ -1042,7 +1053,7 @@ func (s *clientStream) onContextDone() {
 
 	if opened && !ready {
 		// The handshake is still open, so there is nothing to cancel yet. Keep
-		// the response inbox for the grace period instead of leaving the
+		// the response route for the grace period instead of leaving the
 		// handler to run until its keepalive timeout.
 		s.stopInOpening()
 		return
@@ -1054,7 +1065,7 @@ func (s *clientStream) onContextDone() {
 }
 
 // stopInOpening handles a local termination that happens before the server has
-// answered ready. protocol.md §10.5 requires the client to stay subscribed for
+// answered ready. protocol.md §10.5 requires the client to keep its route for
 // a short grace period: a ready that is already in flight can then still be
 // answered with cancel, and the handler stops immediately instead of waiting
 // for its keepalive timeout. The grace runs in the background so neither Close
@@ -1076,7 +1087,7 @@ func (s *clientStream) stopInOpening() {
 }
 
 // openingGracePeriod returns how long a cancel during the opening handshake
-// stays subscribed: min(keepalive interval, 5s).
+// keeps its pool route: min(keepalive interval, 5s).
 func (s *clientStream) openingGracePeriod() time.Duration {
 	grace := s.opts.keepaliveInterval
 	if grace <= 0 || grace > maxOpeningGracePeriod {

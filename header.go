@@ -48,8 +48,10 @@ const (
 )
 
 // protocolVersion is the only Connect-over-NATS wire version this package
-// speaks.
-const protocolVersion = 1
+// speaks. Version 2 moved the request inbox to the server: open no longer
+// carries Connect-Request-Subject, and ready returns the subject the client
+// must publish its follow-up frames to.
+const protocolVersion = 2
 
 // errorf builds a *connect.Error with a formatted message. Wire-layer code
 // never wraps a cause: the peer only ever sees code and message.

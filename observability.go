@@ -32,8 +32,10 @@ type ServerInfo struct {
 	// Subject is the open subject the call arrived on, such as
 	// "connect.rpc.acme.ping.v1.PingService.Ping".
 	Subject string
-	// RequestSubject is the inbox the client publishes later request frames
-	// on (Connect-Request-Subject). The service subscribes to it.
+	// RequestSubject is the server-assigned inbox the client publishes later
+	// request frames on, sent back in the ready frame
+	// (Connect-Request-Subject). The service routes it through its
+	// per-instance inbox pool instead of subscribing per call.
 	RequestSubject string
 	// ResponseSubject is the inbox the service publishes responses on, taken
 	// from the open message's reply subject.
@@ -55,6 +57,8 @@ type ClientInfo struct {
 	// call. It is shared with the server through the open frame.
 	StreamID string
 	// RequestSubject is the inbox the client publishes request frames on.
+	// The server assigns it and returns it in the ready frame, so this field
+	// stays empty until ready arrives.
 	RequestSubject string
 	// ResponseSubject is the inbox the client subscribes to for responses.
 	ResponseSubject string

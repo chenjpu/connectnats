@@ -31,7 +31,10 @@
 // is published on a per-procedure subject so that queue groups can balance
 // calls across service instances; after that, all frames stay on the two
 // per-RPC subjects, which keeps a stream pinned to the instance that accepted
-// it. Unary, server-streaming, client-streaming, and bidirectional-streaming
+// it. Neither side subscribes per call: the client pools every response inbox
+// under one wildcard subscription per Transport, and the server pools every
+// request inbox under one per Service, so the subscription footprint does not
+// grow with concurrency. Unary, server-streaming, client-streaming, and bidirectional-streaming
 // RPCs share the same framing, flow-control, deadline, and cancellation
 // machinery. Keepalive is shared: one loop covers every stream of a Transport or
 // Service, so idle streams do not each own a timer goroutine. Termination uses
@@ -39,8 +42,7 @@
 // response trailer in a single frame.
 //
 // Logging is opt-in: the transport is silent unless WithLogger supplies a
-// logger, and then it records only protocol violations, handler panics, and
-// streams that could not be set up.
+// logger, and then it records only protocol violations and handler panics.
 //
 // Delivery is at-most-once: core NATS does not retransmit, so a gap in the
 // per-direction sequence is reported as connect.CodeDataLoss, and a lost end

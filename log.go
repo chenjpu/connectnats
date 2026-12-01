@@ -21,7 +21,6 @@ import "connectrpc.com/connect/v2"
 const (
 	msgProtocolError = "connectnats: protocol error"
 	msgHandlerPanic  = "connectnats: panic in handler"
-	msgTransportFail = "connectnats: stream setup failed"
 	msgDroppedEnd    = "connectnats: dropping end frame for an invalid reply inbox"
 )
 
@@ -56,22 +55,6 @@ func (o *options) logPanic(streamID, procedure, subject string, recovered any, s
 		"subject", subject,
 		"panic", recovered,
 		"stack", string(stack),
-	)
-}
-
-// logTransportFailure records a stream that could not be set up, such as a
-// failed request-inbox subscription. It is not a protocol violation, so it is
-// logged at error level with the underlying cause.
-func (o *options) logTransportFailure(streamID, procedure, subject string, err error) {
-	if o == nil || o.logger == nil {
-		return
-	}
-	o.logger.Error(
-		msgTransportFail,
-		"stream", streamID,
-		"procedure", procedure,
-		"subject", subject,
-		"error", err.Error(),
 	)
 }
 

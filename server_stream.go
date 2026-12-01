@@ -51,6 +51,7 @@ type serverStream struct {
 	decompressor connect.Compressor
 
 	streamID      string
+	routeToken    string
 	subject       string
 	reqInbox      string
 	respInbox     string
@@ -59,7 +60,12 @@ type serverStream struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	sub *nats.Subscription
+	// frames carries the request-inbox messages routed to this call. The pool
+	// demux goroutine writes with a non-blocking send; a full queue closes
+	// overflow and the reader reports DataLoss for this call alone.
+	frames       chan *nats.Msg
+	overflow     chan struct{}
+	overflowOnce sync.Once
 
 	mu   sync.Mutex
 	cond *sync.Cond
@@ -105,7 +111,7 @@ func newServerStream(
 	spec connect.Spec,
 	singleRequest bool,
 	requestCoding, responseCoding string,
-	subject, respInbox string,
+	subject, respInbox, routeToken, reqInbox string,
 ) *serverStream {
 	var (
 		ctx    context.Context
@@ -125,12 +131,15 @@ func newServerStream(
 		compressor:    service.opts.compressor(responseCoding),
 		decompressor:  service.opts.compressor(requestCoding),
 		streamID:      req.streamID,
+		routeToken:    routeToken,
 		subject:       subject,
-		reqInbox:      req.requestInbox,
+		reqInbox:      reqInbox,
 		respInbox:     respInbox,
 		singleRequest: singleRequest,
 		ctx:           ctx,
 		cancel:        cancel,
+		frames:        make(chan *nats.Msg, serverQueueCapacity(service.opts)),
+		overflow:      make(chan struct{}),
 		seq:           newSeqGate(1),
 		recv:          recvWindow{limit: service.opts.window},
 		budget:        streamBudget{limit: service.opts.streamMaxBytes},
@@ -162,7 +171,7 @@ func newServerStream(
 		ResponseEncoding: responseCoding,
 		TransportInfo: &ServerInfo{
 			Subject:         subject,
-			RequestSubject:  req.requestInbox,
+			RequestSubject:  reqInbox,
 			ResponseSubject: respInbox,
 			StreamID:        req.streamID,
 			QueueGroup:      queueGroupFor(service.opts.queueGroup, req.service),
@@ -175,40 +184,22 @@ func newServerStream(
 	return stream
 }
 
-// run subscribes to the request inbox, publishes ready, and serves the call.
-// The subscription exists before ready is published, so a client that waits for
-// ready cannot publish into the void.
+// serverQueueCapacity is the per-call queue size. The window bounds msg frames,
+// and controlSlack reserves room for close-send, cancel, credit, and ping so a
+// full data window cannot starve them. With no window, the configured read
+// buffer is the data capacity.
+func serverQueueCapacity(opts *options) int {
+	if opts.window == 0 {
+		return opts.readBuffer + controlSlack
+	}
+	return opts.window + controlSlack
+}
+
+// run publishes ready and serves the call. The route is registered before this
+// goroutine starts, so a client that publishes after ready always finds it.
 func (s *serverStream) run() {
 	defer s.service.finish(s)
 
-	capacity := s.opts.window + controlSlack
-	if s.opts.window == 0 {
-		// The queue also carries control frames (close-send, cancel, credit,
-		// ping), so the configured read buffer is data capacity and the slack
-		// stays reserved.
-		capacity = s.opts.readBuffer + controlSlack
-	}
-	frames := make(chan *nats.Msg, capacity)
-	subscription, err := s.conn.ChanSubscribe(s.reqInbox, frames)
-	if err != nil {
-		s.opts.logTransportFailure(s.streamID, s.spec.Procedure, s.subject, err)
-		s.service.reject(s.respInbox, errorf(connect.CodeUnavailable, "subscribe request inbox: %v", err))
-		s.cleanup()
-		return
-	}
-	s.sub = subscription
-	// The client only publishes after ready, so the subscription must be known
-	// to the NATS server before ready is. FlushWithContext requires a deadline,
-	// so bound the round trip even when the call itself has no timeout.
-	flushCtx, flushCancel := context.WithTimeout(s.ctx, mountFlushTimeout)
-	flushErr := s.conn.FlushWithContext(flushCtx)
-	flushCancel()
-	if flushErr != nil {
-		s.opts.logTransportFailure(s.streamID, s.spec.Procedure, s.subject, flushErr)
-		s.service.reject(s.respInbox, errorf(connect.CodeUnavailable, "flush request inbox subscription: %v", flushErr))
-		s.cleanup()
-		return
-	}
 	if err := s.sendReady(); err != nil {
 		s.cleanup()
 		return
@@ -218,7 +209,7 @@ func (s *serverStream) run() {
 	s.keepalive = s.service.keepalive.register(s)
 
 	go s.watchContext()
-	go s.readLoop(frames)
+	go s.readLoop()
 
 	s.finalize(s.callServer())
 }
@@ -269,18 +260,21 @@ func (s *serverStream) timeout() {
 	s.cond.Broadcast()
 }
 
-// readLoop consumes the request inbox. It keeps running while the handler
-// works, so credit, cancel, and keepalives are handled even when the handler
-// never calls Receive.
-func (s *serverStream) readLoop(frames <-chan *nats.Msg) {
+// readLoop consumes the per-call request queue. It keeps running while the
+// handler works, so credit, cancel, and keepalives are handled even when the
+// handler never calls Receive.
+func (s *serverStream) readLoop() {
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case msg, ok := <-frames:
-			if !ok {
-				return
-			}
+		case <-s.overflow:
+			s.terminate(errorf(
+				connect.CodeDataLoss,
+				"request queue overflowed: the peer sent faster than the handler drained",
+			))
+			return
+		case msg := <-s.frames:
 			if !s.handleInbound(msg) {
 				return
 			}
@@ -288,16 +282,25 @@ func (s *serverStream) readLoop(frames <-chan *nats.Msg) {
 	}
 }
 
+// deliver routes one pool message to this call without blocking. A full queue
+// marks the call for DataLoss; the pool and every other call keep working.
+func (s *serverStream) deliver(msg *nats.Msg) {
+	select {
+	case <-s.overflow:
+		return
+	default:
+	}
+	select {
+	case s.frames <- msg:
+	default:
+		s.overflowOnce.Do(func() { close(s.overflow) })
+	}
+}
+
 // handleInbound processes one frame from the request inbox and reports whether
 // the reader should keep going.
 func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 	s.clock.markSeen()
-	if s.sub != nil {
-		if dropped, err := s.sub.Dropped(); err == nil && dropped > 0 {
-			s.terminate(errorf(connect.CodeDataLoss, "NATS subscription dropped %d messages", dropped))
-			return false
-		}
-	}
 	frame, err := parseFrame(msg.Header, msg.Data)
 	if err != nil {
 		s.terminate(err)
@@ -657,6 +660,7 @@ func (s *serverStream) sendReady() error {
 	setHeader(frame.header, headerCodec, s.info.Codec)
 	setHeader(frame.header, headerContentEncoding, s.info.ResponseEncoding)
 	setHeaderInt(frame.header, headerWindow, int64(s.recv.limit))
+	setHeader(frame.header, headerRequestSubject, s.reqInbox)
 	return s.publishLocked(s.respInbox, frame, nil)
 }
 
@@ -796,13 +800,12 @@ func (s *serverStream) publishEndLocked(err *connect.Error, trailer *connect.Hea
 	return publishErr
 }
 
-// cleanup releases the subscription and the call context exactly once.
+// cleanup releases the route and the call context exactly once. Removing the
+// route first makes every later frame on the old request subject invisible.
 func (s *serverStream) cleanup() {
 	s.cleanupOnce.Do(func() {
+		s.service.poolRoutes.Delete(s.routeToken)
 		unregisterKeepalive(s.keepalive)
-		if s.sub != nil {
-			_ = s.sub.Unsubscribe()
-		}
 		s.cancel()
 	})
 }
