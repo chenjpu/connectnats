@@ -26,7 +26,6 @@ import (
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nuid"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -799,56 +798,11 @@ func TestUnaryV3HandlerWithoutResponse(t *testing.T) {
 	natstest.RequireCode(t, err, connect.CodeInternal)
 }
 
-// rawSingleMessageStatus publishes one single-message request and returns the
-// status response. It hand-builds the request so a test can omit or corrupt
-// headers the client would otherwise fill in.
-func rawSingleMessageStatus(
-	t *testing.T,
-	conn *nats.Conn,
-	subject string,
-	header nats.Header,
-	payload []byte,
-) *nats.Msg {
-	t.Helper()
-	reply := defaultInboxPrefix + "." + nuid.Next() + "." + nuid.Next() + "." + inboxResponseSuffix
-	sub, err := conn.SubscribeSync(reply)
-	if err != nil {
-		t.Fatalf("subscribe %q: %v", reply, err)
-	}
-	t.Cleanup(func() { _ = sub.Unsubscribe() })
-	if err := conn.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	if err := conn.PublishMsg(&nats.Msg{
-		Subject: subject,
-		Reply:   reply,
-		Header:  header,
-		Data:    payload,
-	}); err != nil {
-		t.Fatalf("publish: %v", err)
-	}
-	if err := conn.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	msg, err := sub.NextMsg(2 * time.Second)
-	if err != nil {
-		t.Fatalf("status not delivered: %v", err)
-	}
-	return msg
-}
-
 // TestUnaryV3RejectsInvalidRequests pins the request validation the frame path
 // applies to an open frame. The single-message form carries the same headers
 // minus the frame marker, so a bad request must fail with the same codes.
 func TestUnaryV3RejectsInvalidRequests(t *testing.T) {
 	t.Parallel()
-	valid := func() nats.Header {
-		return nats.Header{
-			headerProtocolVersion: {"3"}, // protocolVersion3
-			headerProcedure:       {testPingProcedure},
-			headerCodec:           {"proto"},
-		}
-	}
 	cases := []struct {
 		name   string
 		mutate func(nats.Header)
@@ -861,7 +815,7 @@ func TestUnaryV3RejectsInvalidRequests(t *testing.T) {
 		},
 		{
 			name:   "unsupported protocol version",
-			mutate: func(h nats.Header) { h.Set(headerProtocolVersion, "1") },
+			mutate: func(h nats.Header) { h.Set(headerProtocolVersion, "2") },
 			code:   connect.CodeUnimplemented,
 		},
 		{
@@ -902,17 +856,9 @@ func TestUnaryV3RejectsInvalidRequests(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-			header := valid()
-			testCase.mutate(header)
-			msg := rawSingleMessageStatus(t, conn, testOpenSubject, header, nil)
-			if got := msg.Header.Get(headerErrorCode); got != testCase.code.String() {
-				t.Fatalf(
-					"error code = %q, want %q (message %q)",
-					got,
-					testCase.code,
-					msg.Header.Get(headerErrorMessage),
-				)
-			}
+			call := newRawUnaryCall(t, conn, testPingProcedure)
+			call.sendString("x", testCase.mutate)
+			natstest.RequireCode(t, call.expectError(), testCase.code)
 		})
 	}
 }
