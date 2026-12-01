@@ -589,6 +589,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 | Q5b | 服务端请求收件箱多路复用（每实例一条通配订阅 + 进程内 demux） | 同样省掉服务端 `ChanSubscribe(reqInbox)` + flush | **已完成**（ADR-029）：协议升到 v2 硬切；服务端生成 `routeToken` 并在 `ready` 中返回完整 `reqInbox`；实例级池 + 每流有界队列；v0.1 与 v0.2 不互通 |
 | Q6 | 是否内置 unary 重试拦截器 | 幂等方法在 `Unavailable` 时可自动重试 | **已关闭**：不做；重试留在用户侧，传输层保持 at-most-once |
 | Q7 | 是否引入 `Connect-Retryable` header | 让服务端诚实表达「未派发就已拒绝」 | 待决；只在「尚未派发」时置位，`handler` 执行过则绝不置位。作为可选 header 属于兼容变更，可留到 M7 |
+| Q8 | v0.2 兼容矩阵的口径（测试边界、`ready` 版本错误码、未知 header 证据、矩阵位置与范围） | 决定 V2-P1-5 的验收物与发布说法的可信度 | **待裁决**：7 项（A–G）详见下方「V2-P1-5 兼容矩阵：待裁决项」 |
 
 ### v0.2 范围裁决（2026-12-01）
 
@@ -700,3 +701,97 @@ go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
 - 池订阅在启动时 fail-fast：flush + 前后 `LastError()` 对比，被拒绝的 SUB 映射为 `PermissionDenied`/`ResourceExhausted`，不把运行期悬崖留到调用时。
 
 **顺序**：Q5a（不改线协议，客户端 0 SUB/调用）→ Q5b（`ready` 返回服务端分配的完整 `reqInbox`，服务端 0 SUB/调用；协议升到 v2，硬切，ADR-029 supersede ADR-013 的每流订阅形态）。
+
+### V2-P1-5 兼容矩阵：待裁决项（2026-12-02）
+
+先把待裁决的口径记在这里，再动手改代码或文档正文；未收到明确指令前不改线协议、不改错误码。每项裁决后把状态改为「已裁决」，并在文末「裁决记录」写结论。
+
+**已定事实（不需要再裁决）**
+
+| 事实 | 证据 |
+|---|---|
+| v2 服务端对 `Connect-Protocol-Version != 2` 的 `open` 回 `Unimplemented`，该检查早于其他所有 header；v2 已忽略 `Connect-Request-Subject` | `wire.go:216-235`；`TestServerRejectsVersionOneOpen`（`server_pool_test.go:266`）刻意从 v1 `open` 中删掉 request subject，以证明版本检查在前 |
+| v0.1.0 服务端对 `version != 1` 的 `open` 同样回 `Unimplemented`，也早于它对 `Connect-Request-Subject` 的必需检查（step 7） | `git show v0.1.0:wire.go` 的 `openPolicy.validateOpen`：版本在 step 3（`:171`），request subject 在 step 7（`:214-219`） |
+| 未知 `Connect-Frame` → `Internal`；`end` 的未知 JSON 字段忽略 | `protocol.md` §13 第 3、5 条；`TestEndStreamUnknownFields`（`status_test.go:119`） |
+| 不做能力协商、双版本并行或 per-call 订阅兼容路径 | 上方「v0.2 范围裁决（2026-12-01）」；ADR-029 |
+
+由此可得一个源码级结论：**v1 客户端 → v2 服务端、v2 客户端 → v1 服务端，都停在版本检查，终止码都是 `Unimplemented`**，与 reqInbox 形态无关。后半句没有自动化证据——v0.1.0 的实现不在本仓库中，这正是 A 要裁决的边界。
+
+#### P1-5-A 互通测试的边界 — 待裁决
+
+- 问题：「v1 ↔ v2」用真实 v0.1.0 实现跑，还是用 raw 帧模拟 v1？
+- 证据：两版差异只有版本常量、`open` 的 reqInbox、`ready` 的 reqInbox、服务端每调用订阅；两边的拒绝点都在版本检查（见上表），早于任何 reqInbox 逻辑。已有 `TestServerRejectsVersionOneOpen` 用 v1 形态的 `open` 覆盖了「旧客户端 → 新服务端」。
+- 选项：
+  - (a) raw 帧模拟 v1；「v2 → v1」只在文档里标注为「由 v0.1.0 源码顺序推出，未自动化」；
+  - (b) 把 v0.1.0 作为独立 module 引入或起子进程，做真互通，拿到真实错误码；
+  - (c) 只写文档，不新增任何测试。
+- 倾向：(a)。拒绝发生在版本步，模拟帧走的正是被测路径；(b) 的额外证据只覆盖一段不会再改的旧代码，却要长期维护双份实现与依赖。
+- 状态：待裁决。
+
+#### P1-5-B `ready` 版本不匹配的错误码 — 待裁决
+
+- 问题：客户端收到 `ready` 且 `Connect-Protocol-Version` 与 2 不符时，应回 `Internal` 还是 `Unimplemented`？
+- 证据：现为 `Internal`（`"server speaks version %d, want %d"`，`wire.go:399-408`）；`open` 方向同性质却是 `Unimplemented`（`wire.go:226-235`）；`protocol.md` §12.5 错误映射表**没有**这一行，即当前行为尚未在协议文档固化。
+- 选项：
+  - (a) 保持 `Internal`，补 §12.5 一行与一个客户端用例，并把「`ready` 是服务端对本客户端的回应，版本不符属于对端实现错误」写进 §13；
+  - (b) 改为 `Unimplemented`，与服务端对称，客户端可据此区分「服务端太新/太旧」；代价是在 v0.2 内改变一条已实现路径的终止码，并同步 §12.5、§14 与 CHANGELOG。
+- 倾向：(a)。`Internal` 与 §5.1 中「`ready` 缺必需 header → `Internal`」的既有口径一致；客户端侧的 `Unimplemented` 通常表示「该 RPC 未实现」，与「方法不存在」混淆。
+- 状态：待裁决。
+
+#### P1-5-C `ready` 的版本 header 是否强制 — 待裁决
+
+- 问题：`Connect-Protocol-Version` 在 `ready` 上缺失时，客户端继续接受还是拒绝？
+- 证据：现在接受（只有 `ok && version != protocolVersion` 才报错，`wire.go:399-401`）；`protocol.md` §5.1 表格把 `ready` 标为「可选」，`open` 标为必需（缺失 → `InvalidArgument`，`wire.go:219-225`）。
+- 选项：
+  - (a) 维持可选，在 §13 写明理由；
+  - (b) 改为必需，更严格，但按 §13 第 1 条属破坏性变更，必须升版本号。
+- 倾向：(a)。v0.2 不再改线协议；不对称有依据——客户端在 `open` 里已声明自己的版本，`ready` 的版本是回执而非协商输入。
+- 状态：待裁决。
+
+#### P1-5-D 未知 `Connect-*` header 的容忍是否要测试 — 待裁决
+
+- 问题：§13 第 2 条要求接收方 MUST 忽略未知 `Connect-*` header，要不要补用例？
+- 证据：仓库里没有注入未知 `Connect-*` header 的测试（`end` 的未知字段有 `TestEndStreamUnknownFields`）；`parseFrame` 只读所需 header，不维护白名单，所以「忽略」是结构性的，但没有测试证明。
+- 选项：
+  - (a) 补表驱动用例：`open`/`ready`/`msg`/`headers` 各注入一个未知 `Connect-*`，断言调用照常完成；
+  - (b) 不补，只在 §14 检查清单登记「代码审查结论」。
+- 倾向：(a)。这正是 P1-5 验收里的「新旧 header 变体」，成本约 40 行。
+- 状态：待裁决。
+
+#### P1-5-E 矩阵表放在哪 — 待裁决
+
+- 问题：兼容矩阵写进 `protocol.md` §13，还是新建 `docs/compatibility.md`？
+- 选项：
+  - (a) 并入 §13，并在 §14 检查清单加两行指向测试，避免同一事实两处维护；
+  - (b) 独立文件，`protocol.md`/`README`/`CHANGELOG` 链接过去。
+- 倾向：(a)。矩阵只有 6 格，独立文件会与 §13 漂移。
+- 状态：待裁决。
+
+#### P1-5-F 矩阵覆盖范围 — 待裁决
+
+- 问题：矩阵列哪些组合？
+- 候选（客户端 × 服务端）：
+
+  | 客户端 \ 服务端 | v1 | v2 |
+  |---|---|---|
+  | v1 | 不适用（v0.1.0 自身支持） | `Unimplemented`（已测） |
+  | v2 | `Unimplemented`（源码推出，见 A） | 支持 |
+  | v3（未知） | — | `Unimplemented`（与 v1 同路径） |
+
+  另有「v2 客户端 → v3 服务端」：取决于 B 的裁决，现为 `Internal`。
+- 选项：(a) 全列，并分别标注「已测」「源码推出」「不适用」；(b) 只列 v1 → v2 与 v2 → v1 两格。
+- 倾向：(a)。标注状态比删格更能防止读者把「未测」当成「已验证」。
+- 状态：待裁决。
+
+#### P1-5-G 升级说明的形态 — 待裁决
+
+- 问题：v0.1 → v0.2 的升级说明复用现有位置，还是新增模板？
+- 证据：`CHANGELOG.md` 已有「升级说明（v0.1 → v0.2，破坏性）」段；`docs/v0.2-release-checklist.md` 已引用它。
+- 选项：(a) 复用 CHANGELOG，并在 §13 矩阵旁给出链接；(b) 新建「发布说明模板」文件。
+- 倾向：(a)。模板只在出现第二个破坏性版本时才值得独立。
+- 状态：待裁决。
+
+#### 裁决记录
+
+（收到指令后在此追加：日期、涉及项、结论、影响的文件与测试。）
+
