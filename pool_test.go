@@ -110,9 +110,10 @@ func TestTransportPoolsResponseInbox(t *testing.T) {
 }
 
 // TestTransportPoolFitsSubscriptionLimit checks the budget: with a per
-// connection max_subscriptions of 8, six concurrent calls need one pool, one
-// endpoint, and six request inboxes. Per-call response inboxes would need eight
-// more and stall half the calls.
+// connection max_subscriptions of 8, six concurrent calls need one endpoint
+// subscription, one server request-inbox pool, and one client response-inbox
+// pool. Per-call inboxes on both sides would need twelve more and stall half
+// the calls.
 func TestTransportPoolFitsSubscriptionLimit(t *testing.T) {
 	t.Parallel()
 	const limit = 8
@@ -178,10 +179,10 @@ func TestTransportPoolFitsSubscriptionLimit(t *testing.T) {
 			t.Fatalf("only %d of %d handlers started under max_subscriptions=%d", i, calls, limit)
 		}
 	}
-	// One endpoint subscription, one pool subscription, and one request inbox
-	// per in-flight call: the shared connection is exactly at its limit.
-	if got := conn.NumSubscriptions(); got != limit {
-		t.Fatalf("subscriptions = %d with %d calls in flight, want %d", got, calls, limit)
+	// One endpoint subscription, one server request-inbox pool, and one client
+	// response-inbox pool: the footprint is constant in the number of calls.
+	if got := conn.NumSubscriptions(); got != 3 {
+		t.Fatalf("subscriptions = %d with %d calls in flight, want 3", got, calls)
 	}
 
 	// Close cancels the handlers; they return through ctx.Done and the streams
@@ -263,8 +264,8 @@ func TestTransportPoolClosureEndsCalls(t *testing.T) {
 
 // TestTransportPoolFootprintAtHighConcurrency pins the property at the scale
 // the review measured: hundreds of in-flight calls on one client connection
-// still use a single response inbox subscription. The server side still pays
-// one request inbox per call until Q5b pools it.
+// still use a single response inbox subscription. The server half is covered
+// separately by TestServicePoolFootprintAtHighConcurrency.
 func TestTransportPoolFootprintAtHighConcurrency(t *testing.T) {
 	t.Parallel()
 	const calls = 512

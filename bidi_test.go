@@ -510,27 +510,23 @@ func TestBidiFinalizeOnce(t *testing.T) {
 
 	call := newRawCall(t, conn, testBidiProcedure, "bidi")
 	call.open(nil, nil)
+	call.expect(frameReady)
 	// The burst races the handler's return: some frames arrive before the end,
-	// some after, and neither may produce a second end frame.
+	// some after, and neither may produce a second end frame. Version 2 requires
+	// ready first, since the request inbox is learned from it.
 	for i := 0; i < 50; i++ {
 		call.send(&wrapperspb.StringValue{Value: fmt.Sprint(i)})
 	}
 
-	seenReady, ends := false, 0
+	ends := 0
 	for {
 		frame := nextFrameWithin(t, call, 200*time.Millisecond)
 		if frame == nil {
 			break
 		}
-		switch frame.kind {
-		case frameReady:
-			seenReady = true
-		case frameEnd:
+		if frame.kind == frameEnd {
 			ends++
 		}
-	}
-	if !seenReady {
-		t.Error("no ready frame before the end")
 	}
 	if ends != 1 {
 		t.Errorf("observed %d end frames, want 1", ends)

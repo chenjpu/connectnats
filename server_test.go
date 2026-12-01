@@ -74,7 +74,9 @@ func newRawCall(t *testing.T, conn *nats.Conn, procedure, streamType string) *ra
 		subject:    subject,
 		streamType: streamType,
 		window:     16,
-		// Inboxes are <nuid>.<stream>.<dir> under the inbox prefix.
+		// Version 2 request inboxes are server-assigned; this placeholder only
+		// gives tests a subject no subscriber watches until ready returns the
+		// real one.
 		reqInbox:  nats.NewInbox() + ".raw.req",
 		respInbox: nats.NewInbox() + ".raw.resp",
 	}
@@ -99,7 +101,6 @@ func (c *rawCall) openHeaders(hasMessage bool) map[string][]string {
 	setHeader(headers, headerProcedure, c.procedure)
 	setHeader(headers, headerStreamType, c.streamType)
 	setHeader(headers, headerCodec, "proto")
-	setHeader(headers, headerRequestSubject, c.reqInbox)
 	setHeaderInt(headers, headerWindow, int64(c.window))
 	setHeaderBool(headers, headerHasMessage, hasMessage)
 	return headers
@@ -181,6 +182,13 @@ func (c *rawCall) next() *rawFrame {
 	frame, err := parseFrame(msg.Header, msg.Data)
 	if err != nil {
 		c.t.Fatalf("parseFrame: %v", err)
+	}
+	if frame.kind == frameReady {
+		// Version 2: the server owns the request inbox and returns it here.
+		// Follow-up frames go to this subject, not to the client-guessed one.
+		if values := frame.header[headerRequestSubject]; len(values) == 1 {
+			c.reqInbox = values[0]
+		}
 	}
 	return &rawFrame{kind: frame.kind, header: frame.header, payload: frame.payload}
 }
@@ -426,8 +434,8 @@ func TestServerUnaryRoundTrip(t *testing.T) {
 	if got := headerValue(ready, headerWindow); got != "16" {
 		t.Errorf("ready window = %q, want 16", got)
 	}
-	if got := headerValue(ready, headerProtocolVersion); got != "1" {
-		t.Errorf("ready protocol version = %q, want 1", got)
+	if got := headerValue(ready, headerProtocolVersion); got != "2" {
+		t.Errorf("ready protocol version = %q, want 2", got)
 	}
 
 	call.closeSend()
@@ -548,7 +556,7 @@ func TestServerEarlyTermination(t *testing.T) {
 		},
 		{
 			name:   "unsupported protocol version",
-			mutate: func(h map[string][]string) { setHeaderInt(h, headerProtocolVersion, 2) },
+			mutate: func(h map[string][]string) { setHeaderInt(h, headerProtocolVersion, 1) },
 			code:   connect.CodeUnimplemented,
 		},
 		{
@@ -586,8 +594,9 @@ func TestServerEarlyTermination(t *testing.T) {
 			endErr, _ := call.expectEnd()
 			natstest.RequireCode(t, endErr, testCase.code)
 			call.expectSilence()
-			// No request-inbox subscription was created, so a later frame is
-			// simply dropped by NATS.
+			// Ready never arrived, so the call has no route in the instance
+			// pool; a later frame on the client's placeholder subject is
+			// dropped by NATS.
 			call.closeSend()
 			call.expectSilence()
 		})
@@ -705,13 +714,14 @@ func TestServerConcurrencyLimit(t *testing.T) {
 	first.closeSend()
 }
 
-// TestServerConcurrencyLimitRejectsWithoutSubscribing checks the second half of
-// M7-T2: a rejected call never gets a request-inbox subscription, and the slot
-// accounting returns to zero after the accepted calls finish.
+// TestServerConcurrencyLimitRejectsWithoutRouting checks the second half of
+// M7-T2: a rejected call never gets a request route or any subscription, and
+// the slot accounting returns to zero after the accepted calls finish.
 //
 // The service uses its own connection so that NumSubscriptions counts only
-// server-side subscriptions: one per mounted service plus one per live call.
-func TestServerConcurrencyLimitRejectsWithoutSubscribing(t *testing.T) {
+// server-side subscriptions. Both directions are pooled, so the count is one
+// per mounted service plus the request-inbox pool, no matter how many calls run.
+func TestServerConcurrencyLimitRejectsWithoutRouting(t *testing.T) {
 	t.Parallel()
 	serverConn, srv := natstest.RunServer(t)
 	handled := make(chan struct{}, 2)
@@ -760,9 +770,9 @@ func TestServerConcurrencyLimitRejectsWithoutSubscribing(t *testing.T) {
 			t.Fatal("handler did not start")
 		}
 	}
-	eventually(t, 5*time.Second, "both request inboxes to be subscribed", func() bool {
-		return serverConn.NumSubscriptions() == baseline+2
-	})
+	if got := serverConn.NumSubscriptions(); got != baseline {
+		t.Fatalf("subscriptions = %d with two calls in flight, want %d", got, baseline)
+	}
 
 	// The slot is taken, so these opens are rejected while the accepted calls
 	// are still blocked. No ready frame may precede the end.
@@ -773,8 +783,8 @@ func TestServerConcurrencyLimitRejectsWithoutSubscribing(t *testing.T) {
 		natstest.RequireCode(t, endErr, connect.CodeResourceExhausted)
 		rejected.expectSilence()
 	}
-	if got, want := serverConn.NumSubscriptions(), baseline+2; got != want {
-		t.Fatalf("subscriptions = %d after rejections, want %d (no inbox for rejected calls)", got, want)
+	if got, want := serverConn.NumSubscriptions(), baseline; got != want {
+		t.Fatalf("subscriptions = %d after rejections, want %d (rejected calls add no subscriptions)", got, want)
 	}
 
 	close(release)

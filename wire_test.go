@@ -47,12 +47,11 @@ func testOpenPolicy() openPolicy {
 func testOpenHeaders() map[string][]string {
 	return map[string][]string{
 		headerFrame:           {string(frameOpen)},
-		headerProtocolVersion: {"1"},
+		headerProtocolVersion: {"2"},
 		headerStream:          {"token"},
 		headerProcedure:       {testProcedure},
 		headerStreamType:      {"unary"},
 		headerCodec:           {"proto"},
-		headerRequestSubject:  {testRequestInbox},
 		headerWindow:          {"16"},
 		headerHasMessage:      {"1"},
 	}
@@ -147,6 +146,23 @@ func TestValidateOpenHappyPath(t *testing.T) {
 	}
 }
 
+func TestValidateOpenIgnoresRequestSubject(t *testing.T) {
+	t.Parallel()
+	// Version 2 made the request inbox server-owned. A leftover or hostile
+	// Connect-Request-Subject must not influence validation or routing.
+	for _, inbox := range []string{"_OTHER.nuid.token.req", "_INBOX.>", "$SYS.>", ""} {
+		headers := testOpenHeaders()
+		setHeader(headers, headerRequestSubject, inbox)
+		f, err := parseFrame(headers, []byte("request"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := testOpenPolicy().validateOpen(f, testService, testOpenSubject, testResponseInbox); err != nil {
+			t.Errorf("request subject %q: unexpected error %v", inbox, err)
+		}
+	}
+}
+
 func TestValidateOpenFailures(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -171,7 +187,7 @@ func TestValidateOpenFailures(t *testing.T) {
 		},
 		{
 			name:   "unsupported version",
-			mutate: func(h map[string][]string) { h[headerProtocolVersion] = []string{"2"} },
+			mutate: func(h map[string][]string) { h[headerProtocolVersion] = []string{"1"} },
 			code:   connect.CodeUnimplemented,
 		},
 		{
@@ -193,21 +209,6 @@ func TestValidateOpenFailures(t *testing.T) {
 			name:    "subject mismatch",
 			subject: testOpenSubject + ".Extra",
 			code:    connect.CodeInvalidArgument,
-		},
-		{
-			name:   "request inbox outside prefix",
-			mutate: func(h map[string][]string) { h[headerRequestSubject] = []string{"_OTHER.nuid.token.req"} },
-			code:   connect.CodeInternal,
-		},
-		{
-			name:   "request inbox with wildcard",
-			mutate: func(h map[string][]string) { h[headerRequestSubject] = []string{"_INBOX.>"} },
-			code:   connect.CodeInternal,
-		},
-		{
-			name:   "inboxes equal",
-			mutate: func(h map[string][]string) { h[headerRequestSubject] = []string{testResponseInbox} },
-			code:   connect.CodeInternal,
 		},
 		{
 			name:  "bad reply inbox",
@@ -390,10 +391,11 @@ func TestValidateReady(t *testing.T) {
 	t.Parallel()
 	headers := map[string][]string{
 		headerFrame:                         {string(frameReady)},
-		headerProtocolVersion:               {"1"},
+		headerProtocolVersion:               {"2"},
 		headerCodec:                         {"proto"},
 		headerContentEncoding:               {"gzip"},
 		headerWindow:                        {"8"},
+		headerRequestSubject:                {testRequestInbox},
 		headerResponsePrefix + "X-Trace-Id": {"abc"},
 	}
 	f, err := parseFrame(headers, nil)
@@ -407,11 +409,14 @@ func TestValidateReady(t *testing.T) {
 	if ready.codec != "proto" || ready.contentCoding != "gzip" || ready.window != 8 {
 		t.Fatalf("validateReady = %+v", ready)
 	}
+	if ready.requestInbox != testRequestInbox {
+		t.Errorf("request inbox = %q, want %q", ready.requestInbox, testRequestInbox)
+	}
 	if got := ready.responseHeader.Get("X-Trace-Id"); got != "abc" {
 		t.Errorf("response header X-Trace-Id = %q, want abc", got)
 	}
 
-	for _, key := range []string{headerCodec, headerContentEncoding, headerWindow} {
+	for _, key := range []string{headerCodec, headerContentEncoding, headerWindow, headerRequestSubject} {
 		broken := make(map[string][]string, len(headers))
 		for k, v := range headers {
 			broken[k] = v
@@ -427,6 +432,32 @@ func TestValidateReady(t *testing.T) {
 	}
 }
 
+func TestValidateReadyRejectsBadRequestSubject(t *testing.T) {
+	t.Parallel()
+	for _, subject := range []string{
+		"_INBOX.token",     // no .req suffix
+		"_INBOX.*.req",     // wildcard
+		"_INBOX.a..req",    // empty token
+		"_INBOX.req",       // fewer than three tokens
+		"_INBOX.a.b.resp",  // wrong direction
+		"_INBOX.a.b.req.x", // suffix not at the end
+	} {
+		f, err := parseFrame(map[string][]string{
+			headerFrame:           {string(frameReady)},
+			headerCodec:           {"proto"},
+			headerContentEncoding: {encodingIdentity},
+			headerWindow:          {"1"},
+			headerRequestSubject:  {subject},
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := validateReady(f); err == nil {
+			t.Errorf("request subject %q: want error, got nil", subject)
+		}
+	}
+}
+
 func TestValidateReadyRejectsRequestMetadata(t *testing.T) {
 	t.Parallel()
 	f, err := parseFrame(map[string][]string{
@@ -434,6 +465,7 @@ func TestValidateReadyRejectsRequestMetadata(t *testing.T) {
 		headerCodec:                        {"proto"},
 		headerContentEncoding:              {encodingIdentity},
 		headerWindow:                       {"1"},
+		headerRequestSubject:               {testRequestInbox},
 		headerRequestPrefix + "X-Trace-Id": {"abc"},
 	}, nil)
 	if err != nil {

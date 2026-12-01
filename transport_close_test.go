@@ -82,11 +82,10 @@ func TestTransportCloseAbortsInflightCalls(t *testing.T) {
 
 	stream := openBlockingBidi(t, transport)
 	awaitClosed(t, started, "the handler to receive its request")
-	// The fixture shares one connection between the client and the service, so
-	// an in-flight call adds only the service's request inbox: the client's
-	// response inbox comes from the Transport-wide pool counted in baseline.
-	if got := conn.NumSubscriptions(); got != baseline+1 {
-		t.Fatalf("subscriptions = %d with one call in flight, want %d", got, baseline+1)
+	// The fixture shares one connection between the client and the service, but
+	// both inboxes are pooled now, so an in-flight call adds no subscription.
+	if got := conn.NumSubscriptions(); got != baseline {
+		t.Fatalf("subscriptions = %d with one call in flight, want %d", got, baseline)
 	}
 
 	if err := transport.Close(); err != nil {

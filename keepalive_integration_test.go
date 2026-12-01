@@ -24,6 +24,7 @@ import (
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nuid"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -84,7 +85,9 @@ func TestClientKeepaliveExpiresSilentServer(t *testing.T) {
 		case <-done:
 			return
 		}
-		reqInbox := open.Header.Get(headerRequestSubject)
+		// The fake server owns the request inbox in version 2: it picks the
+		// subject, subscribes to it, and returns it in ready.
+		reqInbox := "_INBOX." + nuid.Next() + "." + nuid.Next() + ".req"
 		frames := make(chan *nats.Msg, 32)
 		inboxSub, subErr := conn.ChanSubscribe(reqInbox, frames)
 		if subErr != nil {
@@ -94,9 +97,11 @@ func TestClientKeepaliveExpiresSilentServer(t *testing.T) {
 		if flushErr := conn.Flush(); flushErr != nil {
 			return
 		}
+		readyHeaders := readyFrameHeaders(16)
+		setHeader(readyHeaders, headerRequestSubject, reqInbox)
 		if publishErr := conn.PublishMsg(&nats.Msg{
 			Subject: open.Reply,
-			Header:  nats.Header(readyFrameHeaders(16)),
+			Header:  nats.Header(readyHeaders),
 		}); publishErr != nil {
 			return
 		}

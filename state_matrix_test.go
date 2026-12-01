@@ -60,6 +60,8 @@ func publishMatrixReady(t *testing.T, conn *nats.Conn, subject string) {
 		setHeader(headers, headerCodec, connect.CodecNameProto)
 		setHeader(headers, headerContentEncoding, encodingIdentity)
 		setHeaderInt(headers, headerWindow, 16)
+		// Version 2: ready carries the server-owned request inbox.
+		setHeader(headers, headerRequestSubject, nats.NewInbox()+".srv.req")
 	}, nil)
 }
 
@@ -134,6 +136,33 @@ func TestClientRejectsFramesBeforeReady(t *testing.T) {
 				publishMatrixFrame(t, conn, inbox, frameEnd, nil, []byte("{"))
 			},
 			message: "malformed end stream",
+		},
+		{
+			// Version 2 moved the request inbox into ready: without it the
+			// client has nowhere to publish credit, cancel, or close-send.
+			name: "ready without request subject",
+			inject: func(conn *nats.Conn, inbox string) {
+				publishMatrixFrame(t, conn, inbox, frameReady, func(headers map[string][]string) {
+					setHeaderInt(headers, headerProtocolVersion, protocolVersion)
+					setHeader(headers, headerCodec, connect.CodecNameProto)
+					setHeader(headers, headerContentEncoding, encodingIdentity)
+					setHeaderInt(headers, headerWindow, 16)
+				}, nil)
+			},
+			message: headerRequestSubject,
+		},
+		{
+			name: "ready with wildcard request subject",
+			inject: func(conn *nats.Conn, inbox string) {
+				publishMatrixFrame(t, conn, inbox, frameReady, func(headers map[string][]string) {
+					setHeaderInt(headers, headerProtocolVersion, protocolVersion)
+					setHeader(headers, headerCodec, connect.CodecNameProto)
+					setHeader(headers, headerContentEncoding, encodingIdentity)
+					setHeaderInt(headers, headerWindow, 16)
+					setHeader(headers, headerRequestSubject, testInboxPrefix+".*.req")
+				}, nil)
+			},
+			message: "wildcards",
 		},
 	}
 	for _, testCase := range cases {

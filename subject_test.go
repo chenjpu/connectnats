@@ -137,6 +137,7 @@ func TestValidateInbox(t *testing.T) {
 			{"_INBOX", "_INBOX.nuid.>.req", clientToServer},
 			{"_INBOX", "$SYS.nuid.token.req", clientToServer},
 			{"_INBOX", "_INBOX.nuid.token.req.", clientToServer},
+			{"_INBOX", "_INBOX.nuid/token.req", clientToServer},
 			{"_INBOX", "_INBOX.req", clientToServer},
 			{"_INBOX", "_INBOX.nuid..req", clientToServer},
 			{"_INBOX", "_INBOX.nuid.token.resp", clientToServer},

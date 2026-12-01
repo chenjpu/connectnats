@@ -16,7 +16,6 @@ package connectnats
 
 import (
 	"context"
-	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
@@ -25,11 +24,11 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-// TestServerRejectsInjectedRequestInbox is M7-T5: the request inbox comes from
-// the peer, and the server subscribes to it, so every malformed value has to be
-// rejected before a subscription exists. Each case keeps the reply inbox valid,
-// so the failure can be reported as an end frame with Internal.
-func TestServerRejectsInjectedRequestInbox(t *testing.T) {
+// TestServerIgnoresInjectedRequestInbox is M7-T5 under version 2: the request
+// inbox is server-owned, so a hostile Connect-Request-Subject must have no
+// effect at all. The call completes normally on the subject from ready, and the
+// server never subscribes to the injected one.
+func TestServerIgnoresInjectedRequestInbox(t *testing.T) {
 	t.Parallel()
 	serverConn, srv := natstest.RunServer(t)
 	server := connect.NewServer()
@@ -74,35 +73,28 @@ func TestServerRejectsInjectedRequestInbox(t *testing.T) {
 			headers,
 			marshalString(t, &wrapperspb.StringValue{Value: "hi"}),
 		)
-		// The reply inbox is valid, so the server can and must explain itself.
-		endErr, _ := call.expectEnd()
-		natstest.RequireCode(t, endErr, connect.CodeInternal)
-		if !strings.Contains(endErr.Message(), "inbox") {
-			t.Errorf("%s: end message = %q, want it to mention the inbox", testCase.name, endErr.Message())
+		ready := call.expect(frameReady)
+		if got := headerValue(ready, headerRequestSubject); got == testCase.inbox || got == "" {
+			t.Fatalf("%s: ready request subject = %q, want a server-assigned subject", testCase.name, got)
+		}
+		call.expect(frameMsg)
+		if endErr, _ := call.expectEnd(); endErr != nil {
+			t.Fatalf("%s: call failed: %v", testCase.name, endErr)
 		}
 		if got := serverConn.NumSubscriptions(); got != baseline {
 			t.Fatalf(
-				"%s: subscriptions = %d, want %d: the server must not subscribe to a rejected inbox",
+				"%s: subscriptions = %d, want %d: a call must not add a subscription",
 				testCase.name,
 				got,
 				baseline,
 			)
 		}
 	}
-
-	// None of the attempts left the service broken.
-	call := newRawCall(t, clientConn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
-	call.expect(frameReady)
-	call.expect(frameMsg)
-	if endErr, _ := call.expectEnd(); endErr != nil {
-		t.Fatalf("valid call after the injection attempts: %v", endErr)
-	}
 }
 
 // TestServerInjectedReplyInboxIsSilent checks the publish direction: a reply
 // inbox outside the namespace is dropped without a response, because there is no
-// safe subject to answer on, and no request-inbox subscription is created.
+// safe subject to answer on and no stream (thus no route) is created.
 func TestServerInjectedReplyInboxIsSilent(t *testing.T) {
 	t.Parallel()
 	serverConn, srv := natstest.RunServer(t)

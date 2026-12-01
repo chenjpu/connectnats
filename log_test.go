@@ -76,9 +76,9 @@ func TestLoggerRecordsRejectedOpen(t *testing.T) {
 
 	call := newRawCall(t, conn, testPingProcedure, "unary")
 	headers := call.openHeaders(true)
-	// Injecting a system subject must be refused, and the refusal is a
-	// protocol error worth a log record.
-	setHeader(headers, headerRequestSubject, "$SYS.>")
+	// Version 2 ignores a client-supplied request subject, so trigger the
+	// protocol error with a missing required header instead.
+	delete(headers, headerCodec)
 	call.openOn(
 		call.subject,
 		call.respInbox,
@@ -86,7 +86,7 @@ func TestLoggerRecordsRejectedOpen(t *testing.T) {
 		marshalString(t, &wrapperspb.StringValue{Value: "hi"}),
 	)
 	endErr, _ := call.expectEnd()
-	natstest.RequireCode(t, endErr, connect.CodeInternal)
+	natstest.RequireCode(t, endErr, connect.CodeInvalidArgument)
 
 	requireLogged(t, logs.String(),
 		"level=WARN",
@@ -94,7 +94,7 @@ func TestLoggerRecordsRejectedOpen(t *testing.T) {
 		"stream=raw",
 		"procedure="+testPingProcedure,
 		"subject="+testOpenSubject,
-		"code=internal",
+		"code=invalid_argument",
 	)
 }
 

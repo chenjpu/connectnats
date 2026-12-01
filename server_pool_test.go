@@ -1,0 +1,299 @@
+// Copyright 2026 The Connect Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connectnats
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connectnats/internal/natstest"
+	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+)
+
+// startServicePoolPair mounts rpc on one connection and puts a Transport on
+// another, so subscription counts on each connection name only that side's
+// footprint. The service and transport share the same options.
+func startServicePoolPair(
+	t *testing.T,
+	rpc *connect.Server,
+	options ...Option,
+) (*Service, *Transport, *nats.Conn, *nats.Conn) {
+	t.Helper()
+	serverConn, srv := natstest.RunServer(t)
+	service, err := Mount(serverConn, rpc, options...)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := service.Shutdown(context.Background()); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+	})
+	clientConn, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	t.Cleanup(clientConn.Close)
+	transport, err := NewTransport(clientConn, options...)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+	return service, transport, serverConn, clientConn
+}
+
+// TestServicePoolsRequestInbox is Q5b's core property: the server subscribes
+// once per instance, so its subscription count is constant in the number of
+// in-flight calls.
+func TestServicePoolsRequestInbox(t *testing.T) {
+	t.Parallel()
+	rpc := connect.NewServer()
+	rpc.Register(echoMethod(testPingProcedure, "pong:"))
+	_, transport, serverConn, _ := startServicePoolPair(t, rpc)
+
+	baseline := serverConn.NumSubscriptions()
+	// One endpoint subscription for the service and one request-inbox pool.
+	if baseline != 2 {
+		t.Fatalf("subscriptions after Mount = %d, want the endpoint and the pool", baseline)
+	}
+
+	client := connect.NewClient(transport)
+	const calls = 32
+	var wg sync.WaitGroup
+	errs := make(chan error, calls)
+	for i := 0; i < calls; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var res wrapperspb.StringValue
+			errs <- client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("CallUnary: %v", err)
+		}
+	}
+	if got := serverConn.NumSubscriptions(); got != baseline {
+		t.Fatalf("subscriptions = %d after %d calls, want %d", got, calls, baseline)
+	}
+}
+
+// TestServicePoolFootprintAtHighConcurrency pins the review's scale: hundreds
+// of in-flight bidi calls leave both connections at their pooled footprint,
+// where an unpooled server would need one subscription per call.
+func TestServicePoolFootprintAtHighConcurrency(t *testing.T) {
+	t.Parallel()
+	const calls = 512
+	started := make(chan struct{}, calls)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+
+	rpc := connect.NewServer()
+	rpc.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.Int32Value
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			started <- struct{}{}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	})
+	_, transport, serverConn, clientConn := startServicePoolPair(t, rpc)
+	serverBaseline := serverConn.NumSubscriptions()
+
+	streams := make([]connect.ClientStream, 0, calls)
+	for i := 0; i < calls; i++ {
+		stream, err := transport.NewClientStream(context.Background(), bidiSpec())
+		if err != nil {
+			t.Fatalf("NewClientStream %d: %v", i, err)
+		}
+		if err := stream.Send(&wrapperspb.Int32Value{Value: int32(i)}); err != nil {
+			t.Fatalf("Send %d: %v", i, err)
+		}
+		streams = append(streams, stream)
+	}
+	for i := 0; i < calls; i++ {
+		select {
+		case <-started:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("only %d of %d handlers started", i, calls)
+		}
+	}
+	if got := serverConn.NumSubscriptions(); got != serverBaseline {
+		t.Fatalf("server subscriptions = %d with %d calls in flight, want %d", got, calls, serverBaseline)
+	}
+	if got := clientConn.NumSubscriptions(); got != 1 {
+		t.Fatalf("client subscriptions = %d with %d calls in flight, want the pool only", got, calls)
+	}
+
+	// Close first: unblocking the handlers would let them return cleanly and
+	// every stream would end with io.EOF instead of Canceled.
+	if err := transport.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for i, stream := range streams {
+		var res wrapperspb.Int32Value
+		if err := stream.Receive(&res); connect.CodeOf(err) != connect.CodeCanceled {
+			t.Fatalf("stream %d Receive after Close = %v, want canceled", i, err)
+		}
+	}
+}
+
+// TestServicePoolSurvivesLowSubscriptionLimit is the acceptance case from the
+// review: with max_subscriptions=64 on the shared connection, 200 concurrent
+// calls must all succeed. Before Q5b the server needed one more subscription
+// per call and the excess hung until the deadline.
+func TestServicePoolSurvivesLowSubscriptionLimit(t *testing.T) {
+	t.Parallel()
+	const (
+		limit = 64
+		calls = 200
+	)
+	conn, _ := natstest.RunServerWithOptions(t, func(opts *server.Options) {
+		opts.MaxSubs = limit
+	})
+	rpc := connect.NewServer()
+	rpc.Register(echoMethod(testPingProcedure, "pong:"))
+	service, err := Mount(conn, rpc)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := service.Shutdown(context.Background()); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+	})
+	transport, err := NewTransport(conn)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+
+	client := connect.NewClient(transport)
+	var wg sync.WaitGroup
+	errs := make(chan error, calls)
+	for i := 0; i < calls; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var res wrapperspb.StringValue
+			errs <- client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("CallUnary: %v", err)
+		}
+	}
+	// Endpoint plus server pool plus client pool, independent of call count.
+	if got := conn.NumSubscriptions(); got != 3 {
+		t.Fatalf("subscriptions = %d after %d calls, want 3", got, calls)
+	}
+}
+
+// TestServicePoolClosureEndsCalls checks that losing the server's pool fails
+// in-flight calls with Unavailable instead of leaving them to their deadline,
+// and that new opens are refused rather than left waiting for a route.
+func TestServicePoolClosureEndsCalls(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	done := make(chan struct{})
+	rpc := connect.NewServer()
+	rpc.Register(blockingBidiMethod(started, done))
+	service, transport, _, _ := startServicePoolPair(t, rpc)
+
+	stream := openBlockingBidi(t, transport)
+	awaitClosed(t, started, "the handler to receive its request")
+
+	if err := service.poolSub.Unsubscribe(); err != nil {
+		t.Fatalf("unsubscribe request inbox pool: %v", err)
+	}
+	var res wrapperspb.Int32Value
+	if err := stream.Receive(&res); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("Receive after the pool closed = %v, want unavailable", err)
+	}
+	awaitClosed(t, done, "the handler to observe cancellation")
+
+	// A new call cannot be routed, so it must fail instead of hanging.
+	late, err := transport.NewClientStream(context.Background(), bidiSpec())
+	if err != nil {
+		t.Fatalf("NewClientStream after the pool closed: %v", err)
+	}
+	if err := late.Send(&wrapperspb.Int32Value{Value: 1}); err != nil {
+		t.Fatalf("Send after the pool closed: %v", err)
+	}
+	if err := late.Receive(&res); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("Receive on a new call = %v, want unavailable", err)
+	}
+}
+
+// TestServerRejectsVersionOneOpen pins the hard cut Q5b made: version 2 is not
+// compatible with version 1 clients, and the server says so instead of
+// half-serving a call whose follow-up subject it cannot know.
+func TestServerRejectsVersionOneOpen(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	rpc := connect.NewServer()
+	rpc.Register(echoMethod(testPingProcedure, "pong:"))
+	service, err := Mount(conn, rpc)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawCall(t, conn, testPingProcedure, "unary")
+	// Count after the test's own response subscription, so only the server's
+	// subscriptions differ.
+	baseline := conn.NumSubscriptions()
+	headers := call.openHeaders(true)
+	setHeaderInt(headers, headerProtocolVersion, 1)
+	// A version 1 open carried its own request inbox; dropping it proves the
+	// version check happens before any version 2 requirement.
+	delete(headers, headerRequestSubject)
+	call.openOn(
+		call.subject,
+		call.respInbox,
+		headers,
+		marshalString(t, &wrapperspb.StringValue{Value: "hi"}),
+	)
+	endErr, _ := call.expectEnd()
+	natstest.RequireCode(t, endErr, connect.CodeUnimplemented)
+	if !strings.Contains(endErr.Message(), "version 2") {
+		t.Errorf("end message = %q, want it to name version 2", endErr.Message())
+	}
+	if got := conn.NumSubscriptions(); got != baseline {
+		t.Fatalf("subscriptions = %d after the rejection, want %d", got, baseline)
+	}
+}

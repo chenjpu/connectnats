@@ -575,6 +575,10 @@ func readyFrameHeaders(window int) map[string][]string {
 	setHeader(headers, headerCodec, "proto")
 	setHeader(headers, headerContentEncoding, encodingIdentity)
 	setHeaderInt(headers, headerWindow, int64(window))
+	// Version 2: ready carries the server-owned request inbox. A fake server
+	// that wants the client's follow-up frames must override this subject with
+	// one it subscribes to.
+	setHeader(headers, headerRequestSubject, nats.NewInbox()+".srv.req")
 	return headers
 }
 
