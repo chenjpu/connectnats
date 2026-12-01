@@ -413,52 +413,28 @@ func TestServerUnaryRoundTrip(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: "pong:" + req.Value})
 		},
 	})
-	service, err := legacyMount(conn, server, WithWindow(16))
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hello"}, func(h map[string][]string) {
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hello", func(h nats.Header) {
 		setHeader(h, headerRequestPrefix+"X-Trace-Id", "abc")
 	})
 
-	ready := call.expect(frameReady)
-	if got := headerValue(ready, headerCodec); got != "proto" {
-		t.Errorf("ready codec = %q, want proto", got)
-	}
-	if got := headerValue(ready, headerContentEncoding); got != encodingIdentity {
-		t.Errorf("ready content encoding = %q, want identity", got)
-	}
-	if got := headerValue(ready, headerWindow); got != "16" {
-		t.Errorf("ready window = %q, want 16", got)
-	}
-	if got := headerValue(ready, headerProtocolVersion); got != "2" {
-		t.Errorf("ready protocol version = %q, want 2", got)
-	}
-
-	call.closeSend()
-
-	message := call.expect(frameMsg)
-	if got := headerValue(message, headerSeq); got != "1" {
-		t.Errorf("msg sequence = %q, want 1", got)
-	}
-	if got := headerValue(message, headerResponsePrefix+"X-From-Server"); got != "yes" {
+	message := call.expectSuccess()
+	if got := singleHeaderValue(message.header, headerResponsePrefix+"X-From-Server"); got != "yes" {
 		t.Errorf("response header = %q, want yes", got)
 	}
-	if got := unmarshalString(t, message.payload); got != "pong:hello" {
+	if got := unmarshalString(t, message.data); got != "pong:hello" {
 		t.Errorf("response = %q, want pong:hello", got)
 	}
-
-	endErr, trailer := call.expectEnd()
-	if endErr != nil {
-		t.Fatalf("end error = %v, want clean end", endErr)
+	if got := message.header[headerTrailerPrefix+"X-Trailer"]; len(got) != 1 || got[0] != "done" {
+		t.Errorf("trailer X-Trailer = %v, want [done]", got)
 	}
-	if got := trailer.Get("X-Trailer"); got != "done" {
-		t.Errorf("trailer X-Trailer = %q, want done", got)
-	}
-	if got := trailer.Values("X-Multi"); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+	if got := message.header[headerTrailerPrefix+"X-Multi"]; len(got) != 2 || got[0] != "a" || got[1] != "b" {
 		t.Errorf("trailer X-Multi = %v, want [a b]", got)
 	}
 	call.expectSilence()
@@ -476,8 +452,8 @@ func TestServerUnaryRoundTrip(t *testing.T) {
 	if got.requestHeader != "abc" {
 		t.Errorf("request header X-Trace-Id = %q, want abc", got.requestHeader)
 	}
-	if got.streamID != "raw" {
-		t.Errorf("StreamID = %q, want raw", got.streamID)
+	if got.streamID != call.streamID {
+		t.Errorf("StreamID = %q, want %q", got.streamID, call.streamID)
 	}
 	if got.subject != testOpenSubject {
 		t.Errorf("Subject = %q, want %q", got.subject, testOpenSubject)
@@ -487,97 +463,32 @@ func TestServerUnaryRoundTrip(t *testing.T) {
 	}
 }
 
-func TestServerUnaryZeroMessages(t *testing.T) {
-	t.Parallel()
-	conn, _ := natstest.RunServer(t)
-	service := mountEcho(t, conn)
-	defer func() { _ = service.Shutdown(context.Background()) }()
-
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(nil, nil)
-	call.expect(frameReady)
-	call.closeSend()
-
-	endErr, _ := call.expectEnd()
-	natstest.RequireCode(t, endErr, connect.CodeUnimplemented)
-	if !strings.Contains(endErr.Message(), "zero messages") {
-		t.Errorf("message = %q, want zero messages", endErr.Message())
-	}
-}
-
-func TestServerUnaryMultipleMessages(t *testing.T) {
-	t.Parallel()
-	conn, _ := natstest.RunServer(t)
-	server := connect.NewServer()
-	server.Register(connect.Method{
-		Spec: connect.Spec{Procedure: testPingProcedure, StreamType: connect.StreamTypeUnary},
-		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
-			var req wrapperspb.StringValue
-			if err := stream.Receive(&req); err != nil {
-				return err
-			}
-			// The second message is a cardinality violation the reader detects;
-			// it cancels the call context, which is how the handler learns about
-			// it. Waiting on ctx.Done makes the test deterministic instead of
-			// racing the reader.
-			<-ctx.Done()
-			return ctx.Err()
-		},
-	})
-	service, err := legacyMount(conn, server)
-	if err != nil {
-		t.Fatalf("Mount: %v", err)
-	}
-	defer func() { _ = service.Shutdown(context.Background()) }()
-
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "one"}, nil)
-	call.expect(frameReady)
-	call.send(&wrapperspb.StringValue{Value: "two"})
-
-	endErr, _ := call.expectEnd()
-	natstest.RequireCode(t, endErr, connect.CodeUnimplemented)
-	if !strings.Contains(endErr.Message(), "multiple messages") {
-		t.Errorf("message = %q, want multiple messages", endErr.Message())
-	}
-}
-
 func TestServerEarlyTermination(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name   string
-		mutate func(map[string][]string)
+		mutate func(nats.Header)
 		code   connect.Code
 	}{
 		{
 			name:   "missing protocol version",
-			mutate: func(h map[string][]string) { delete(h, headerProtocolVersion) },
+			mutate: func(h nats.Header) { delete(h, headerProtocolVersion) },
 			code:   connect.CodeInvalidArgument,
 		},
 		{
 			name:   "unsupported protocol version",
-			mutate: func(h map[string][]string) { setHeaderInt(h, headerProtocolVersion, 1) },
+			mutate: func(h nats.Header) { h.Set(headerProtocolVersion, "2") },
 			code:   connect.CodeUnimplemented,
 		},
 		{
 			name:   "unknown codec",
-			mutate: func(h map[string][]string) { setHeader(h, headerCodec, "thrift") },
+			mutate: func(h nats.Header) { h.Set(headerCodec, "thrift") },
 			code:   connect.CodeUnimplemented,
 		},
 		{
 			name:   "unknown compression",
-			mutate: func(h map[string][]string) { setHeader(h, headerContentEncoding, "snappy") },
+			mutate: func(h nats.Header) { h.Set(headerContentEncoding, "snappy") },
 			code:   connect.CodeUnimplemented,
-		},
-		{
-			name:   "missing window",
-			mutate: func(h map[string][]string) { delete(h, headerWindow) },
-			code:   connect.CodeInvalidArgument,
-		},
-		{
-			name:   "payload without has-message",
-			mutate: func(h map[string][]string) { delete(h, headerHasMessage) },
-			code:   connect.CodeInternal,
 		},
 	}
 	for _, testCase := range cases {
@@ -587,17 +498,9 @@ func TestServerEarlyTermination(t *testing.T) {
 			service := mountEcho(t, conn)
 			defer func() { _ = service.Shutdown(context.Background()) }()
 
-			call := newRawCall(t, conn, testPingProcedure, "unary")
-			// An early termination is the first and only frame on the response
-			// inbox: ready is never published.
-			call.open(&wrapperspb.StringValue{Value: "hello"}, testCase.mutate)
-			endErr, _ := call.expectEnd()
-			natstest.RequireCode(t, endErr, testCase.code)
-			call.expectSilence()
-			// Ready never arrived, so the call has no route in the instance
-			// pool; a later frame on the client's placeholder subject is
-			// dropped by NATS.
-			call.closeSend()
+			call := newRawUnaryCall(t, conn, testPingProcedure)
+			call.sendString("hello", testCase.mutate)
+			natstest.RequireCode(t, call.expectError(), testCase.code)
 			call.expectSilence()
 		})
 	}
@@ -618,55 +521,14 @@ func TestServerIgnoresInvalidReply(t *testing.T) {
 	}
 	defer func() { _ = subscription.Unsubscribe() }()
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	headers := call.openHeaders(true)
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	headers := call.headers()
 	// Force a validation failure so the server would want to reply.
 	delete(headers, headerProtocolVersion)
-	call.openOn(call.subject, evil, headers, marshalString(t, &wrapperspb.StringValue{Value: "x"}))
+	call.publish(call.subject, evil, headers, marshalString(t, &wrapperspb.StringValue{Value: "x"}))
 
 	if msg, err := subscription.NextMsg(testQuietTimeout); err == nil {
 		t.Fatalf("server published to a non-inbox reply: %v %q", msg.Header, msg.Data)
-	}
-}
-
-func TestServerUnknownProcedureUsesDeclaredCardinality(t *testing.T) {
-	t.Parallel()
-	conn, _ := natstest.RunServer(t)
-	unknownSpec := make(chan connect.Spec, 1)
-	server := connect.NewServer()
-	// Mount subscribes per registered service, so the unknown method must
-	// live under a service that has at least one registered method.
-	server.Register(echoMethod(testPingProcedure, "pong:"))
-	server.SetUnknownHandler(func(_ context.Context, spec connect.Spec, stream connect.ServerStream) error {
-		unknownSpec <- spec
-		var req wrapperspb.StringValue
-		if err := stream.Receive(&req); err != nil {
-			return err
-		}
-		return stream.Send(&wrapperspb.StringValue{Value: "unknown:" + req.Value})
-	})
-	service, err := legacyMount(conn, server)
-	if err != nil {
-		t.Fatalf("Mount: %v", err)
-	}
-	defer func() { _ = service.Shutdown(context.Background()) }()
-
-	const procedure = "/acme.ping.v1.PingService/Unknown"
-	call := newRawCall(t, conn, procedure, "unary")
-	// No close-send: an RPC declared unary ends the request direction at its
-	// first message. If the transport used the registry's (bidi) default, the
-	// handler would block forever.
-	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
-	call.expect(frameReady)
-	message := call.expect(frameMsg)
-	if got := unmarshalString(t, message.payload); got != "unknown:hi" {
-		t.Errorf("response = %q", got)
-	}
-	if endErr, _ := call.expectEnd(); endErr != nil {
-		t.Errorf("end error = %v", endErr)
-	}
-	if spec := <-unknownSpec; spec.StreamType != connect.StreamTypeBidi {
-		t.Errorf("unknown handler Spec.StreamType = %v, want bidi (core contract)", spec.StreamType)
 	}
 }
 
@@ -674,6 +536,7 @@ func TestServerConcurrencyLimit(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
 	release := make(chan struct{})
+	started := make(chan struct{})
 	server := connect.NewServer()
 	server.Register(connect.Method{
 		Spec: connect.Spec{Procedure: testPingProcedure, StreamType: connect.StreamTypeUnary},
@@ -682,6 +545,7 @@ func TestServerConcurrencyLimit(t *testing.T) {
 			if err := stream.Receive(&req); err != nil {
 				return err
 			}
+			close(started)
 			select {
 			case <-release:
 			case <-ctx.Done():
@@ -690,28 +554,27 @@ func TestServerConcurrencyLimit(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: "ok"})
 		},
 	})
-	service, err := legacyMount(conn, server, WithMaxConcurrentCalls(1))
+	service, err := Mount(conn, server, WithMaxConcurrentCalls(1))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	defer func() { _ = service.Shutdown(context.Background()) }()
 
-	first := newRawCall(t, conn, testPingProcedure, "unary")
-	first.open(&wrapperspb.StringValue{Value: "one"}, nil)
-	first.expect(frameReady) // the first call holds the only slot
+	first := newRawUnaryCall(t, conn, testPingProcedure)
+	first.sendString("one", nil)
+	awaitClosed(t, started, "the first handler to receive its request")
 
-	second := newRawCall(t, conn, testPingProcedure, "unary")
-	second.open(&wrapperspb.StringValue{Value: "two"}, nil)
-	endErr, _ := second.expectEnd()
-	natstest.RequireCode(t, endErr, connect.CodeResourceExhausted)
+	second := newRawUnaryCall(t, conn, testPingProcedure)
+	second.sendString("two", nil)
+	natstest.RequireCode(t, second.expectError(), connect.CodeResourceExhausted)
 	second.expectSilence()
 
 	close(release)
-	first.expect(frameMsg)
-	if endErr, _ := first.expectEnd(); endErr != nil {
-		t.Errorf("first call end error = %v", endErr)
+	response := first.expectSuccess()
+	if got := unmarshalString(t, response.data); got != "ok" {
+		t.Errorf("first response = %q, want ok", got)
 	}
-	first.closeSend()
+	first.expectSilence()
 }
 
 // TestServerConcurrencyLimitRejectsWithoutRouting checks the second half of
@@ -719,8 +582,9 @@ func TestServerConcurrencyLimit(t *testing.T) {
 // the slot accounting returns to zero after the accepted calls finish.
 //
 // The service uses its own connection so that NumSubscriptions counts only
-// server-side subscriptions. Both directions are pooled, so the count is one
-// per mounted service plus the request-inbox pool, no matter how many calls run.
+// server-side subscriptions. A single-message call needs no per-call
+// subscription, so the count is two per mounted service (methods plus
+// cancellation) no matter how many calls run.
 func TestServerConcurrencyLimitRejectsWithoutRouting(t *testing.T) {
 	t.Parallel()
 	serverConn, srv := natstest.RunServer(t)
@@ -743,7 +607,7 @@ func TestServerConcurrencyLimitRejectsWithoutRouting(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: "ok"})
 		},
 	})
-	service, err := legacyMount(serverConn, server, WithMaxConcurrentCalls(2))
+	service, err := Mount(serverConn, server, WithMaxConcurrentCalls(2))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -756,11 +620,10 @@ func TestServerConcurrencyLimitRejectsWithoutRouting(t *testing.T) {
 	t.Cleanup(clientConn.Close)
 
 	baseline := serverConn.NumSubscriptions()
-	accepted := make([]*rawCall, 0, 2)
+	accepted := make([]*rawUnaryCall, 0, 2)
 	for i := 0; i < 2; i++ {
-		call := newRawCall(t, clientConn, testPingProcedure, "unary")
-		call.open(&wrapperspb.StringValue{Value: "ok"}, nil)
-		call.expect(frameReady)
+		call := newRawUnaryCall(t, clientConn, testPingProcedure)
+		call.sendString("ok", nil)
 		accepted = append(accepted, call)
 	}
 	for i := 0; i < 2; i++ {
@@ -774,13 +637,12 @@ func TestServerConcurrencyLimitRejectsWithoutRouting(t *testing.T) {
 		t.Fatalf("subscriptions = %d with two calls in flight, want %d", got, baseline)
 	}
 
-	// The slot is taken, so these opens are rejected while the accepted calls
-	// are still blocked. No ready frame may precede the end.
+	// The slots are taken, so these requests are rejected while the accepted
+	// calls are still blocked.
 	for i := 0; i < 3; i++ {
-		rejected := newRawCall(t, clientConn, testPingProcedure, "unary")
-		rejected.open(&wrapperspb.StringValue{Value: "over"}, nil)
-		endErr, _ := rejected.expectEnd()
-		natstest.RequireCode(t, endErr, connect.CodeResourceExhausted)
+		rejected := newRawUnaryCall(t, clientConn, testPingProcedure)
+		rejected.sendString("over", nil)
+		natstest.RequireCode(t, rejected.expectError(), connect.CodeResourceExhausted)
 		rejected.expectSilence()
 	}
 	if got, want := serverConn.NumSubscriptions(), baseline; got != want {
@@ -789,22 +651,21 @@ func TestServerConcurrencyLimitRejectsWithoutRouting(t *testing.T) {
 
 	close(release)
 	for _, call := range accepted {
-		call.expect(frameMsg)
-		if endErr, _ := call.expectEnd(); endErr != nil {
-			t.Errorf("accepted call end error = %v", endErr)
+		response := call.expectSuccess()
+		if got := unmarshalString(t, response.data); got != "ok" {
+			t.Errorf("accepted response = %q, want ok", got)
 		}
-		call.closeSend()
+		call.expectSilence()
 	}
 
 	// Both slots are free again, so a later call is accepted.
-	later := newRawCall(t, clientConn, testPingProcedure, "unary")
-	later.open(&wrapperspb.StringValue{Value: "later"}, nil)
-	later.expect(frameReady)
-	later.expect(frameMsg)
-	if endErr, _ := later.expectEnd(); endErr != nil {
-		t.Errorf("later call end error = %v", endErr)
+	later := newRawUnaryCall(t, clientConn, testPingProcedure)
+	later.sendString("later", nil)
+	response := later.expectSuccess()
+	if got := unmarshalString(t, response.data); got != "ok" {
+		t.Errorf("later response = %q, want ok", got)
 	}
-	later.closeSend()
+	later.expectSilence()
 }
 
 func TestServerPanicIsInternal(t *testing.T) {
@@ -817,47 +678,19 @@ func TestServerPanicIsInternal(t *testing.T) {
 			panic("boom")
 		},
 	})
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	defer func() { _ = service.Shutdown(context.Background()) }()
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hello"}, nil)
-	call.expect(frameReady)
-	endErr, _ := call.expectEnd()
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hello", nil)
+	endErr := call.expectError()
 	natstest.RequireCode(t, endErr, connect.CodeInternal)
 	if got := endErr.Message(); got != "panic in server" {
 		t.Errorf("panic message = %q, want a fixed message without the panic value", got)
 	}
-}
-
-func TestServerServiceMismatchIsDropped(t *testing.T) {
-	t.Parallel()
-	conn, _ := natstest.RunServer(t)
-	server := connect.NewServer()
-	// "acme.ping.v1" is a strict prefix of "acme.ping.v1.PingService", so its
-	// subscription also matches the Ping subject.
-	server.Register(
-		echoMethod(testPingProcedure, "pong:"),
-		echoMethod("/acme.ping.v1/Other", "other:"),
-	)
-	service, err := legacyMount(conn, server)
-	if err != nil {
-		t.Fatalf("Mount: %v", err)
-	}
-	defer func() { _ = service.Shutdown(context.Background()) }()
-
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
-	call.expect(frameReady)
-	call.expect(frameMsg)
-	if endErr, _ := call.expectEnd(); endErr != nil {
-		t.Fatalf("end error = %v", endErr)
-	}
-	// The non-owning subscription must stay silent: a second end would race the
-	// real one on the client.
 	call.expectSilence()
 }
 
@@ -866,7 +699,7 @@ func TestServerShutdownUnsubscribes(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -877,13 +710,13 @@ func TestServerShutdownUnsubscribes(t *testing.T) {
 		t.Fatalf("second Shutdown: %v", err)
 	}
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
-	// Nothing is subscribed to the open subject any more, so the NATS server
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hi", nil)
+	// Nothing is subscribed to the method subject any more, so the NATS server
 	// answers the publish with a 503 status message.
-	frame := call.next()
-	if frame.status != "503" {
-		t.Fatalf("status = %q, want 503", frame.status)
+	response := call.next()
+	if response.status != "503" {
+		t.Fatalf("status = %q, want 503", response.status)
 	}
 }
 
@@ -896,50 +729,19 @@ func TestServerShutdownEndsInFlightCalls(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}))
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
-	call.expect(frameReady)
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hi", nil)
 	awaitClosed(t, started, "the handler to receive its request")
 
 	if err := service.Shutdown(context.Background()); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
-	endErr, _ := call.expectEnd()
-	natstest.RequireCode(t, endErr, connect.CodeUnavailable)
-}
-
-func TestServerClientCancelSendsNoEnd(t *testing.T) {
-	t.Parallel()
-	conn, _ := natstest.RunServer(t)
-	server := connect.NewServer()
-	server.Register(connect.Method{
-		Spec: connect.Spec{Procedure: testPingProcedure, StreamType: connect.StreamTypeUnary},
-		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
-			var req wrapperspb.StringValue
-			if err := stream.Receive(&req); err != nil {
-				return err
-			}
-			<-ctx.Done()
-			return ctx.Err()
-		},
-	})
-	service, err := legacyMount(conn, server)
-	if err != nil {
-		t.Fatalf("Mount: %v", err)
-	}
-	defer func() { _ = service.Shutdown(context.Background()) }()
-
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
-	call.expect(frameReady)
-	call.cancel()
-	// The client abandoned the call, so the server must not publish an end.
-	call.expectSilence()
+	natstest.RequireCode(t, call.expectError(), connect.CodeUnavailable)
 }
 
 func TestServerErrorScrubbing(t *testing.T) {
@@ -953,22 +755,22 @@ func TestServerErrorScrubbing(t *testing.T) {
 			return remote
 		},
 	})
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	defer func() { _ = service.Shutdown(context.Background()) }()
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
-	call.expect(frameReady)
-	endErr, _ := call.expectEnd()
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hi", nil)
+	endErr := call.expectError()
 	// A remote error must not be forwarded verbatim: that would let one caller
 	// speak in the service's name.
 	natstest.RequireCode(t, endErr, connect.CodeInternal)
 	if endErr.Message() != "" {
 		t.Errorf("scrubbed message = %q, want empty", endErr.Message())
 	}
+	call.expectSilence()
 }
 
 func TestServerPlainErrorIsUnknown(t *testing.T) {
@@ -981,61 +783,18 @@ func TestServerPlainErrorIsUnknown(t *testing.T) {
 			return errors.New("database on fire")
 		},
 	})
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	defer func() { _ = service.Shutdown(context.Background()) }()
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
-	call.expect(frameReady)
-	endErr, _ := call.expectEnd()
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hi", nil)
+	endErr := call.expectError()
 	natstest.RequireCode(t, endErr, connect.CodeUnknown)
 	if endErr.Message() != "" {
 		t.Errorf("message = %q, want empty so internal text stays local", endErr.Message())
-	}
-}
-
-func TestServerHeadersWithoutMessage(t *testing.T) {
-	t.Parallel()
-	conn, _ := natstest.RunServer(t)
-	server := connect.NewServer()
-	server.Register(connect.Method{
-		Spec: connect.Spec{Procedure: testPingProcedure, StreamType: connect.StreamTypeUnary},
-		Handler: func(ctx context.Context, _ connect.Spec, _ connect.ServerStream) error {
-			info, ok := connect.CallInfoForServerContext(ctx)
-			if !ok {
-				return connect.NewError(connect.CodeInternal, "missing CallInfo")
-			}
-			info.ResponseHeader().Set("X-Reason", "nope")
-			info.ResponseTrailer().Set("X-Detail", "one")
-			return connect.NewError(connect.CodePermissionDenied, "denied")
-		},
-	})
-	service, err := legacyMount(conn, server)
-	if err != nil {
-		t.Fatalf("Mount: %v", err)
-	}
-	defer func() { _ = service.Shutdown(context.Background()) }()
-
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
-	call.expect(frameReady)
-
-	// The handler never sent a message, so the response headers still have to
-	// reach the client: they travel in a headers frame ahead of end.
-	headers := call.expect(frameHeaders)
-	if got := headerValue(headers, headerResponsePrefix+"X-Reason"); got != "nope" {
-		t.Errorf("response header = %q, want nope", got)
-	}
-	endErr, trailer := call.expectEnd()
-	natstest.RequireCode(t, endErr, connect.CodePermissionDenied)
-	if endErr.Message() != "denied" {
-		t.Errorf("end message = %q, want denied", endErr.Message())
-	}
-	if got := trailer.Get("X-Detail"); got != "one" {
-		t.Errorf("trailer X-Detail = %q, want one", got)
 	}
 	call.expectSilence()
 }
@@ -1069,21 +828,20 @@ func TestServerRequestDecodeFailures(t *testing.T) {
 			conn, _ := natstest.RunServer(t)
 			server := connect.NewServer()
 			server.Register(echoMethod(testPingProcedure, "pong:"))
-			service, err := legacyMount(conn, server, testCase.options...)
+			service, err := Mount(conn, server, testCase.options...)
 			if err != nil {
 				t.Fatalf("Mount: %v", err)
 			}
 			defer func() { _ = service.Shutdown(context.Background()) }()
 
-			call := newRawCall(t, conn, testPingProcedure, "unary")
-			call.openOn(call.subject, call.respInbox, call.openHeaders(true), testCase.payload)
-			// The payload is decoded on the handler goroutine, after ready.
-			call.expect(frameReady)
-			endErr, _ := call.expectEnd()
+			call := newRawUnaryCall(t, conn, testPingProcedure)
+			call.publish(call.subject, call.respInbox, call.headers(), testCase.payload)
+			endErr := call.expectError()
 			natstest.RequireCode(t, endErr, testCase.code)
 			if !strings.Contains(endErr.Message(), testCase.want) {
 				t.Errorf("message = %q, want it to contain %q", endErr.Message(), testCase.want)
 			}
+			call.expectSilence()
 		})
 	}
 }
@@ -1093,7 +851,7 @@ func TestServerCompressedRoundTrip(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := legacyMount(conn, server, WithCompressMinBytes(1))
+	service, err := Mount(conn, server, WithCompressMinBytes(1))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -1108,22 +866,21 @@ func TestServerCompressedRoundTrip(t *testing.T) {
 		t.Fatalf("close compressor: %v", err)
 	}
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	headers := call.openHeaders(true)
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	headers := call.headers()
 	setHeader(headers, headerContentEncoding, "gzip")
 	setHeaderList(headers, []string{"gzip"})
 	setHeaderBool(headers, headerCompressed, true)
-	call.openOn(call.subject, call.respInbox, headers, compressed.Bytes())
+	call.publish(call.subject, call.respInbox, headers, compressed.Bytes())
 
-	ready := call.expect(frameReady)
-	if got := headerValue(ready, headerContentEncoding); got != "gzip" {
-		t.Errorf("ready content encoding = %q, want gzip", got)
+	message := call.expectSuccess()
+	if got := singleHeaderValue(message.header, headerContentEncoding); got != "gzip" {
+		t.Errorf("response content encoding = %q, want gzip", got)
 	}
-	message := call.expect(frameMsg)
-	if got := headerValue(message, headerCompressed); got != "1" {
-		t.Errorf("msg %s = %q, want 1", headerCompressed, got)
+	if got := singleHeaderValue(message.header, headerCompressed); got != "1" {
+		t.Errorf("response %s = %q, want 1", headerCompressed, got)
 	}
-	reader, err := gzip.NewReader(bytes.NewReader(message.payload))
+	reader, err := gzip.NewReader(bytes.NewReader(message.data))
 	if err != nil {
 		t.Fatalf("decompress: %v", err)
 	}
@@ -1137,9 +894,7 @@ func TestServerCompressedRoundTrip(t *testing.T) {
 	if got := unmarshalString(t, decoded); got != "pong:hello" {
 		t.Errorf("response = %q, want pong:hello", got)
 	}
-	if endErr, _ := call.expectEnd(); endErr != nil {
-		t.Errorf("end error = %v", endErr)
-	}
+	call.expectSilence()
 }
 
 // mountEcho mounts a single unary echo service and returns the running Service.
@@ -1147,7 +902,7 @@ func mountEcho(t *testing.T, conn *nats.Conn) *Service {
 	t.Helper()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}

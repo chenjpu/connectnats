@@ -70,14 +70,13 @@ func TestServerShutdownWaitsForHandler(t *testing.T) {
 		time.Sleep(releaseDelay)
 		return ctx.Err()
 	}))
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
-	call.expect(frameReady)
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hi", nil)
 	awaitClosed(t, started, "the handler to receive its request")
 
 	start := time.Now()
@@ -87,8 +86,7 @@ func TestServerShutdownWaitsForHandler(t *testing.T) {
 	if elapsed := time.Since(start); elapsed < releaseDelay/2 {
 		t.Fatalf("Shutdown returned after %v, want it to wait for the handler", elapsed)
 	}
-	endErr, _ := call.expectEnd()
-	natstest.RequireCode(t, endErr, connect.CodeUnavailable)
+	natstest.RequireCode(t, call.expectError(), connect.CodeUnavailable)
 }
 
 // TestServerShutdownRespectsContext is the deadline half of M7-T1: a handler
@@ -104,14 +102,13 @@ func TestServerShutdownRespectsContext(t *testing.T) {
 		<-gate
 		return nil
 	}))
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
-	call.expect(frameReady)
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hi", nil)
 	awaitClosed(t, started, "the handler to receive its request")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -124,9 +121,8 @@ func TestServerShutdownRespectsContext(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("Shutdown took %v after its context expired", elapsed)
 	}
-	// The end frame was published before Shutdown started waiting.
-	endErr, _ := call.expectEnd()
-	natstest.RequireCode(t, endErr, connect.CodeUnavailable)
+	// The status response was published before Shutdown started waiting.
+	natstest.RequireCode(t, call.expectError(), connect.CodeUnavailable)
 
 	// Releasing the handler drains the service, so the next Shutdown returns.
 	close(gate)
@@ -149,22 +145,20 @@ func TestServerShutdownConcurrentCallersWait(t *testing.T) {
 		<-release
 		return ctx.Err()
 	}))
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
-	call.expect(frameReady)
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hi", nil)
 	awaitClosed(t, started, "the handler to receive its request")
 
 	first := make(chan error, 1)
 	go func() { first <- service.Shutdown(context.Background()) }()
-	// Seeing end proves the first Shutdown has canceled the handler; it is now
-	// blocked on release.
-	endErr, _ := call.expectEnd()
-	natstest.RequireCode(t, endErr, connect.CodeUnavailable)
+	// Seeing the status response proves the first Shutdown has canceled the
+	// handler; it is now blocked on release.
+	natstest.RequireCode(t, call.expectError(), connect.CodeUnavailable)
 
 	second := make(chan error, 1)
 	go func() { second <- service.Shutdown(context.Background()) }()
