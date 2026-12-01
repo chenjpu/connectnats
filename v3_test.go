@@ -26,6 +26,7 @@ import (
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -669,4 +670,132 @@ func TestRejectUnaryDropsInvalidReply(t *testing.T) {
 	if got := msg.Header.Get(headerErrorCode); got != connect.CodeUnimplemented.String() {
 		t.Fatalf("error code = %q, want %q", got, connect.CodeUnimplemented)
 	}
+}
+
+// TestUnaryV3KeepsErrorDetails pins the error payload: the code and message
+// travel as headers, and the body carries the end-stream object so details are
+// not dropped by the single-message form.
+func TestUnaryV3KeepsErrorDetails(t *testing.T) {
+	t.Parallel()
+	detail, err := proto.Marshal(&wrapperspb.StringValue{Value: "why"})
+	if err != nil {
+		t.Fatalf("marshal detail: %v", err)
+	}
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: testSpec(),
+		Handler: func(context.Context, connect.Spec, connect.ServerStream) error {
+			return connect.NewError(connect.CodeNotFound, "missing").
+				WithDetail(&connect.ErrorDetail{Type: "google.protobuf.StringValue", Value: detail})
+		},
+	})
+	transport := startService(t, server, WithProtocolVersion3())
+
+	var res wrapperspb.StringValue
+	err = connect.NewClient(transport).CallUnary(
+		context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res,
+	)
+	connectErr, ok := errors.AsType[*connect.Error](err)
+	if !ok {
+		t.Fatalf("error = %v, want *connect.Error", err)
+	}
+	if got := connectErr.Code(); got != connect.CodeNotFound {
+		t.Errorf("code = %v, want not_found", got)
+	}
+	details := connectErr.Details()
+	if len(details) != 1 {
+		t.Fatalf("details = %d, want 1", len(details))
+	}
+	if details[0].Type != "google.protobuf.StringValue" {
+		t.Errorf("detail type = %q", details[0].Type)
+	}
+	var value wrapperspb.StringValue
+	if err := proto.Unmarshal(details[0].Value, &value); err != nil {
+		t.Fatalf("unmarshal detail: %v", err)
+	}
+	if value.Value != "why" {
+		t.Errorf("detail value = %q, want why", value.Value)
+	}
+}
+
+// TestUnaryV3ResponseEndsTheStream checks that the single response is followed
+// by io.EOF, which is what CallUnary and a second Receive expect.
+func TestUnaryV3ResponseEndsTheStream(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	transport := startService(t, server, WithProtocolVersion3())
+
+	stream, err := connect.NewClient(transport).CallClientStream(context.Background(), testSpec())
+	if err != nil {
+		t.Fatalf("CallClientStream: %v", err)
+	}
+	if err := stream.Send(&wrapperspb.StringValue{Value: "hi"}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("CloseSend: %v", err)
+	}
+	var res wrapperspb.StringValue
+	if err := stream.Receive(&res); err != nil {
+		t.Fatalf("Receive: %v", err)
+	}
+	if res.Value != "pong:hi" {
+		t.Errorf("response = %q, want pong:hi", res.Value)
+	}
+	var second wrapperspb.StringValue
+	if err := stream.Receive(&second); !errors.Is(err, io.EOF) {
+		t.Fatalf("second Receive = %v, want io.EOF", err)
+	}
+}
+
+// TestUnaryV3EnforcesStreamBudget checks that WithStreamMaxBytes applies to the
+// single request message before the handler runs, as the frame dispatcher does.
+func TestUnaryV3EnforcesStreamBudget(t *testing.T) {
+	t.Parallel()
+	ran := make(chan struct{}, 1)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: testSpec(),
+		Handler: func(context.Context, connect.Spec, connect.ServerStream) error {
+			ran <- struct{}{}
+			return nil
+		},
+	})
+	transport := startService(t, server, WithProtocolVersion3(), WithStreamMaxBytes(1<<20))
+
+	var res wrapperspb.StringValue
+	err := connect.NewClient(transport).CallUnary(
+		context.Background(),
+		testSpec(),
+		&wrapperspb.StringValue{Value: strings.Repeat("x", 2<<20)},
+		&res,
+	)
+	natstest.RequireCode(t, err, connect.CodeResourceExhausted)
+	select {
+	case <-ran:
+		t.Fatal("handler ran for a request the dispatcher rejected")
+	default:
+	}
+}
+
+// TestUnaryV3HandlerWithoutResponse checks that a handler which returns without
+// sending is reported instead of looking like an empty success: a single-message
+// response cannot distinguish "no message" from a message with an empty body.
+func TestUnaryV3HandlerWithoutResponse(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: testSpec(),
+		Handler: func(context.Context, connect.Spec, connect.ServerStream) error {
+			return nil
+		},
+	})
+	transport := startService(t, server, WithProtocolVersion3())
+
+	var res wrapperspb.StringValue
+	err := connect.NewClient(transport).CallUnary(
+		context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res,
+	)
+	natstest.RequireCode(t, err, connect.CodeInternal)
 }

@@ -72,6 +72,7 @@ type unaryCall struct {
 	cancelSent  bool
 	closed      bool
 	received    bool
+	consumed    bool
 	terminal    bool
 	terminalErr error
 	inbound     *nats.Msg
@@ -275,6 +276,12 @@ func (c *unaryCall) Send(msg any) error {
 // returns io.EOF for a call that was released without a response.
 func (c *unaryCall) Receive(msg any) error {
 	c.mu.Lock()
+	if c.consumed {
+		// The single response is the whole stream, so a second Receive ends it
+		// the same way the frame path's end frame does.
+		c.mu.Unlock()
+		return io.EOF
+	}
 	for !c.received && !c.terminal {
 		if err := c.ctx.Err(); err != nil {
 			c.mu.Unlock()
@@ -293,6 +300,7 @@ func (c *unaryCall) Receive(msg any) error {
 		return err
 	}
 	raw := c.inbound
+	c.consumed = true
 	c.mu.Unlock()
 	defer c.cleanup()
 
@@ -306,7 +314,16 @@ func (c *unaryCall) Receive(msg any) error {
 		return err
 	}
 	if codeName := singleHeaderValue(header, headerErrorCode); codeName != "" {
-		return connect.NewError(parseConnectCode(codeName), singleHeaderValue(header, headerErrorMessage))
+		remote := connect.NewError(parseConnectCode(codeName), singleHeaderValue(header, headerErrorMessage))
+		// The body carries the end-stream payload, so a server that attached
+		// error details or debug info is not reduced to code and message here.
+		if len(raw.Data) > 0 {
+			if decoded, _, decodeErr := decodeEndStream(raw.Data); decodeErr == nil && decoded != nil {
+				remote = decoded
+			}
+		}
+		c.applyTrailers(header)
+		return remote
 	}
 	// A version 2 server answers an unrecognized request with an end frame, so
 	// a version 3 client talking to it reports the server's status instead of
@@ -320,6 +337,12 @@ func (c *unaryCall) Receive(msg any) error {
 			return errorf(connect.CodeInternal, "server closed the call without a response")
 		}
 		return remote
+	}
+	// The frame path counts message payloads against the stream budget; one
+	// request or response message is the whole stream here, so the same check
+	// applies to the single body.
+	if err := (streamBudget{limit: c.opts.streamMaxBytes}).admit(0, len(raw.Data)); err != nil {
+		return err
 	}
 	coding := singleHeaderValue(header, headerContentEncoding)
 	if coding == "" {
@@ -347,18 +370,28 @@ func (c *unaryCall) Receive(msg any) error {
 		if err := decodeMetadata(header, headerResponsePrefix, headerRequestPrefix, c.info.ResponseHeader()); err != nil {
 			return err
 		}
-		for key, values := range header {
-			if !strings.HasPrefix(key, headerTrailerPrefix) {
-				continue
-			}
-			name, ok := canonicalHeaderName(strings.TrimPrefix(key, headerTrailerPrefix))
-			if !ok {
-				continue
-			}
-			c.info.ResponseTrailer().SetValues(name, append([]string(nil), values...))
-		}
 	}
+	c.applyTrailers(header)
 	return nil
+}
+
+// applyTrailers copies Connect-Trailer-* headers into the response trailer. It
+// is shared by the success and error paths so a failing handler can still report
+// trailers.
+func (c *unaryCall) applyTrailers(header map[string][]string) {
+	if c.info == nil {
+		return
+	}
+	for key, values := range header {
+		if !strings.HasPrefix(key, headerTrailerPrefix) {
+			continue
+		}
+		name, ok := canonicalHeaderName(strings.TrimPrefix(key, headerTrailerPrefix))
+		if !ok {
+			continue
+		}
+		c.info.ResponseTrailer().SetValues(name, append([]string(nil), values...))
+	}
 }
 
 // Close abandons the call. It publishes the cancellation once, to the

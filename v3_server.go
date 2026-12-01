@@ -250,22 +250,37 @@ func (c *serverUnaryCall) finish(handlerErr error) {
 		return
 	}
 	final := scrubHandlerError(handlerErr)
-	header := map[string][]string{}
-	if final != nil {
-		setHeader(header, headerErrorCode, final.Code().String())
-		if message := final.Message(); message != "" {
-			setHeader(header, headerErrorMessage, message)
-		}
+	if final == nil {
+		// A unary handler must send exactly one message. The frame path reports
+		// the missing response on the client side; a single-message response has
+		// no room for that signal, so the server reports it.
+		final = errorf(connect.CodeInternal, "unary handler returned no response message")
 	}
-	if err := c.writeTrailers(header); err != nil {
-		return
-	}
-	if err := c.conn.PublishMsg(&nats.Msg{Subject: c.respInbox, Header: nats.Header(header)}); err != nil {
+	if err := c.writeStatus(final); err != nil {
 		return
 	}
 	c.mu.Lock()
 	c.publishedErr = final
 	c.mu.Unlock()
+}
+
+// writeStatus publishes one status response: the error code and message as
+// headers, plus the end-stream payload the frame path uses as its body, so
+// error details and debug info survive the single-message form.
+func (c *serverUnaryCall) writeStatus(err *connect.Error) error {
+	header := map[string][]string{}
+	setHeader(header, headerErrorCode, err.Code().String())
+	if message := err.Message(); message != "" {
+		setHeader(header, headerErrorMessage, message)
+	}
+	payload, encodeErr := encodeEndStream(err, nil, int(c.conn.MaxPayload()))
+	if encodeErr != nil {
+		payload = nil
+	}
+	// Trailers travel as headers, exactly as they do on the success path; the
+	// body carries only the error so details and message survive.
+	_ = c.writeTrailers(header)
+	return c.conn.PublishMsg(&nats.Msg{Subject: c.respInbox, Header: nats.Header(header), Data: payload})
 }
 
 // Receive reads the single request message. It never blocks: the payload was
@@ -400,12 +415,7 @@ func (c *serverUnaryCall) abortWith(err *connect.Error) {
 	c.cancel()
 	c.mu.Unlock()
 
-	header := map[string][]string{}
-	setHeader(header, headerErrorCode, err.Code().String())
-	if message := err.Message(); message != "" {
-		setHeader(header, headerErrorMessage, message)
-	}
-	_ = c.conn.PublishMsg(&nats.Msg{Subject: c.respInbox, Header: nats.Header(header)})
+	_ = c.writeStatus(err)
 }
 
 // cleanup unregisters the call, cancels the handler context, and releases the
@@ -494,6 +504,10 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 		s.rejectUnary(msg.Reply, errorf(connect.CodeUnimplemented, "the version 3 single-message form is unary only"))
 		return
 	}
+	if budgetErr := (streamBudget{limit: s.opts.streamMaxBytes}).admit(0, len(msg.Data)); budgetErr != nil {
+		s.rejectUnary(msg.Reply, budgetErr)
+		return
+	}
 	if !s.acquire() {
 		s.rejectUnary(msg.Reply, errorf(
 			connect.CodeResourceExhausted,
@@ -534,7 +548,11 @@ func (s *Service) rejectUnary(reply string, err error) {
 	if message := final.Message(); message != "" {
 		setHeader(header, headerErrorMessage, message)
 	}
-	_ = s.conn.PublishMsg(&nats.Msg{Subject: reply, Header: nats.Header(header)})
+	payload, encodeErr := encodeEndStream(final, nil, int(s.conn.MaxPayload()))
+	if encodeErr != nil {
+		payload = nil
+	}
+	_ = s.conn.PublishMsg(&nats.Msg{Subject: reply, Header: nats.Header(header), Data: payload})
 }
 
 // dispatchCancel routes one cancellation broadcast to the call that holds it.
