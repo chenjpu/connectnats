@@ -8,8 +8,10 @@
 
 - **默认单消息上限改为 4 MiB**：`WithReadMaxBytes` 的默认值从 0（不限）改为 4 MiB，与 connect 的 HTTP 传输一致；需要更大消息时显式调大或设为 0。超限仍为 `ResourceExhausted`。
 - **每流字节预算（`WithStreamMaxBytes`）**：限制一个流中尚未被应用取走的 payload 字节总量，超限以 `ResourceExhausted` 终止该流。默认关闭；`WithWindow(0)` 时必须在两侧显式设置，否则 `NewTransport`/`Mount` 返回配置错误。
-- **`WithMaxConcurrentCalls` 同时约束客户端**：除服务端并发处理数外，现在也限制单个 Transport 的活跃流数，默认 1024；超限时 `NewClientStream` 立即返回 `ResourceExhausted` 且不建订阅。`0` 表示不限；服务端此前对 `0` 会拒绝所有调用，此版本修正为不限。
-- **协议文档补齐状态机与迟到帧语义**：`protocol.md` §12 新增客户端/服务端状态表与「帧 × 状态」矩阵；明确 `end`/`cancel` 之后的迟到帧在退订后不可见、不计数（D4），并记录 `credit`/`ping` 在 `ready` 之前到达时接收方当前的宽容行为。线上行为无变化。
+- **`WithMaxConcurrentCalls` 同时约束客户端**：除服务端并发处理数外，现在也限制单个 Transport 的活跃流数，默认 1024；超限时 `NewClientStream` 立即返回 `ResourceExhausted` 且不注册路由。`0` 表示不限；服务端此前对 `0` 会拒绝所有调用，此版本修正为不限。
+- **客户端响应 inbox 池化**：每个 `Transport` 只订阅一条 `<inboxPrefix>.<transportToken>.*.resp`，每个 RPC 只注册一个 `streamToken` 路由，订阅足迹与并发无关（ADR-028）。
+- **服务端请求 inbox 池化，线协议升至 v2（破坏性）**：每个 `Service` 只订阅一条 `<inboxPrefix>.<instanceToken>.*.req`；`open` 不再携带 `Connect-Request-Subject`，改由 `ready` 返回服务端分配的完整请求 subject。v2 服务端拒绝 v1 的 `open`（`Unimplemented`），v0.1 客户端与 v0.2 服务端完全不互通；升级必须同时更新两端或隔离 subject 前缀（ADR-029）。
+- **协议文档补齐状态机与迟到帧语义**：`protocol.md` §12 新增客户端/服务端状态表与「帧 × 状态」矩阵；明确 `end`/`cancel` 之后的迟到帧在移除池路由后不可见、不计数（D4），并记录 `credit`/`ping` 在 `ready` 之前到达时接收方当前的宽容行为。
 - **结果不确定性与重试语义**：`README` 新增六阶段表与重试规则，`design.md` §12.4 与包文档声明「已提交但响应丢失」无法从传输层区分；`DataLoss` 只表示消息缺失，不表示业务未执行。无 API 或线协议变化。
 
 ### 新增

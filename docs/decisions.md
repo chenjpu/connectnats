@@ -12,6 +12,8 @@
 
 ## ADR-001 每个 RPC 使用两条独立 subject
 
+> **状态**：两条 subject 的会话模型仍然有效；「每个 RPC 两个订阅」的代价已由 ADR-028（客户端响应池）与 ADR-029（服务端请求池）消除。
+
 **背景**：connect 的 RPC 是多帧会话（请求消息、响应消息、半关闭、终止）。NATS 的 queue group 会把同一 subject 的每条消息分给不同订阅者，若所有帧都在 procedure subject 上，一条流会被拆散到多个实例。
 
 **决策**：`open` 走 procedure subject（参与 queue group 负载均衡），之后所有帧走该 RPC 专属的 `reqInbox`（C→S）与 `respInbox`（S→C）。
@@ -30,6 +32,8 @@
 ---
 
 ## ADR-002 显式 `ready` 握手
+
+> **状态**：握手仍然必需；v2 中服务端改为把调用注册进实例池，并在 `ready` 中返回服务端分配的请求 subject，不再为每个调用订阅 `reqInbox`（ADR-029）。
 
 **背景**：core NATS 发布到无订阅者的 subject 会静默丢弃。若客户端在 `open` 之后立刻发数据，服务端可能还没订阅 `reqInbox`。
 
@@ -214,6 +218,8 @@
 ---
 
 ## ADR-013 接收订阅使用 `ChanSubscribe` + 自定义容量
+
+> **状态**：容量与 `ChanSubscribe` 的规则仍然有效；「每个 RPC 一条订阅」的形态已分别被 ADR-028（客户端响应 inbox）与 ADR-029（服务端请求 inbox）取代。
 
 **背景**：`SubscribeSync` 内部 `make(chan *Msg, SubChanLen)`，默认 65536，约 512 KiB/订阅；每 RPC 两个订阅会让内存爆炸。
 
@@ -513,7 +519,7 @@
 1. 每个 `Transport` 在 `NewTransport` 时订阅一次 `<inboxPrefix>.<transportToken>.*.resp` 并 flush；每个 RPC 的响应 inbox 是该通配下的一个 `streamToken`。订阅足迹与并发无关（每 `Transport` 恒为 1）。
 2. 通配必须以 `.resp` 结尾，不能用 `>`：NATS 会把消息投递给发布者自己的匹配订阅，`>` 会让发往 `.req` 的 `cancel`/`credit` 回流。
 3. demux 只按 subject 的 `streamToken` 查 `sync.Map` 路由；`Connect-Stream` 是诊断字段，不参与寻址。
-4. 每流队列容量 `window + controlSlack`；`WithWindow(0)` 时为 `readBuffer + controlSlack`（`controlSlack` 为控制帧预留，否则 `ready` + 首条数据就能把 `readBuffer=1` 的流打满）。队列满时 demux 非阻塞关闭该流的 `overflow`，reader 以 `CodeDataLoss` 结束这条流；不阻塞 demux，也不影响其他流。
+4. 每流队列容量 `window + controlSlack`；`WithWindow(0)` 时为 `readBuffer + controlSlack`（`controlSlack` 为控制帧预留，否则 `ready` + 首条数据就能把 `readBuffer=1` 的流打满）。队列满时 demux 非阻塞关闭该流的 `overflow`，reader 以 `CodeDataLoss` 结束这条流；不阻塞 demux，也不影响其他流。Q5b 未拆独立控制通道：同一公式在服务端复用，溢出只可能由数据洪峰造成。
 5. 启动期 fail-fast：flush 后比较 `conn.LastError()` 的前后值（`nats.go` 的异步 `-ERR` 是连接级的），被拒的池订阅映射为 `PermissionDenied` / `ResourceExhausted`。
 6. 池订阅的 closed handler 只关闭 `poolGone`；demux 醒来后把全部在飞流以 `Unavailable` 结束。`nats.go` 重连会自动恢复同一订阅，transport 不重建池。
 7. `Close`/`Shutdown` 释放池订阅（ADR-027），订阅数回到基线。
@@ -521,10 +527,10 @@
 **后果**：
 
 - 客户端连接上的订阅数：`32` 路并发一元调用前后都恒为 1（`TestTransportPoolsResponseInbox`）；`512` 路在飞双向流下仍为 1（`TestTransportPoolFootprintAtHighConcurrency`），即评审 §2.6 测得的「每调用每节点 +2 条兴趣」在客户端侧降为 0。
-- `max_subscriptions=8` 的共享连接上，6 路在飞 bidi 调用正好用满 8 条（池 1 + endpoint 1 + 服务端 reqInbox 6）；池化前需要 12 条（`TestTransportPoolFitsSubscriptionLimit`）。
+- 与 Q5b 合并后，`max_subscriptions=8` 的共享连接上，6 路在飞 bidi 调用只需 3 条（客户端池 1 + endpoint 1 + 服务端池 1），池化前需要 12 条（`TestTransportPoolFitsSubscriptionLimit`）。
 - 慢流隔离：一条 100 帧的洪峰流以 `DataLoss` 结束，同一 pool 上的下一次调用正常完成（`TestTransportPoolOverflowIsIsolated`）。
 - 连接关闭：全部在飞流立即以 `Unavailable` 结束，不等 keepalive（`TestTransportPoolClosureEndsCalls`）。
-- 与评审 R11 的差异：控制帧与数据帧仍共用一条队列，但容量里为控制帧预留了 `controlSlack`；溢出只可能由数据洪峰触发，且溢出不会静默丢帧——整条流以 `DataLoss` 结束。独立的控制帧通道留到 Q5b。
+- 与评审 R11 的差异：控制帧与数据帧仍共用一条队列，但容量里为控制帧预留了 `controlSlack`；溢出不会静默丢帧——整条流以 `DataLoss` 结束。
 
 **落地后本机复测**（2026-11-30，Windows loopback / i7-13700F，`-benchtime=3000x -count=5` 取最小）：`BenchmarkUnary` 189µs → 157µs（alloc 256 → 224），`BenchmarkUnaryParallel` 74µs/op → 61µs/op（alloc 241 → 209），`BenchmarkBidiPingPong` 131µs；与评审 §5 的预测（170µs / 66µs）同向且略好。复测命令：
 
@@ -533,6 +539,40 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 ```
 
 **已否决**：每流一条订阅（现状，订阅足迹随并发增长）；`>` 通配（自反馈）；无界队列（慢流会耗尽内存）；队列满时静默丢弃数据帧并继续（调用方会看到零散缺失，违反 connect 的完整性假设）；用 `Connect-Stream` 路由（可伪造）。
+
+---
+
+## ADR-029 服务端请求 inbox 池化（Q5b，硬切协议 v2）
+
+**背景**：ADR-028 只消掉了客户端一半的订阅足迹。服务端仍为每个 RPC `ChanSubscribe(reqInbox)`，评审 §2.6 的 `max_subscriptions=64` 悬崖仍会出现在服务端连接上（100 并发只有 64 次成功，其余静默挂到 deadline）。请求 inbox 由客户端在 `open` 中指定，服务端无法在保持 v1 语义的同时复用一条订阅。
+
+**决策**：
+
+1. `Connect-Protocol-Version` 升到 `2`，**硬切**：不做能力协商，不保留 per-call 订阅兼容路径。v2 服务端对 v1 `open` 回 `Unimplemented`；v1 客户端与 v2 服务端完全不互通。
+2. 每个 `Service` 在 `Mount` 时订阅一次 `<inboxPrefix>.<instanceToken>.*.req` 并 flush。`instanceToken` 由服务端生成，每个 `Service` 一个。
+3. 每个 RPC 由服务端生成 `routeToken`，`reqInbox = <inboxPrefix>.<instanceToken>.<routeToken>.req`，在 `ready` 的 `Connect-Request-Subject` 中返回。客户端只在 `ready` 之后向它发布 `msg`/`close-send`/`cancel`/`credit`/`ping`。
+4. `open` 的 `Connect-Request-Subject` 被完全忽略：缺失、越界或含通配符都不影响校验与路由。这消除了 v1 的「客户端指定订阅目标」注入面。
+5. demux 只按 `routeToken` 查 `sync.Map`；`Connect-Stream` 仍是诊断字段，不参与寻址。
+6. 每流队列与客户端同一公式：`window + controlSlack`，`WithWindow(0)` 时 `readBuffer + controlSlack`。队列满时 demux 非阻塞关闭该流的 `overflow`，reader 以 `CodeDataLoss` 结束该流并取消 handler ctx；其他流不受影响。
+7. 池订阅同样在启动期 fail-fast：flush 后比较前后 `LastError()`，ACL 拒绝映射为 `PermissionDenied`，`max_subscriptions` 映射为 `ResourceExhausted`，`Mount` 直接失败。
+8. 池订阅消失（连接关闭、`Shutdown`、NATS 关闭订阅）时，demux 把所有在飞调用以 `Unavailable` 结束，并拒绝新调用；`sub.Dropped() > 0` 无法归因到单个流，所有在飞调用以 `DataLoss` 结束。
+9. `Shutdown` 与 procedure 订阅一起释放池订阅；之后到达的 `open` 得到 503/`Unavailable`。
+
+**后果**：
+
+- 服务端连接订阅数 = 每个服务一条 endpoint + 实例一条池，与并发无关。`512` 路在飞 bidi 下仍为 2（`TestServicePoolFootprintAtHighConcurrency`），32 路一元调用前后不变（`TestServicePoolsRequestInbox`）。
+- `max_subscriptions=64` 的共享连接上 200 个并发一元调用全部成功，订阅数恒为 3（`TestServicePoolSurvivesLowSubscriptionLimit`）；池化前第 65 个起会挂到 deadline。
+- 池关闭后，在飞调用立即 `Unavailable`，新调用不再静默等待（`TestServicePoolClosureEndsCalls`）。
+- 每个调用少一次 SUB + flush；`ready` 不再等待订阅往返。
+- 破坏性：v0.1 客户端无法与 v0.2 服务端通信，反之亦然。回滚必须同时回滚两端，或部署两套 subject 前缀。
+
+**已否决**：
+
+- 保留 per-call 订阅（订阅足迹随并发线性增长，`max_subscriptions` 触顶即静默挂起；ADR-028 已证明这是正确性问题）。
+- 继续由客户端选择 `reqInbox`（服务端无法认证该 subject 的归属，也无法用一条订阅安全复用）。
+- 用 `Connect-Stream` 作为路由 token（客户端可伪造，能把帧注入别人的流）。
+- 双版本并行或能力协商（需要服务端同时维护两套订阅与校验，收益只是延长一个版本的迁移窗口）。
+- 池丢失后自动重建订阅（`nats.go` 会恢复原订阅；显式重建需要重新分配所有 `routeToken`，等于把在飞调用全部作废，与 `Unavailable` 结果相同却没有确定性）。
 
 ---
 
@@ -545,7 +585,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 | Q3 | 未知方法的 `Spec.StreamType` | 影响 unknown handler 可用的流形状 | **已关闭**：`Server.Call` 对未知方法固定传 `StreamTypeBidi`（`connect.go:357`），传输层无法覆盖；改为在 reader 内按客户端声明的 `Connect-Stream-Type` 判定请求方向结束，见 protocol.md §5.3 |
 | Q4 | `Mount` 后动态注册 | 需要 `Service.Reload` | 待决，见 ADR-014 |
 | Q5a | 客户端响应收件箱多路复用（每 `Transport` 一条通配订阅） | 省掉每个调用 `ChanSubscribe(respInbox)` + flush 的屏障；订阅数 N → 1 | **已完成**（ADR-028）；本机实测每次调用省 11–33µs，真实集群（RTT ≈ 0.25ms）实测 0.40ms/调用、占顺序一元 17–19%，见下方两节「Q5a 收益实测」。**不改线协议**（inbox 已含 3 个 token），后向兼容 |
-| Q5b | 服务端请求收件箱多路复用（每服务一条通配订阅 + 进程内 demux） | 同样省掉服务端 `ChanSubscribe(reqInbox)` + flush | **已裁决**：v0.2 P1，必须实例级池（评审 R9）；属于破坏性变更：inbox 需带 service token，§12.1 校验、终止与背压语义都要重写；未开始 |
+| Q5b | 服务端请求收件箱多路复用（每实例一条通配订阅 + 进程内 demux） | 同样省掉服务端 `ChanSubscribe(reqInbox)` + flush | **已完成**（ADR-029）：协议升到 v2 硬切；服务端生成 `routeToken` 并在 `ready` 中返回完整 `reqInbox`；实例级池 + 每流有界队列；v0.1 与 v0.2 不互通 |
 | Q6 | 是否内置 unary 重试拦截器 | 幂等方法在 `Unavailable` 时可自动重试 | 待决；只在 `IdempotencyLevel` 允许时，可能更适合放在用户侧 |
 | Q7 | 是否引入 `Connect-Retryable` header | 让服务端诚实表达「未派发就已拒绝」 | 待决；只在「尚未派发」时置位，`handler` 执行过则绝不置位。作为可选 header 属于兼容变更，可留到 M7 |
 
@@ -553,7 +593,9 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 `nats.go` 的 `Request` 就是「一条通配订阅 + 每次请求一个唯一 token」：`respSub = _INBOX.<nuid>.*`（`nats.go:5208-5210`），首次 `Request` 时懒创建（`:5051-5060`），按 subject token 分发（`:5048`），随连接 `Close`/`Drain` 回收（`:6577`）。Q5 说的就是同一件事，但两侧代价差一个量级，必须拆开。
 
-**收益不是省 SUB/UNSUB，而是省掉每次调用的 flush 屏障。** 现在一个一元调用有两次「兴趣必须先传播到对端」的同步点：
+> 下面两段是 Q5a/Q5b 落地前的分析，保留以说明动机；两项均已完成（ADR-028 / ADR-029）。
+
+**收益不是省 SUB/UNSUB，而是省掉每次调用的 flush 屏障。** 池化前一个一元调用有两次「兴趣必须先传播到对端」的同步点：
 
 1. 客户端必须 `ChanSubscribe(respInbox)` + `FlushWithContext` 才能发 `open`（`client_stream.go`）；
 2. 服务端必须 `ChanSubscribe(reqInbox)` + `FlushWithContext` 才能发 `ready`（`server_stream.go`）。
@@ -566,11 +608,12 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 | | Q5a 客户端（respInbox） | Q5b 服务端（reqInbox） |
 |---|---|---|
-| 改线协议 | 不用：inbox 已有两个动态 token，把「每流一个 nuid」改成「每 `Transport` 一个」→ `_INBOX.<transport>.<stream>.resp`，`validateInbox` 规则不变 | 要：inbox 需带 service token，否则一个实例会收到同账号下所有服务的帧；§12.1 校验与 §12.2 权限随之变化 || 主要工作 | 按 subject token demux + 每流有界队列 + 每流 `DataLoss` 记账 | 上一项 + 服务端 stream 注册表、重复 token 拒绝、孤儿 TTL、`cancel` 早于 `open` 的墓碑缓存（不同 subject 之间无序） |
-| 主要风险 | 共享 channel 把「慢流只害自己」变成「慢流害所有流」——必须 per-stream 有界队列，只 fail 溢出的那条流 | 背压与终止语义整体重写；`Sub.Dropped()` 从「这条流」变成全局 |
+| 改线协议 | 不用：inbox 已有两个动态 token，把「每流一个 nuid」改成「每 `Transport` 一个」→ `_INBOX.<transport>.<stream>.resp`，`validateInbox` 规则不变 | 要：请求 inbox 改由服务端分配并在 `ready` 中返回，`open` 不再携带 `Connect-Request-Subject`；协议升到 v2，v1 `open` 直接被拒 |
+| 主要工作 | 按 subject token demux + 每流有界队列 + 每流 `DataLoss` 记账 | 服务端 `routeToken` 生成与注册表、实例级池 demux、每流有界队列、池丢失/溢出语义 |
+| 主要风险 | 共享 channel 把「慢流只害自己」变成「慢流害所有流」——必须 per-stream 有界队列，只 fail 溢出的那条流 | 背压与终止语义整体重写；`Sub.Dropped()` 从「这条流」变成全局；旧客户端完全不可用 |
 | 前置依赖 | 需要明确「谁释放这条 mux 订阅」：今天 `Transport` 没有 `Close`（ADR-022） | 需要新 ADR，并 supersede ADR-013 的「每流一订阅」 |
 
-**结论**：Q5a 可以独立做、后向兼容。当时只看到**每次调用省一次 NATS 往返**，没有把订阅足迹算进来（见下方「关键更正」与 ADR-028：`max_subscriptions` 触顶时它是并发正确性问题）。实现需要 `Transport` 的生命周期（`Close`）来释放池订阅，已于 v0.2 完成，见 ADR-027 / ADR-028。Q5b 的屏障在服务端，绝对值更大，但属于破坏性变更，留到 Q5a 之后（v0.2 P1）。
+**结论**：Q5a 可以独立做、后向兼容，已由 ADR-028 完成。当时只看到**每次调用省一次 NATS 往返**，没有把订阅足迹算进来（见下方「关键更正」：`max_subscriptions` 触顶时它是并发正确性问题）。Q5b 的屏障在服务端，绝对值更大，但属于破坏性变更，已在 Q5a 之后按评审 R9 的实例级池完成（ADR-029）。
 
 ### Q5a 收益实测（本机 loopback，2026-11）
 
@@ -636,15 +679,15 @@ go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
 
 ### Q5 裁决（2026-11-30）
 
-**状态**：Q5a = 已完成（ADR-028）；Q5b = 纳入 v0.2 P1，但必须是**实例级**池（评审 R9）。前置 `Transport.Close`/`Shutdown` 已完成（ADR-027）。
+**状态**：Q5a = 已完成（ADR-028）；Q5b = 已完成（ADR-029，协议 v2 硬切）。前置 `Transport.Close`/`Shutdown` 已完成（ADR-027）。
 
 **关键更正**：本节早前把 Q5a 的收益说成「只是每次省一次往返，不是省 SUB/UNSUB」，这个说法只在订阅数永远不触顶时成立。评审 §2.6 实测：每次调用在每个节点留下 2.00 条兴趣（K=512 → 两节点各 +1024），`max_subscriptions=64` 时 100 并发只有 64 次成功、36 次**静默挂到 deadline**（服务器只回异步 `-ERR`，连接不断，nats.go 把该错误放在连接级 `LastError()`）。所以订阅池不是优化项，是**并发正确性项**：订阅足迹必须与并发无关。
 
 **形态**：
 
 - 客户端：`<inboxPrefix>.<transportToken>.*.resp`，一条/`Transport`，`NewTransport` 建立 + flush 一次。收窄到 `.resp` 而不是 `>`，因为 `>` 会收到自己发布的 `.req`（NATS 会把消息投递给发布者自己的匹配订阅）。
-- 服务端：每实例一条 `<inboxPrefix>.<instanceToken>.*.req`，加每方法 endpoint（已是 queue group）。全实例共享一条不行：cancel/credit 必须能路由到持有该 stream 的实例。
-- demux 只按 subject token 在进程内查表；每流有界队列（`window + controlSlack`，`window == 0` 时为 `readBuffer + controlSlack`），满时非阻塞地让该流以 `DataLoss` 结束（R11）。控制帧与数据帧共用队列，但容量里为控制帧预留了 `controlSlack`，所以溢出只由数据洪峰造成；独立控制通道留到 Q5b。
+- 服务端：每实例一条 `<inboxPrefix>.<instanceToken>.*.req`，加每方法 endpoint（已是 queue group）。全实例共享一条不行：cancel/credit 必须能路由到持有该 stream 的实例。已在 ADR-029 落地。
+- demux 只按 subject token 在进程内查表；每流有界队列（`window + controlSlack`，`window == 0` 时为 `readBuffer + controlSlack`），满时非阻塞地让该流以 `DataLoss` 结束（R11）。控制帧与数据帧共用队列，但容量里为控制帧预留了 `controlSlack`，所以溢出只由数据洪峰造成。服务端复用同一公式；Q5b 没有拆独立控制通道。
 - 池订阅在启动时 fail-fast：flush + 前后 `LastError()` 对比，被拒绝的 SUB 映射为 `PermissionDenied`/`ResourceExhausted`，不把运行期悬崖留到调用时。
 
-**顺序**：Q5a（不改线协议，客户端 0 SUB/调用）→ Q5b（`ready` 携带池前缀，服务端 0 SUB/调用；破坏性变更，需新 ADR supersede ADR-013；是否引入协议版本 3 仍待决）。
+**顺序**：Q5a（不改线协议，客户端 0 SUB/调用）→ Q5b（`ready` 返回服务端分配的完整 `reqInbox`，服务端 0 SUB/调用；协议升到 v2，硬切，ADR-029 supersede ADR-013 的每流订阅形态）。

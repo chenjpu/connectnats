@@ -19,13 +19,13 @@ connect-go v2 已经把 handler 与传输分离：
 
 ## 设计要点
 
-- **每个 RPC 两个 subject**：`reqInbox`（C→S）与 `respInbox`（S→C），每个方向只有一个发布者，天然有序且流粘性稳定。
+- **每个 RPC 两个 subject**：`reqInbox`（C→S）与 `respInbox`（S→C），每个方向只有一个发布者，天然有序且流粘性稳定。两侧都池化订阅：客户端一条 `*.<stream>.resp`，服务端一条 `*.<route>.req`，订阅足迹与并发无关。
 - **open 走 procedure subject**：`<prefix>.<service>.<method>`，queue group 只在“选择实例”时生效。
 - **自建帧协议**：`open / ready / headers / msg / close-send / end / cancel / credit / ping`。
-- **显式 `ready` 握手**：服务端订阅好 `reqInbox` 后客户端才发后续数据，消除 NATS 的“无订阅即丢弃”竞态；`open` 是 `ready` 之前唯一允许发布的帧。
+- **显式 `ready` 握手**：服务端注册好请求路由，并在 `ready` 中返回自己分配的 `reqInbox`，客户端才向该 subject 发后续数据，消除 NATS 的“无订阅即丢弃”竞态；`open` 是 `ready` 之前唯一允许发布的帧。
 - **终止即 connect 的 end-stream message**：`end` 的 payload 是 `{"error": …, "metadata": …}`，状态码与 trailer 一次到达，不再有 `Connect-Code` / `Connect-Trailer-*`。
 - **双向 credit 窗口**：端到端背压；窗口被违反时由 NATS 的慢消费者检测兜底并暴露为 `DataLoss`。
-- **一元、服务端流、客户端流、双向流**共用同一套机制；bidi 在 v1 中提供，标记 experimental。
+- **一元、服务端流、客户端流、双向流**共用同一套机制；bidi 自 v0.1 起提供，标记 experimental。
 - **诚实的语义**：core NATS 是 at-most-once，序号缺口会映射为 `DataLoss`，不做静默重试。
 
 完整设计见 [docs/design.md](docs/design.md)，线协议规范见 [docs/protocol.md](docs/protocol.md)。
@@ -140,7 +140,7 @@ M0–M8 已落地。剩余或后续工作见 [docs/development-plan.md](docs/dev
 - **bidi 为 experimental**：可端到端使用，但语义可能在 v1.0.0 前调整。
 - 不做传输层自动重试；是否重试由调用方按 `connect.Code` 与 `Spec.IdempotencyLevel` 决定。
 - 不实现 NATS micro 服务发现协议；不替代 NATS 自身的鉴权、TLS、账号体系。
-- 若账号 ACL 使用 `allow_responses`，默认每个请求只允许 1 个响应；服务端流/双向流需放宽 `max` 或直接授予 `publish: <inboxPrefix>.>`。
+- 若账号 ACL 使用 `allow_responses`，默认每个请求只允许 1 个响应；服务端流/双向流需放宽 `max`。v2 的请求 inbox 由服务端分配，客户端还需要显式 `publish: <inboxPrefix>.>`（或收窄到 `*.req` 子树），因为后续帧不再是对 `open` 的响应。
 
 ## 结果不确定性与重试
 
