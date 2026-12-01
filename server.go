@@ -46,10 +46,14 @@ const mountFlushTimeout = 10 * time.Second
 // A Service never closes the NATS connection it was given: connections are
 // owned by the caller and may be shared with other users.
 type Service struct {
-	conn      *nats.Conn
-	server    *connect.Server
-	opts      *options
-	routes    map[string]connect.Spec
+	conn   *nats.Conn
+	server *connect.Server
+	opts   *options
+	routes map[string]connect.Spec
+	// owners maps a subject to the service that registered it. Service names may
+	// nest, so one request can reach several subscriptions; version 3 has no
+	// procedure header to tell an owner from a bystander, and this table does.
+	owners    map[string]string
 	subs      []*nats.Subscription
 	sem       callLimiter
 	keepalive *keepaliveLoop
@@ -112,6 +116,7 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 	}
 
 	routes := make(map[string]connect.Spec)
+	owners := make(map[string]string)
 	byService := make(map[string][]connect.Spec)
 	for spec := range server.Specs() {
 		subject, routeErr := subjectForProcedure(opts.subjectPrefix, spec.Procedure)
@@ -130,6 +135,7 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 			)
 		}
 		routes[subject] = spec
+		owners[subject] = service
 		byService[service] = append(byService[service], spec)
 	}
 	services := make([]string, 0, len(byService))
@@ -143,6 +149,7 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		server:     server,
 		opts:       opts,
 		routes:     routes,
+		owners:     owners,
 		sem:        newCallLimiter(opts.maxConcurrent),
 		keepalive:  newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout),
 		poolPrefix: opts.inboxPrefix + "." + nuid.Next() + ".",

@@ -462,6 +462,15 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 	if msg.Reply == "" {
 		return
 	}
+	// Service names may nest (acme.ping and acme.ping.v1.PingService), so one
+	// request can reach several subscriptions. Version 2 detects that from the
+	// procedure header; a version 3 request has none, so the mount table
+	// decides. Only the owning subscription may answer: a bystander that
+	// replied would race the real response, and running its handler would
+	// execute the call twice.
+	if owner, ok := s.owners[msg.Subject]; ok && owner != service {
+		return
+	}
 	header, err := canonicalizeHeaders(msg.Header)
 	if err != nil {
 		s.rejectUnary(msg.Reply, err)

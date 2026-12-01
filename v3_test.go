@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -553,4 +554,61 @@ func TestShutdownAbortsUnaryV3Calls(t *testing.T) {
 		t.Fatal("Shutdown returned before the handler exited")
 	}
 	natstest.RequireCode(t, <-errCh, connect.CodeUnavailable)
+}
+
+// countedMethod is a unary echo that counts handler runs, so a duplicate
+// delivery shows up as an extra execution instead of a plausible reply.
+func countedMethod(procedure string, runs *atomic.Int64) connect.Method {
+	return connect.Method{
+		Spec: connect.Spec{Procedure: procedure, StreamType: connect.StreamTypeUnary},
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			runs.Add(1)
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			return stream.Send(&wrapperspb.StringValue{Value: req.Value})
+		},
+	}
+}
+
+// TestUnaryV3NestedServiceNamesExecuteOnce pins the ownership check. When one
+// mounted service name is a prefix of another, a call to the longer one also
+// matches the shorter subscription; without the check both subscriptions ran
+// the handler, so every side effect happened twice while the client saw one
+// success. Version 2 rejects the same case with errServiceMismatch.
+func TestUnaryV3NestedServiceNamesExecuteOnce(t *testing.T) {
+	t.Parallel()
+	var outerRuns, innerRuns atomic.Int64
+	server := connect.NewServer()
+	server.Register(
+		countedMethod("/acme.ping/Ping", &outerRuns),
+		countedMethod("/acme.ping.v1.PingService/Ping", &innerRuns),
+	)
+	transport := startService(t, server, WithProtocolVersion3())
+	client := connect.NewClient(transport)
+
+	call := func(procedure string) {
+		t.Helper()
+		spec := connect.Spec{Procedure: procedure, StreamType: connect.StreamTypeUnary}
+		var res wrapperspb.StringValue
+		if err := client.CallUnary(context.Background(), spec, &wrapperspb.StringValue{Value: "hi"}, &res); err != nil {
+			t.Fatalf("CallUnary(%s): %v", procedure, err)
+		}
+		if res.Value != "hi" {
+			t.Fatalf("%s: value = %q, want %q", procedure, res.Value, "hi")
+		}
+	}
+
+	call("/acme.ping.v1.PingService/Ping")
+	if got := innerRuns.Load(); got != 1 {
+		t.Fatalf("inner handler ran %d times for one call, want 1", got)
+	}
+	if got := outerRuns.Load(); got != 0 {
+		t.Fatalf("outer handler ran %d times for an inner call, want 0", got)
+	}
+	call("/acme.ping/Ping")
+	if got := outerRuns.Load(); got != 1 {
+		t.Fatalf("outer handler ran %d times for its own call, want 1", got)
+	}
 }
