@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v0.2 待发布（ADR-001 ~ ADR-029） |
+| 状态 | v0.2 待发布（ADR-001 ~ ADR-030） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -574,6 +574,27 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 - 用 `Connect-Stream` 作为路由 token（客户端可伪造，能把帧注入别人的流）。
 - 双版本并行或能力协商（需要服务端同时维护两套订阅与校验，收益只是延长一个版本的迁移窗口）。
 - 池丢失后自动重建订阅（`nats.go` 会恢复原订阅；显式重建需要重新分配所有 `routeToken`，等于把在飞调用全部作废，与 `Unavailable` 结果相同却没有确定性）。
+
+---
+
+## ADR-030 bidi 退出 experimental（supersede ADR-007）
+
+**背景**：ADR-007 在 v0.1 把 bidi 标记为 experimental，为后续调整窗口与 credit 策略留出空间。v0.2 已把四种流型统一到同一套会话、credit、取消、终止与保活机制，bidi 不再依赖独有的未定行为。
+
+**决策**：解除 bidi 的 experimental 标记。README、包文档、`design.md`、示例注释与 `CHANGELOG.md` 的当前版本说明不再把 bidi 描述为 experimental。ADR-007 的其余结论（v1 提供 bidi、协议零新增帧）保持不变。
+
+**证据**：
+
+- `bidi_test.go` 的 9 个用例覆盖 cum-sum、双向首包顺序、空流、`CloseSend` 后继续收、`CloseSend` 后再发、只终结一次与发送停滞超时。
+- bidi 在 21 个测试文件中被复用：`conformance_test.go`、`flow_test.go`（窗口/credit）、`state_matrix_test.go`、`stream_budget_test.go`、`keepalive_integration_test.go`、`pool_test.go`/`server_pool_test.go`、`reconnect_test.go`、`fault_test.go` 与 `soak_test.go`。
+- 上游 `connectrpc.com/connect/v2 v2.0.0` 没有 experimental 标记或开关，移除标记不改变与 connect 的契约。
+
+**后果**：
+
+- 无 API、无线协议、无默认值变化；只是文档与包注释的状态声明。
+- 不构成 1.0 兼容承诺：`v1.0.0` 前仍不承诺跨版本兼容（`protocol.md` §13）。
+
+**已否决**：继续标记 experimental 等 `v1.0.0`（把一个已完整实现、已被上述用例覆盖的流型长期描述为未定行为，只会误导使用方）。
 
 ---
 

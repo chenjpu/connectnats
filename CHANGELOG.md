@@ -12,6 +12,7 @@
 - **客户端响应 inbox 池化**：每个 `Transport` 只订阅一条 `<inboxPrefix>.<transportToken>.*.resp`，每个 RPC 只注册一个 `streamToken` 路由，订阅足迹与并发无关（ADR-028）。
 - **服务端请求 inbox 池化，线协议升至 v2（破坏性）**：每个 `Service` 只订阅一条 `<inboxPrefix>.<instanceToken>.*.req`；`open` 不再携带 `Connect-Request-Subject`，改由 `ready` 返回服务端分配的完整请求 subject。v2 服务端拒绝 v1 的 `open`（`Unimplemented`），v0.1 客户端与 v0.2 服务端完全不互通；升级必须同时更新两端或隔离 subject 前缀（ADR-029）。
 - **协议文档补齐状态机与迟到帧语义**：`protocol.md` §12 新增客户端/服务端状态表与「帧 × 状态」矩阵；明确 `end`/`cancel` 之后的迟到帧在移除池路由后不可见、不计数（D4），并记录 `credit`/`ping` 在 `ready` 之前到达时接收方当前的宽容行为。
+- **bidi 退出 experimental（ADR-030）**：双向流与其余三种流型共用同一套会话、credit、终止与保活机制，README、包文档与设计文档不再标记 experimental。无 API、无线协议、无默认值变化；v0.1.0 的历史条目保留当时的声明。
 - **结果不确定性与重试语义**：`README` 新增六阶段表与重试规则，`design.md` §12.4 与包文档声明「已提交但响应丢失」无法从传输层区分；`DataLoss` 只表示消息缺失，不表示业务未执行。无 API 或线协议变化。
 
 ### 新增

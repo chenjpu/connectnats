@@ -27,7 +27,7 @@ connect-go v2 已经把 handler 与传输分离：
 - **显式 `ready` 握手**：服务端注册好请求路由，并在 `ready` 中返回自己分配的 `reqInbox`，客户端才向该 subject 发后续数据，消除 NATS 的“无订阅即丢弃”竞态；`open` 是 `ready` 之前唯一允许发布的帧。
 - **终止即 connect 的 end-stream message**：`end` 的 payload 是 `{"error": …, "metadata": …}`，状态码与 trailer 一次到达，不再有 `Connect-Code` / `Connect-Trailer-*`。
 - **双向 credit 窗口**：端到端背压；窗口被违反时由 NATS 的慢消费者检测兜底并暴露为 `DataLoss`。
-- **一元、服务端流、客户端流、双向流**共用同一套机制；bidi 自 v0.1 起提供，标记 experimental。
+- **一元、服务端流、客户端流、双向流**共用同一套机制；bidi 自 v0.1 起提供，自 v0.2 起不再标记 experimental。
 - **诚实的语义**：core NATS 是 at-most-once，序号缺口会映射为 `DataLoss`，不做静默重试。
 
 完整设计见 [docs/design.md](docs/design.md)，线协议规范见 [docs/protocol.md](docs/protocol.md)。
@@ -108,7 +108,7 @@ connectnats-go/
 ├── observability.go    # CallInfo 辅助：ServerInfo / ClientInfo
 ├── doc.go
 ├── stream_test.go      # 服务端流 / 客户端流的集成测试
-├── bidi_test.go        # 双向流集成测试（experimental）
+├── bidi_test.go        # 双向流集成测试
 ├── flow_test.go        # 窗口/credit、超窗、慢消费者、丢帧检测
 ├── stall_test.go       # WithSendStallTimeout 的客户端/服务端停滞
 ├── keepalive_test.go   # 共享保活循环与 activityClock 的单元测试
@@ -144,7 +144,6 @@ M0–M8 已落地。剩余或后续工作见 [docs/development-plan.md](docs/dev
 
 - **at-most-once**：core NATS 不重传，序号缺口报 `DataLoss`；需要可靠投递时用 JetStream 或应用层确认，不做断点续传。
 - **单条消息 ≤ `max_payload`**：超出映射为 `ResourceExhausted`，v1 不做分块（chunk）。
-- **bidi 为 experimental**：可端到端使用，但语义可能在 v1.0.0 前调整。
 - 不做传输层自动重试；是否重试由调用方按 `connect.Code` 与 `Spec.IdempotencyLevel` 决定。
 - 不实现 NATS micro 服务发现协议；不替代 NATS 自身的鉴权、TLS、账号体系。
 - 若账号 ACL 使用 `allow_responses`，默认每个请求只允许 1 个响应；服务端流/双向流需放宽 `max`。v2 的请求 inbox 由服务端分配，客户端还需要显式 `publish: <inboxPrefix>.>`（或收窄到 `*.req` 子树），因为后续帧不再是对 `open` 的响应。

@@ -11,7 +11,7 @@
 | `Ping` | 一元 | `connect.NewClient(transport)` 与生成代码直接接线 |
 | `Sum` | 客户端流 | `Receive` 以 `io.EOF` 表示请求方向结束 |
 | `CountUp` | 服务端流 | 服务端边发边返回，客户端读到 `io.EOF` |
-| `CumSum` | 双向流 | 两个方向同时进行；传输层把 bidi 标记为 experimental |
+| `CumSum` | 双向流 | 两个方向同时进行；`CloseSend` 只结束请求方向 |
 
 ```text
 example/

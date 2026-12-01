@@ -112,8 +112,8 @@ func run() error {
 	}
 	log.Printf("Sum: %d", sumResponse.Sum)
 
-	// Bidirectional (experimental): every Send is answered while both
-	// directions stay open. CloseSend ends the request direction.
+	// Bidirectional: every Send is answered while both directions stay open.
+	// CloseSend ends the request direction.
 	cumSum, err := client.CumSum(ctx)
 	if err != nil {
 		return fmt.Errorf("cum-sum: %w", err)

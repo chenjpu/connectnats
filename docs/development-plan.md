@@ -428,5 +428,6 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P1-4 | 故障注入：`ready` 前服务端退出、业务提交后实例失联（`fault_test.go`）；夜间 1h 长稳（`soak_test.go` + `nightly.yml` 的 soak job）；hub/leaf 拓扑按 2026-12-02 裁决搁置 | 已完成 |
 | V2-P1-5 | 版本策略：v1.0.0 前不承诺跨版本兼容（不维护双版本、不做能力协商与兼容矩阵）；非 v2 的 `open` 以 `Unimplemented` 拒绝；新旧互通测试不做 | 已完成 |
 | V2-EX-1 | 可运行示例（参考 connect-go 的 `internal/example`）：`.proto` + 生成代码 + `server`/`client` 命令 + 进程内 NATS 测试 | 已完成 |
+| V2-P1-6 | bidi 退出 experimental（ADR-030）：README、包文档、`design.md`、示例注释与 CHANGELOG 同步；无 API/线协议变化 | 已完成 |
 
 门禁：每个任务单独提交、diff ≤ 600 行、提交标题含任务 ID；协议/流控/生命周期改动先补测试；性能相关改动必须附前后基准。

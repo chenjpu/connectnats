@@ -23,7 +23,8 @@
 // client-streaming, and bidirectional-streaming calls end to end. A
 // bidirectional stream allows one Send and one Receive to run concurrently, and
 // CloseSend closes only the request direction: the handler may keep sending.
-// Bidirectional support is still experimental. Trailing metadata travels in the
+// Bidirectional streams use the same session, credit, and termination path as
+// the other shapes. Trailing metadata travels in the
 // end frame, so no separate trailer frame exists.
 //
 // In short, every RPC is a session made of two NATS subjects: one for
