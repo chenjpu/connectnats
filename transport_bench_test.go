@@ -19,12 +19,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -139,7 +143,7 @@ func BenchmarkUnaryParallel(b *testing.B) {
 	client := benchEcho(b)
 	spec := testSpec()
 	b.ReportAllocs()
-	b.SetParallelism(8)
+	b.SetParallelism(benchParallelism(b))
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		req := &wrapperspb.StringValue{Value: "ping"}
@@ -330,4 +334,243 @@ func BenchmarkBidiPingPong(b *testing.B) {
 	}
 	b.StopTimer()
 	_ = stream.Close()
+}
+
+// The external-server benchmarks below run against a nats-server in another
+// process, named by CONNECTNATS_BENCH_URL (for example nats://127.0.0.1:4222).
+// They are skipped when it is unset, so `go test ./...` stays hermetic.
+// Credentials, if the deployment needs them, come from CONNECTNATS_BENCH_USER
+// and CONNECTNATS_BENCH_PASS.
+//
+// Reproduce with:
+//
+//	CONNECTNATS_BENCH_URL='nats://127.0.0.1:4222' \
+//	go test -run '^$' -bench 'External' -benchtime=60s -count=1 .
+//
+// They exist because natstest's in-process server shares the Go runtime with the
+// client and understates every round trip: on a loopback link the cross-process
+// hop alone was worth 50-60us per call on the machine where these were written.
+const (
+	benchURLEnv         = "CONNECTNATS_BENCH_URL"
+	benchUserEnv        = "CONNECTNATS_BENCH_USER"
+	benchPassEnv        = "CONNECTNATS_BENCH_PASS"
+	benchParallelismEnv = "CONNECTNATS_BENCH_PARALLELISM"
+)
+
+// benchServerURL returns the server to use, or skips the benchmark.
+func benchServerURL(tb testing.TB) string {
+	tb.Helper()
+	url := strings.TrimSpace(os.Getenv(benchURLEnv))
+	if url == "" {
+		tb.Skipf("%s is not set; skipping benchmarks against an external NATS server", benchURLEnv)
+	}
+	return url
+}
+
+// benchDial connects to the external server. NoReconnect keeps a failed run from
+// silently measuring a reconnect instead of the call.
+func benchDial(tb testing.TB, url, role string) *nats.Conn {
+	tb.Helper()
+	opts := []nats.Option{
+		nats.Name("connectnats-bench-" + role),
+		nats.Timeout(10 * time.Second),
+		nats.NoReconnect(),
+	}
+	if user := os.Getenv(benchUserEnv); user != "" {
+		opts = append(opts, nats.UserInfo(user, os.Getenv(benchPassEnv)))
+	}
+	conn, err := nats.Connect(url, opts...)
+	if err != nil {
+		tb.Fatalf("connect %s: %v", url, err)
+	}
+	tb.Cleanup(conn.Close)
+	return conn
+}
+
+// benchExternalEcho mounts an echo service on the external server and returns a
+// client for it. Each side gets its own connection, as in a two-process
+// deployment.
+func benchExternalEcho(b *testing.B) *connect.Client {
+	b.Helper()
+	url := benchServerURL(b)
+	serverConn := benchDial(b, url, "server")
+	clientConn := benchDial(b, url, "client")
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, ""))
+	service, err := Mount(serverConn, server)
+	if err != nil {
+		b.Fatalf("Mount: %v", err)
+	}
+	b.Cleanup(func() {
+		if err := service.Shutdown(context.Background()); err != nil {
+			b.Errorf("Shutdown: %v", err)
+		}
+	})
+	transport, err := NewTransport(clientConn)
+	if err != nil {
+		b.Fatalf("NewTransport: %v", err)
+	}
+	return connect.NewClient(transport)
+}
+
+// benchParallelism returns the RunParallel multiplier: 8 by default, which is
+// what the in-process parallel benchmarks use, or CONNECTNATS_BENCH_PARALLELISM
+// when a run is mapping the throughput curve.
+func benchParallelism(tb testing.TB) int {
+	tb.Helper()
+	raw := strings.TrimSpace(os.Getenv(benchParallelismEnv))
+	if raw == "" {
+		return 8
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		tb.Fatalf("%s=%q is not a positive integer", benchParallelismEnv, raw)
+	}
+	return n
+}
+
+// BenchmarkUnaryExternal is BenchmarkUnary against a separate nats-server
+// process, which is how the transport is deployed.
+func BenchmarkUnaryExternal(b *testing.B) {
+	client := benchExternalEcho(b)
+	spec := testSpec()
+	req := &wrapperspb.StringValue{Value: "ping"}
+	var res wrapperspb.StringValue
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := client.CallUnary(context.Background(), spec, req, &res); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkUnaryExternalParallel is BenchmarkUnaryParallel against a separate
+// nats-server process. Every concurrent call shares the two connections the
+// transport opened, so the cost per call is the multiplexing cost and nothing
+// else.
+func BenchmarkUnaryExternalParallel(b *testing.B) {
+	client := benchExternalEcho(b)
+	spec := testSpec()
+	b.ReportAllocs()
+	b.SetParallelism(benchParallelism(b))
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		req := &wrapperspb.StringValue{Value: "ping"}
+		var res wrapperspb.StringValue
+		for pb.Next() {
+			if err := client.CallUnary(context.Background(), spec, req, &res); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
+// BenchmarkTwoMessageFloorExternal is not the transport. It measures the shape a
+// request/reply unary protocol would have: one request and one response, each
+// carrying Connect headers, with the protobuf codec in the loop. The point is to
+// bound what dropping open, ready, close-send, and end could buy before anyone
+// writes protocol version 3.
+//
+// The subscription is created and flushed once, at setup, which is what such a
+// protocol would do at Mount time; per-call publishes therefore never race the
+// SUB. Without that flush the first request can arrive before the server has
+// registered the subscription and fails with "no responders available".
+func BenchmarkTwoMessageFloorExternal(b *testing.B) {
+	url := benchServerURL(b)
+	serverConn := benchDial(b, url, "server")
+	clientConn := benchDial(b, url, "client")
+
+	const subject = "bench.floor"
+	req := &wrapperspb.StringValue{Value: "ping"}
+	resBytes, err := proto.Marshal(&wrapperspb.StringValue{Value: "pong:ping"})
+	if err != nil {
+		b.Fatalf("marshal response: %v", err)
+	}
+	header := nats.Header{}
+	header.Set("Connect-Protocol-Version", "3")
+	header.Set("Connect-Content-Type", "application/proto")
+	sub, err := serverConn.Subscribe(subject, func(msg *nats.Msg) {
+		_ = msg.RespondMsg(&nats.Msg{Header: header, Data: resBytes})
+	})
+	if err != nil {
+		b.Fatalf("Subscribe: %v", err)
+	}
+	b.Cleanup(func() { _ = sub.Unsubscribe() })
+	if err := serverConn.FlushTimeout(5 * time.Second); err != nil {
+		b.Fatalf("Flush: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		payload, err := proto.Marshal(req)
+		if err != nil {
+			b.Fatal(err)
+		}
+		msg := &nats.Msg{Subject: subject, Header: header, Data: payload}
+		reply, err := clientConn.RequestMsg(msg, 5*time.Second)
+		if err != nil {
+			b.Fatal(err)
+		}
+		var out wrapperspb.StringValue
+		if err := proto.Unmarshal(reply.Data, &out); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkTwoMessageFloorExternalParallel is BenchmarkTwoMessageFloorExternal
+// with the same concurrency as BenchmarkUnaryExternalParallel. nats.go serves
+// every pending request from one wildcard subscription and one demux map, so
+// this is also the shape a version 3 protocol would have to match.
+func BenchmarkTwoMessageFloorExternalParallel(b *testing.B) {
+	url := benchServerURL(b)
+	serverConn := benchDial(b, url, "server")
+	clientConn := benchDial(b, url, "client")
+
+	const subject = "bench.floor"
+	resBytes, err := proto.Marshal(&wrapperspb.StringValue{Value: "pong:ping"})
+	if err != nil {
+		b.Fatalf("marshal response: %v", err)
+	}
+	header := nats.Header{}
+	header.Set("Connect-Protocol-Version", "3")
+	header.Set("Connect-Content-Type", "application/proto")
+	sub, err := serverConn.Subscribe(subject, func(msg *nats.Msg) {
+		_ = msg.RespondMsg(&nats.Msg{Header: header, Data: resBytes})
+	})
+	if err != nil {
+		b.Fatalf("Subscribe: %v", err)
+	}
+	b.Cleanup(func() { _ = sub.Unsubscribe() })
+	if err := serverConn.FlushTimeout(5 * time.Second); err != nil {
+		b.Fatalf("Flush: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.SetParallelism(benchParallelism(b))
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		req := &wrapperspb.StringValue{Value: "ping"}
+		for pb.Next() {
+			payload, err := proto.Marshal(req)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			msg := &nats.Msg{Subject: subject, Header: header, Data: payload}
+			reply, err := clientConn.RequestMsg(msg, 5*time.Second)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			var out wrapperspb.StringValue
+			if err := proto.Unmarshal(reply.Data, &out); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
 }
