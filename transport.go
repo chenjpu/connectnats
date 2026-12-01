@@ -266,7 +266,11 @@ func (t *Transport) snapshotStreamsLocked() []clientCall {
 // CodeCanceled or CodeUnavailable.
 func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
 	if !t.opts.legacyUnaryFrames && spec.StreamType == connect.StreamTypeUnary {
-		return newUnaryCall(ctx, t, spec)
+		call, err := newUnaryCall(ctx, t, spec)
+		if err != nil {
+			return nil, err
+		}
+		return call, nil
 	}
 	stream, err := newClientStream(ctx, t, spec)
 	if err != nil {

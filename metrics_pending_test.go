@@ -109,7 +109,7 @@ func TestMetricsPendingSnapshotServer(t *testing.T) {
 	const requestSize = 64 << 10
 	server := connect.NewServer()
 	server.Register(connect.Method{
-		Spec: testSpec(),
+		Spec: serverStreamSpec(),
 		Handler: func(context.Context, connect.Spec, connect.ServerStream) error {
 			// Deliberately ignore the request: it stays queued until the
 			// stream ends, which is exactly what StreamEnded reports.
@@ -120,15 +120,18 @@ func TestMetricsPendingSnapshotServer(t *testing.T) {
 		WithCompressMinBytes(1<<30),
 		WithMetrics(recorder.metrics()),
 	)
-	var res wrapperspb.StringValue
-	err := connect.NewClient(transport).CallUnary(
+	stream, err := connect.NewClient(transport).CallServerStream(
 		context.Background(),
-		testSpec(),
+		serverStreamSpec(),
 		&wrapperspb.StringValue{Value: strings.Repeat("x", requestSize)},
-		&res,
 	)
-	if connect.CodeOf(err) != connect.CodeInvalidArgument {
-		t.Fatalf("CallUnary error = %v, want invalid_argument", err)
+	if err != nil {
+		t.Fatalf("CallServerStream: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	var res wrapperspb.StringValue
+	if err := stream.Receive(&res); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("Receive error = %v, want invalid_argument", err)
 	}
 
 	end := recorder.waitForSideEnd(t, true)

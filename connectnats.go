@@ -398,10 +398,3 @@ func WithSendStallTimeout(timeout time.Duration) Option {
 func WithProtocolVersion3() Option {
 	return optionFunc(func(*options) {})
 }
-
-// withLegacyUnaryFrames routes unary calls through the frame form. It exists
-// only for the tests that assert frame-level unary behaviour and is deleted
-// with them; unary uses the single-message form everywhere else.
-func withLegacyUnaryFrames() Option {
-	return optionFunc(func(settings *options) { settings.legacyUnaryFrames = true })
-}

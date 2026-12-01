@@ -92,13 +92,13 @@ func TestClientInfoFieldsAfterCall(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := legacyNewTransport(conn)
+	transport, err := NewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -129,8 +129,8 @@ func TestClientInfoFieldsAfterCall(t *testing.T) {
 	if info.RequestSubject == info.ResponseSubject {
 		t.Errorf("request and response subjects are both %q", info.RequestSubject)
 	}
-	if err := validateInbox(defaultInboxPrefix, info.RequestSubject, clientToServer); err != nil {
-		t.Errorf("RequestSubject is not a valid request inbox: %v", err)
+	if info.RequestSubject != testOpenSubject {
+		t.Errorf("RequestSubject = %q, want the method subject %q", info.RequestSubject, testOpenSubject)
 	}
 	if err := validateInbox(defaultInboxPrefix, info.ResponseSubject, serverToClient); err != nil {
 		t.Errorf("ResponseSubject is not a valid response inbox: %v", err)
@@ -150,7 +150,7 @@ func TestClientInfoRedactsPassword(t *testing.T) {
 	serverConn, srv := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := legacyMount(serverConn, server)
+	service, err := Mount(serverConn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -167,7 +167,7 @@ func TestClientInfoRedactsPassword(t *testing.T) {
 	}
 	t.Cleanup(clientConn.Close)
 
-	transport, err := legacyNewTransport(clientConn)
+	transport, err := NewTransport(clientConn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

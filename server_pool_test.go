@@ -39,7 +39,7 @@ func startServicePoolPair(
 ) (*Service, *Transport, *nats.Conn, *nats.Conn) {
 	t.Helper()
 	serverConn, srv := natstest.RunServer(t)
-	service, err := legacyMount(serverConn, rpc, options...)
+	service, err := Mount(serverConn, rpc, options...)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -53,7 +53,7 @@ func startServicePoolPair(
 		t.Fatalf("client connect: %v", err)
 	}
 	t.Cleanup(clientConn.Close)
-	transport, err := legacyNewTransport(clientConn, options...)
+	transport, err := NewTransport(clientConn, options...)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -186,7 +186,7 @@ func TestServicePoolSurvivesLowSubscriptionLimit(t *testing.T) {
 	})
 	rpc := connect.NewServer()
 	rpc.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := legacyMount(conn, rpc)
+	service, err := Mount(conn, rpc)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestServicePoolSurvivesLowSubscriptionLimit(t *testing.T) {
 			t.Errorf("Shutdown: %v", err)
 		}
 	})
-	transport, err := legacyNewTransport(conn)
+	transport, err := NewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

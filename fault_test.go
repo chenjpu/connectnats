@@ -38,7 +38,11 @@ func TestServerExitsBeforeReady(t *testing.T) {
 
 	// Stand in for a service instance: take the open frame, then vanish without
 	// a ready or an end frame.
-	opens, err := conn.SubscribeSync(testOpenSubject)
+	subject, err := subjectForProcedure(testSubjectPrefix, testBidiProcedure)
+	if err != nil {
+		t.Fatalf("subjectForProcedure: %v", err)
+	}
+	opens, err := conn.SubscribeSync(subject)
 	if err != nil {
 		t.Fatalf("subscribe open subject: %v", err)
 	}
@@ -46,7 +50,7 @@ func TestServerExitsBeforeReady(t *testing.T) {
 		t.Fatalf("flush subscription: %v", err)
 	}
 
-	transport, err := legacyNewTransport(conn, WithKeepalive(50*time.Millisecond, 500*time.Millisecond))
+	transport, err := NewTransport(conn, WithKeepalive(50*time.Millisecond, 500*time.Millisecond))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -54,14 +58,18 @@ func TestServerExitsBeforeReady(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
+		stream, callErr := transport.NewClientStream(context.Background(), bidiSpec())
+		if callErr != nil {
+			done <- callErr
+			return
+		}
+		defer func() { _ = stream.Close() }()
+		if callErr := stream.SendHeaders(); callErr != nil {
+			done <- callErr
+			return
+		}
 		var res wrapperspb.StringValue
-		callErr := connect.NewClient(transport).CallUnary(
-			context.Background(),
-			testSpec(),
-			&wrapperspb.StringValue{Value: "hi"},
-			&res,
-		)
-		done <- callErr
+		done <- stream.Receive(&res)
 	}()
 
 	open, err := opens.NextMsg(5 * time.Second)
@@ -69,7 +77,7 @@ func TestServerExitsBeforeReady(t *testing.T) {
 		t.Fatalf("service never saw the open frame: %v", err)
 	}
 	if got := open.Header.Get(headerFrame); got != string(frameOpen) {
-		t.Fatalf("first frame on %s = %q, want open", testOpenSubject, got)
+		t.Fatalf("first frame on %s = %q, want open", subject, got)
 	}
 	if err := opens.Unsubscribe(); err != nil {
 		t.Fatalf("unsubscribe open subject: %v", err)
@@ -119,13 +127,13 @@ func TestCommittedButServerCrash(t *testing.T) {
 			return ctx.Err()
 		},
 	})
-	service, err := legacyMount(serviceConn, server)
+	service, err := Mount(serviceConn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := legacyNewTransport(conn, WithKeepalive(50*time.Millisecond, 500*time.Millisecond))
+	transport, err := NewTransport(conn, WithKeepalive(50*time.Millisecond, 500*time.Millisecond))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

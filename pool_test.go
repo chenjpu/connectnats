@@ -43,7 +43,7 @@ func startSplitServiceOn(
 ) (*Transport, *nats.Conn) {
 	t.Helper()
 	serverConn, srv := natstest.RunServerWithOptions(t, configure)
-	service, err := legacyMount(serverConn, server, options...)
+	service, err := Mount(serverConn, server, options...)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -57,7 +57,7 @@ func startSplitServiceOn(
 		t.Fatalf("client connect: %v", err)
 	}
 	t.Cleanup(clientConn.Close)
-	transport, err := legacyNewTransport(clientConn, options...)
+	transport, err := NewTransport(clientConn, options...)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestTransportPoolFitsSubscriptionLimit(t *testing.T) {
 	conn, _ := natstest.RunServerWithOptions(t, func(opts *server.Options) {
 		opts.MaxSubs = limit
 	})
-	service, err := legacyMount(conn, rpc)
+	service, err := Mount(conn, rpc)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestTransportPoolFitsSubscriptionLimit(t *testing.T) {
 			t.Errorf("Shutdown: %v", err)
 		}
 	})
-	transport, err := legacyNewTransport(conn)
+	transport, err := NewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestTransportRejectsWhenPoolIsDenied(t *testing.T) {
 	if err := conn.Flush(); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
-	if _, err := legacyNewTransport(conn); connect.CodeOf(err) != connect.CodeResourceExhausted {
+	if _, err := NewTransport(conn); connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("NewTransport over the limit = %v, want resource_exhausted", err)
 	}
 	if got := conn.NumSubscriptions(); got != 1 {
@@ -226,7 +226,7 @@ func TestTransportRejectsWhenPoolIsDenied(t *testing.T) {
 	if err := warm.Unsubscribe(); err != nil {
 		t.Fatalf("warm unsubscribe: %v", err)
 	}
-	transport, err := legacyNewTransport(conn)
+	transport, err := NewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport after freeing a slot: %v", err)
 	}

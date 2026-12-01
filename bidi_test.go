@@ -452,7 +452,7 @@ func TestBidiMessageAfterCloseSend(t *testing.T) {
 			return err
 		},
 	})
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -502,7 +502,7 @@ func TestBidiFinalizeOnce(t *testing.T) {
 			return nil
 		},
 	})
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -560,7 +560,7 @@ func TestBidiSendStallDeadline(t *testing.T) {
 			return nil
 		},
 	})
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}

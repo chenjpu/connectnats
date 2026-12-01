@@ -166,7 +166,7 @@ func TestMetricsClientProtocolError(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
 	recorder := newMetricsRecorder()
-	transport, err := legacyNewTransport(conn, WithMetrics(recorder.metrics()))
+	transport, err := NewTransport(conn, WithMetrics(recorder.metrics()))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -209,7 +209,7 @@ func TestMetricsServerProtocolError(t *testing.T) {
 			return stream.Receive(&req)
 		},
 	})
-	service, err := legacyMount(conn, server, WithMetrics(recorder.metrics()))
+	service, err := Mount(conn, server, WithMetrics(recorder.metrics()))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -283,7 +283,7 @@ func TestMetricsReconnectFailure(t *testing.T) {
 	recorder := newMetricsRecorder()
 	server := connect.NewServer()
 	server.Register(cumSumMethod())
-	service, err := legacyMount(serviceConn, server, WithKeepalive(50*time.Millisecond, time.Second))
+	service, err := Mount(serviceConn, server, WithKeepalive(50*time.Millisecond, time.Second))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -299,7 +299,7 @@ func TestMetricsReconnectFailure(t *testing.T) {
 		t.Fatalf("connect client connection: %v", err)
 	}
 	t.Cleanup(clientConn.Close)
-	transport, err := legacyNewTransport(
+	transport, err := NewTransport(
 		clientConn,
 		WithKeepalive(50*time.Millisecond, time.Second),
 		WithMetrics(recorder.metrics()),
@@ -348,12 +348,12 @@ func TestMetricsSubscriptionCount(t *testing.T) {
 	recorder := newMetricsRecorder()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := legacyMount(conn, server, WithMetrics(recorder.metrics()))
+	service, err := Mount(conn, server, WithMetrics(recorder.metrics()))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
-	transport, err := legacyNewTransport(conn, WithMetrics(recorder.metrics()))
+	transport, err := NewTransport(conn, WithMetrics(recorder.metrics()))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

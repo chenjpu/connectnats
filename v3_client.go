@@ -17,6 +17,7 @@ package connectnats
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -275,7 +276,19 @@ func (c *unaryCall) Send(msg any) error {
 // Receive reads the single response message. It blocks until the response
 // arrives, the call's context ends, or the transport aborts the call, and it
 // returns io.EOF for a call that was released without a response.
-func (c *unaryCall) Receive(msg any) error {
+func (c *unaryCall) Receive(msg any) (retErr error) {
+	// Record the outcome for Metrics before cleanup runs: CallUnary calls Close
+	// immediately after Receive, and Close must not turn a server status into a
+	// cancellation.
+	defer func() {
+		c.mu.Lock()
+		c.terminal = true
+		if retErr != nil && !errors.Is(retErr, io.EOF) {
+			c.terminalErr = retErr
+		}
+		c.mu.Unlock()
+		c.cleanup()
+	}()
 	c.mu.Lock()
 	if c.consumed {
 		// The single response is the whole stream, so a second Receive ends it
@@ -294,7 +307,6 @@ func (c *unaryCall) Receive(msg any) error {
 	if !c.received {
 		err := c.terminalErr
 		c.mu.Unlock()
-		c.cleanup()
 		if err == nil {
 			return io.EOF
 		}
@@ -303,7 +315,6 @@ func (c *unaryCall) Receive(msg any) error {
 	raw := c.inbound
 	c.consumed = true
 	c.mu.Unlock()
-	defer c.cleanup()
 
 	// A NATS status message carries Status instead of Connect-Error-Code. It is
 	// how a publish with no subscribers reports itself.
@@ -312,6 +323,9 @@ func (c *unaryCall) Receive(msg any) error {
 	}
 	header, err := canonicalizeHeaders(raw.Header)
 	if err != nil {
+		return err
+	}
+	if err := checkHeaderBytes(header, c.opts.headerMaxBytes); err != nil {
 		return err
 	}
 	if codeName := singleHeaderValue(header, headerErrorCode); codeName != "" {

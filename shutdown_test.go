@@ -194,13 +194,13 @@ func TestServerShutdownClientRetriesElsewhere(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}))
-	oldService, err := legacyMount(conn, draining)
+	oldService, err := Mount(conn, draining)
 	if err != nil {
 		t.Fatalf("Mount draining: %v", err)
 	}
 	t.Cleanup(func() { _ = oldService.Shutdown(context.Background()) })
 
-	transport, err := legacyNewTransport(conn)
+	transport, err := NewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -224,7 +224,7 @@ func TestServerShutdownClientRetriesElsewhere(t *testing.T) {
 	// leaves, so the subject is never without a subscriber.
 	replacement := connect.NewServer()
 	replacement.Register(echoMethod(testPingProcedure, "pong:"))
-	newService, err := legacyMount(conn, replacement)
+	newService, err := Mount(conn, replacement)
 	if err != nil {
 		t.Fatalf("Mount replacement: %v", err)
 	}
@@ -264,7 +264,7 @@ func TestServerShutdownIdleIgnoresExpiredContext(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}

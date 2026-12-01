@@ -42,7 +42,7 @@ func TestServerDeadlineSendsEnd(t *testing.T) {
 			return err
 		},
 	})
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}

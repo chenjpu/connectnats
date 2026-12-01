@@ -95,13 +95,13 @@ func TestStreamFailsAfterNATSRestart(t *testing.T) {
 
 	server := connect.NewServer()
 	server.Register(cumSumMethod())
-	service, err := legacyMount(serviceConn, server, WithKeepalive(50*time.Millisecond, time.Second))
+	service, err := Mount(serviceConn, server, WithKeepalive(50*time.Millisecond, time.Second))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := legacyNewTransport(clientConn, WithKeepalive(50*time.Millisecond, time.Second))
+	transport, err := NewTransport(clientConn, WithKeepalive(50*time.Millisecond, time.Second))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

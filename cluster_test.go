@@ -40,7 +40,7 @@ func mountInstance(t *testing.T, serverURL string, newMethod func(hits *atomic.I
 	}
 	server := connect.NewServer()
 	server.Register(newMethod(hits))
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		conn.Close()
 		t.Fatalf("Mount: %v", err)
@@ -93,7 +93,7 @@ func TestQueueGroupBalancesUnaryCalls(t *testing.T) {
 		t.Fatalf("connect client: %v", err)
 	}
 	t.Cleanup(clientConn.Close)
-	transport, err := legacyNewTransport(clientConn)
+	transport, err := NewTransport(clientConn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -165,7 +165,7 @@ func TestQueueGroupPinsBidiToAcceptedInstance(t *testing.T) {
 		t.Fatalf("connect client: %v", err)
 	}
 	t.Cleanup(clientConn.Close)
-	transport, err := legacyNewTransport(clientConn)
+	transport, err := NewTransport(clientConn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

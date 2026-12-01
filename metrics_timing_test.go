@@ -27,16 +27,16 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-// TestMetricsTimingAndReady checks the timing fields of one unary call whose
-// handler is slow enough to be measured on every platform: both sides report a
-// start time, a ready latency, and a duration that covers the handshake.
+// TestMetricsTimingAndReady checks the timing fields of one server-streaming
+// call whose handler is slow enough to be measured on every platform: both sides
+// report a start time, a ready latency, and a duration that covers the handshake.
 func TestMetricsTimingAndReady(t *testing.T) {
 	t.Parallel()
 	const handlerDelay = 20 * time.Millisecond
 	recorder := newMetricsRecorder()
 	server := connect.NewServer()
 	server.Register(connect.Method{
-		Spec: testSpec(),
+		Spec: serverStreamSpec(),
 		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
 			var req wrapperspb.StringValue
 			if err := stream.Receive(&req); err != nil {
@@ -48,15 +48,22 @@ func TestMetricsTimingAndReady(t *testing.T) {
 	})
 	transport := startService(t, server, WithMetrics(recorder.metrics()))
 
-	var res wrapperspb.StringValue
-	if err := connect.NewClient(transport).CallUnary(
+	stream, err := connect.NewClient(transport).CallServerStream(
 		context.Background(),
-		testSpec(),
+		serverStreamSpec(),
 		&wrapperspb.StringValue{Value: "hi"},
-		&res,
-	); err != nil {
-		t.Fatalf("CallUnary: %v", err)
+	)
+	if err != nil {
+		t.Fatalf("CallServerStream: %v", err)
 	}
+	var res wrapperspb.StringValue
+	if err := stream.Receive(&res); err != nil {
+		t.Fatalf("Receive: %v", err)
+	}
+	if err := stream.Receive(&wrapperspb.StringValue{}); !errors.Is(err, io.EOF) {
+		t.Fatalf("second Receive = %v, want io.EOF", err)
+	}
+	_ = stream.Close()
 
 	started, _, _ := recorder.snapshot()
 	if len(started) != 2 {
@@ -134,7 +141,7 @@ func TestMetricsClientOpenLatency(t *testing.T) {
 	const readyDelay = 50 * time.Millisecond
 	conn, _ := natstest.RunServer(t)
 	recorder := newMetricsRecorder()
-	transport, err := legacyNewTransport(conn, WithMetrics(recorder.metrics()))
+	transport, err := NewTransport(conn, WithMetrics(recorder.metrics()))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -214,7 +221,7 @@ func TestMetricsOpenLatencyWithoutReady(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
 	recorder := newMetricsRecorder()
-	transport, err := legacyNewTransport(conn, WithMetrics(recorder.metrics()))
+	transport, err := NewTransport(conn, WithMetrics(recorder.metrics()))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

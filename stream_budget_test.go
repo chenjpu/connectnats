@@ -51,7 +51,7 @@ func TestDefaultSizeLimits(t *testing.T) {
 func TestUnlimitedWindowRequiresStreamMaxBytes(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
-	if _, err := legacyNewTransport(conn, WithWindow(0)); err == nil {
+	if _, err := NewTransport(conn, WithWindow(0)); err == nil {
 		t.Fatal("NewTransport(WithWindow(0)) succeeded without a byte budget")
 	} else if !strings.Contains(err.Error(), "WithStreamMaxBytes") {
 		t.Fatalf("error = %q, want it to mention WithStreamMaxBytes", err)
@@ -60,14 +60,14 @@ func TestUnlimitedWindowRequiresStreamMaxBytes(t *testing.T) {
 	mount := func() error {
 		rpcServer := connect.NewServer()
 		rpcServer.Register(echoMethod(testPingProcedure, ""))
-		_, err := legacyMount(conn, rpcServer, WithWindow(0))
+		_, err := Mount(conn, rpcServer, WithWindow(0))
 		return err
 	}
 	if err := mount(); err == nil {
 		t.Fatal("Mount(WithWindow(0)) succeeded without a byte budget")
 	}
 
-	if _, err := legacyNewTransport(conn, WithWindow(0), WithStreamMaxBytes(1<<20)); err != nil {
+	if _, err := NewTransport(conn, WithWindow(0), WithStreamMaxBytes(1<<20)); err != nil {
 		t.Fatalf("NewTransport with an explicit budget: %v", err)
 	}
 }
@@ -102,13 +102,13 @@ func TestStreamBudgetClientRejectsSlowConsumer(t *testing.T) {
 			return nil
 		},
 	})
-	service, err := legacyMount(conn, rpcServer, WithWindow(0), WithStreamMaxBytes(budget), WithCompressMinBytes(1<<30))
+	service, err := Mount(conn, rpcServer, WithWindow(0), WithStreamMaxBytes(budget), WithCompressMinBytes(1<<30))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := legacyNewTransport(conn, WithWindow(0), WithStreamMaxBytes(budget), WithCompressMinBytes(1<<30))
+	transport, err := NewTransport(conn, WithWindow(0), WithStreamMaxBytes(budget), WithCompressMinBytes(1<<30))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -157,13 +157,13 @@ func TestStreamBudgetServerRejectsOversizedRequest(t *testing.T) {
 			return stream.Receive(&req)
 		},
 	})
-	service, err := legacyMount(conn, rpcServer, WithWindow(0), WithStreamMaxBytes(budget), WithCompressMinBytes(1<<30))
+	service, err := Mount(conn, rpcServer, WithWindow(0), WithStreamMaxBytes(budget), WithCompressMinBytes(1<<30))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := legacyNewTransport(conn, WithWindow(0), WithStreamMaxBytes(budget), WithCompressMinBytes(1<<30))
+	transport, err := NewTransport(conn, WithWindow(0), WithStreamMaxBytes(budget), WithCompressMinBytes(1<<30))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -205,13 +205,13 @@ func TestStreamBudgetRejectsOversizedUnaryRequest(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: "ok"})
 		},
 	})
-	service, err := legacyMount(conn, rpcServer, WithStreamMaxBytes(1<<20))
+	service, err := Mount(conn, rpcServer, WithStreamMaxBytes(1<<20))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := legacyNewTransport(conn)
+	transport, err := NewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -260,13 +260,13 @@ func TestStreamBudgetCountsOnlyPendingBytes(t *testing.T) {
 		},
 	})
 	options := []Option{WithWindow(2), WithStreamMaxBytes(budget), WithCompressMinBytes(1 << 30)}
-	service, err := legacyMount(conn, rpcServer, options...)
+	service, err := Mount(conn, rpcServer, options...)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := legacyNewTransport(conn, options...)
+	transport, err := NewTransport(conn, options...)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -301,13 +301,13 @@ func TestDefaultReadMaxBytes(t *testing.T) {
 	})
 	rpcServer := connect.NewServer()
 	rpcServer.Register(echoMethod(testPingProcedure, ""))
-	service, err := legacyMount(conn, rpcServer)
+	service, err := Mount(conn, rpcServer)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := legacyNewTransport(conn)
+	transport, err := NewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

@@ -67,7 +67,7 @@ func benchEcho(b *testing.B, options ...Option) *connect.Client {
 	conn, _ := natstest.RunServer(b)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, ""))
-	service, err := legacyMount(conn, server, options...)
+	service, err := Mount(conn, server, options...)
 	if err != nil {
 		b.Fatalf("Mount: %v", err)
 	}
@@ -76,7 +76,7 @@ func benchEcho(b *testing.B, options ...Option) *connect.Client {
 			b.Errorf("Shutdown: %v", err)
 		}
 	})
-	transport, err := legacyNewTransport(conn, options...)
+	transport, err := NewTransport(conn, options...)
 	if err != nil {
 		b.Fatalf("NewTransport: %v", err)
 	}
@@ -106,7 +106,7 @@ func benchServerStream(b *testing.B, window, count int) *connect.Client {
 		},
 	})
 	options := unlimitedWindow(window)
-	service, err := legacyMount(conn, server, options...)
+	service, err := Mount(conn, server, options...)
 	if err != nil {
 		b.Fatalf("Mount: %v", err)
 	}
@@ -115,7 +115,7 @@ func benchServerStream(b *testing.B, window, count int) *connect.Client {
 			b.Errorf("Shutdown: %v", err)
 		}
 	})
-	transport, err := legacyNewTransport(conn, options...)
+	transport, err := NewTransport(conn, options...)
 	if err != nil {
 		b.Fatalf("NewTransport: %v", err)
 	}
@@ -334,7 +334,7 @@ func BenchmarkBidiPingPong(b *testing.B) {
 			}
 		},
 	})
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		b.Fatalf("Mount: %v", err)
 	}
@@ -343,7 +343,7 @@ func BenchmarkBidiPingPong(b *testing.B) {
 			b.Errorf("Shutdown: %v", err)
 		}
 	})
-	transport, err := legacyNewTransport(conn)
+	transport, err := NewTransport(conn)
 	if err != nil {
 		b.Fatalf("NewTransport: %v", err)
 	}
@@ -438,7 +438,7 @@ func benchExternalEcho(b *testing.B, options ...Option) *connect.Client {
 	clientConn := benchDial(b, url, "client")
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, ""))
-	service, err := legacyMount(serverConn, server, options...)
+	service, err := Mount(serverConn, server, options...)
 	if err != nil {
 		b.Fatalf("Mount: %v", err)
 	}
@@ -447,7 +447,7 @@ func benchExternalEcho(b *testing.B, options ...Option) *connect.Client {
 			b.Errorf("Shutdown: %v", err)
 		}
 	})
-	transport, err := legacyNewTransport(clientConn, options...)
+	transport, err := NewTransport(clientConn, options...)
 	if err != nil {
 		b.Fatalf("NewTransport: %v", err)
 	}

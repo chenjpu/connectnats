@@ -124,7 +124,7 @@ func TestClientKeepaliveExpiresSilentServer(t *testing.T) {
 		}
 	}()
 
-	transport, err := legacyNewTransport(conn, WithKeepalive(50*time.Millisecond, 250*time.Millisecond))
+	transport, err := NewTransport(conn, WithKeepalive(50*time.Millisecond, 250*time.Millisecond))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -168,7 +168,7 @@ func TestServerKeepaliveExpiresSilentClient(t *testing.T) {
 			return err
 		},
 	})
-	service, err := legacyMount(conn, server, WithKeepalive(50*time.Millisecond, 250*time.Millisecond))
+	service, err := Mount(conn, server, WithKeepalive(50*time.Millisecond, 250*time.Millisecond))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}

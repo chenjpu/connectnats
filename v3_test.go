@@ -34,7 +34,7 @@ func TestUnaryV3RoundTrip(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	transport := startSingleMessageService(t, server)
+	transport := startService(t, server)
 	client := connect.NewClient(transport)
 
 	var res wrapperspb.StringValue
@@ -55,7 +55,7 @@ func TestUnaryV3MethodError(t *testing.T) {
 			return connect.NewError(connect.CodeNotFound, "missing")
 		},
 	})
-	transport := startSingleMessageService(t, server)
+	transport := startService(t, server)
 	client := connect.NewClient(transport)
 
 	var res wrapperspb.StringValue
@@ -80,7 +80,7 @@ func TestUnaryV3MetadataAndTrailer(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: "echo:" + req.Value})
 		},
 	})
-	transport := startSingleMessageService(t, server)
+	transport := startService(t, server)
 	client := connect.NewClient(transport)
 
 	ctx, info := connect.NewClientContext(context.Background())
@@ -105,7 +105,7 @@ func TestUnaryV3Compressed(t *testing.T) {
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
 	options := []Option{WithSendCompression("gzip"), WithCompressMinBytes(1)}
-	transport := startSingleMessageService(t, server, options...)
+	transport := startService(t, server, options...)
 	client := connect.NewClient(transport)
 
 	var res wrapperspb.StringValue
@@ -145,7 +145,7 @@ func TestUnaryV3ClientCancel(t *testing.T) {
 			return ctx.Err()
 		},
 	})
-	transport := startSingleMessageService(t, server)
+	transport := startService(t, server)
 	client := connect.NewClient(transport)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -262,7 +262,7 @@ func TestUnaryV3ReportsMetrics(t *testing.T) {
 	}
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	transport := startSingleMessageService(t, server, WithMetrics(metrics))
+	transport := startService(t, server, WithMetrics(metrics))
 	client := connect.NewClient(transport)
 
 	var res wrapperspb.StringValue
@@ -472,7 +472,7 @@ func TestUnaryV3NestedServiceNamesExecuteOnce(t *testing.T) {
 		countedMethod("/acme.ping/Ping", &outerRuns),
 		countedMethod("/acme.ping.v1.PingService/Ping", &innerRuns),
 	)
-	transport := startSingleMessageService(t, server)
+	transport := startService(t, server)
 	client := connect.NewClient(transport)
 
 	call := func(procedure string) {
@@ -579,7 +579,7 @@ func TestUnaryV3KeepsErrorDetails(t *testing.T) {
 				WithDetail(&connect.ErrorDetail{Type: "google.protobuf.StringValue", Value: detail})
 		},
 	})
-	transport := startSingleMessageService(t, server)
+	transport := startService(t, server)
 
 	var res wrapperspb.StringValue
 	err = connect.NewClient(transport).CallUnary(
@@ -614,7 +614,7 @@ func TestUnaryV3ResponseEndsTheStream(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	transport := startSingleMessageService(t, server)
+	transport := startService(t, server)
 
 	stream, err := connect.NewClient(transport).CallClientStream(context.Background(), testSpec())
 	if err != nil {
@@ -652,7 +652,7 @@ func TestUnaryV3EnforcesStreamBudget(t *testing.T) {
 			return nil
 		},
 	})
-	transport := startSingleMessageService(t, server, WithStreamMaxBytes(1<<20))
+	transport := startService(t, server, WithStreamMaxBytes(1<<20))
 
 	var res wrapperspb.StringValue
 	err := connect.NewClient(transport).CallUnary(
@@ -681,7 +681,7 @@ func TestUnaryV3HandlerWithoutResponse(t *testing.T) {
 			return nil
 		},
 	})
-	transport := startSingleMessageService(t, server)
+	transport := startService(t, server)
 
 	var res wrapperspb.StringValue
 	err := connect.NewClient(transport).CallUnary(
@@ -773,7 +773,7 @@ func TestUnaryV3UnknownProcedureReachesTheUnknownHandler(t *testing.T) {
 		}
 		return stream.Send(&wrapperspb.StringValue{Value: "unknown:" + req.Value})
 	})
-	transport := startSingleMessageService(t, server)
+	transport := startService(t, server)
 	unknown := connect.Spec{
 		Procedure:  "/acme.ping.v1.PingService/Unknown",
 		StreamType: connect.StreamTypeUnary,

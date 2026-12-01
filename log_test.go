@@ -163,7 +163,7 @@ func TestLoggerRecordsClientProtocolError(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewTextHandler(logs, nil))
-	transport, err := legacyNewTransport(conn, WithLogger(logger))
+	transport, err := NewTransport(conn, WithLogger(logger))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

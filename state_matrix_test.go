@@ -71,7 +71,7 @@ func publishMatrixReady(t *testing.T, conn *nats.Conn, subject string) {
 func newMatrixClientStream(t *testing.T) (*clientStream, *nats.Conn) {
 	t.Helper()
 	conn, _ := natstest.RunServer(t)
-	transport, err := legacyNewTransport(conn)
+	transport, err := NewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -245,7 +245,7 @@ func newMatrixServer(t *testing.T, handler func(context.Context, connect.Spec, c
 		Spec:    bidiSpec(),
 		Handler: handler,
 	})
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
