@@ -191,7 +191,10 @@ func (s *Service) finish(stream *serverStream) {
 	s.closeDrainedLocked()
 	s.mu.Unlock()
 	s.release()
-	stream.opts.streamEnded(stream.metricsEndInfo(), stream.outcome())
+	outcome := stream.outcome()
+	info := stream.metricsEndInfo()
+	info.ReconnectFailure = reconnectFailure(stream.conn, outcome)
+	stream.opts.streamEnded(info, outcome)
 }
 
 // isClosed reports whether Shutdown has started.

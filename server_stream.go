@@ -21,6 +21,7 @@ import (
 	"io"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -72,6 +73,8 @@ type serverStream struct {
 	frames       chan *nats.Msg
 	overflow     chan struct{}
 	overflowOnce sync.Once
+	// dropped counts the frames the demux discarded because frames was full.
+	dropped atomic.Int64
 
 	mu   sync.Mutex
 	cond *sync.Cond
@@ -98,6 +101,8 @@ type serverStream struct {
 	// no end frame may be sent.
 	terminating error
 	aborted     bool
+	// protocolErrors counts the local violations that terminated this stream.
+	protocolErrors int
 
 	finishOnce  sync.Once
 	cleanupOnce sync.Once
@@ -301,6 +306,7 @@ func (s *serverStream) deliver(msg *nats.Msg) {
 	select {
 	case s.frames <- msg:
 	default:
+		s.dropped.Add(1)
 		s.overflowOnce.Do(func() { close(s.overflow) })
 	}
 }
@@ -744,6 +750,9 @@ func (s *serverStream) terminate(err error) {
 	switched := s.terminating == nil && !s.endSent
 	if switched {
 		s.terminating = connectErrorOf(err)
+		if isProtocolViolation(err) {
+			s.protocolErrors++
+		}
 		s.cancel()
 		s.cond.Broadcast()
 	}
@@ -845,11 +854,12 @@ func (s *serverStream) keepaliveActivity() (sent, seen time.Time) {
 // metricsInfo is the immutable identity reported to Metrics callbacks.
 func (s *serverStream) metricsInfo() StreamMetrics {
 	return StreamMetrics{
-		StreamID:   s.streamID,
-		Procedure:  s.spec.Procedure,
-		StreamType: s.spec.StreamType,
-		Server:     true,
-		StartedAt:  s.startedAt,
+		StreamID:      s.streamID,
+		Procedure:     s.spec.Procedure,
+		StreamType:    s.spec.StreamType,
+		Server:        true,
+		Subscriptions: s.service.SubscriptionCount(),
+		StartedAt:     s.startedAt,
 	}
 }
 
@@ -859,6 +869,7 @@ func (s *serverStream) metricsEndInfo() StreamMetrics {
 	s.mu.Lock()
 	messages, bytes := len(s.pending), s.pendingBytes
 	openLatency, sendWait := s.openLatency, s.sendWait
+	protocolErrors := s.protocolErrors
 	s.mu.Unlock()
 	info := s.metricsInfo()
 	info.PendingMessages = messages
@@ -866,6 +877,8 @@ func (s *serverStream) metricsEndInfo() StreamMetrics {
 	info.Duration = time.Since(s.startedAt)
 	info.OpenLatency = openLatency
 	info.SendWait = sendWait
+	info.DroppedMessages = int(s.dropped.Load())
+	info.ProtocolErrors = protocolErrors
 	return info
 }
 

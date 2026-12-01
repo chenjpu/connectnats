@@ -262,6 +262,19 @@ func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (con
 	return stream, nil
 }
 
+// SubscriptionCount returns the number of NATS subscriptions this transport
+// owns: one response pool while it is open, and zero after Close or Shutdown.
+// The connection may carry subscriptions created by other users; only the ones
+// this transport created are counted.
+func (t *Transport) SubscriptionCount() int {
+	select {
+	case <-t.poolGone:
+		return 0
+	default:
+		return 1
+	}
+}
+
 // Close ends every in-flight call and waits for their resources to be
 // released. The NATS connection stays open and owned by the caller.
 //

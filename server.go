@@ -292,6 +292,20 @@ func (s *Service) closePool(err *connect.Error) {
 	s.abortStreams(err)
 }
 
+// SubscriptionCount returns the number of NATS subscriptions this service
+// owns: one request-inbox pool plus one per registered service, and zero after
+// Shutdown. The connection may carry subscriptions created by other users;
+// only the ones Mount created are counted.
+func (s *Service) SubscriptionCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := len(s.subs)
+	if s.poolSub != nil {
+		count++
+	}
+	return count
+}
+
 // Shutdown stops accepting new RPCs and ends the ones in flight.
 //
 // It removes every service subscription first, so an open frame published

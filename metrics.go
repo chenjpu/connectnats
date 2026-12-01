@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"github.com/nats-io/nats.go"
 )
 
 // StreamMetrics identifies one stream in [Metrics] callbacks. It is an
@@ -32,6 +33,11 @@ type StreamMetrics struct {
 	// Server reports which side ran the callback: true for a mounted service,
 	// false for a Transport.
 	Server bool
+	// Subscriptions is the number of NATS subscriptions the reporting side owns
+	// when the callback runs: one response pool on a Transport, and one request
+	// pool plus one per service on a Service. It is not the process-wide
+	// connection count.
+	Subscriptions int
 	// StartedAt is when the stream was created (client) or accepted (server).
 	// It is set in StreamStarted and repeated in StreamEnded.
 	StartedAt time.Time
@@ -45,6 +51,22 @@ type StreamMetrics struct {
 	// SendWait is the total time Send spent waiting for the peer's receive
 	// window. Waiting for ready is excluded. It is zero in StreamStarted.
 	SendWait time.Duration
+	// DroppedMessages is the number of frames this stream's bounded queue
+	// dropped. Pool-level drops cannot be attributed to a stream and are not
+	// included; the terminal error is CodeDataLoss in that case. It is zero in
+	// StreamStarted.
+	DroppedMessages int
+	// ProtocolErrors reports a local frame, header, or state violation that
+	// terminated the stream. DataLoss is excluded because it is reported
+	// through DroppedMessages and the terminal code; handler errors,
+	// cancellation, deadlines, and connection loss are also excluded. It is
+	// zero in StreamStarted.
+	ProtocolErrors int
+	// ReconnectFailure reports that the stream ended with CodeUnavailable while
+	// the NATS connection was still reconnecting. It counts failed calls, not
+	// reconnect attempts: a call that fails after a reconnect completed is not
+	// counted. It is false in StreamStarted.
+	ReconnectFailure bool
 	// PendingMessages and PendingBytes report what was still buffered and never
 	// consumed by the application when the stream ended. They are zero in
 	// StreamStarted, and zero in StreamEnded when the application drained the
@@ -108,4 +130,23 @@ func (o *options) creditBlocked(info StreamMetrics) {
 	if o != nil && o.metrics.CreditBlocked != nil {
 		o.metrics.CreditBlocked(info)
 	}
+}
+
+// isProtocolViolation reports a local frame, header, or state violation. DataLoss
+// is excluded: a lost stream is already reported through DroppedMessages and its
+// terminal code, and counting it twice would conflate a slow consumer with a
+// broken peer.
+func isProtocolViolation(err error) bool {
+	return isProtocolFailure(err) && connect.CodeOf(err) != connect.CodeDataLoss
+}
+
+// reconnectFailure reports a call that ended because the connection was still
+// reconnecting: the terminal code must be Unavailable and nats.go must be trying
+// to reconnect when the stream releases. A failure after the reconnect finished
+// is not counted.
+func reconnectFailure(conn *nats.Conn, err *connect.Error) bool {
+	if conn == nil || err == nil || connect.CodeOf(err) != connect.CodeUnavailable {
+		return false
+	}
+	return conn.IsReconnecting()
 }

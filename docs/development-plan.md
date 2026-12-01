@@ -422,7 +422,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P1-1 | `Transport.Close`/`Shutdown`，supersede ADR-022（评审编号 V2-P5） | 已完成 |
 | V2-P1-2 | 客户端 inbox 多路复用：池订阅 + token demux + 每流有界队列（评审编号 V2-P6） | 已完成 |
 | V2-P1-2b | 服务端请求 inbox 池化：实例级通配 + 服务端 `routeToken`；协议升至 v2 硬切（评审编号 Q5b，ADR-029） | 已完成 |
-| V2-P1-3 | 指标补齐（pending、open latency、dropped、protocol errors） | 待开始 |
+| V2-P1-3 | 指标补齐（pending、open latency、dropped、protocol errors） | 已完成 |
 | V2-P1-4 | 故障注入（分区/leaf/滚动升级）与夜间长稳 | 待开始 |
 | V2-P1-5 | 协议版本兼容矩阵与新旧互通测试 | 待开始 |
 

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -85,6 +86,8 @@ type clientStream struct {
 	// demux, which would stall every other call on the transport.
 	overflow     chan struct{}
 	overflowOnce sync.Once
+	// dropped counts the frames the demux discarded because frames was full.
+	dropped atomic.Int64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -105,6 +108,8 @@ type clientStream struct {
 	terminal    bool
 	terminalErr error
 	peerEnded   bool
+	// protocolErrors counts the local violations that terminated this stream.
+	protocolErrors int
 
 	outbox []outboundFrame
 
@@ -244,6 +249,7 @@ func (s *clientStream) deliver(msg *nats.Msg) {
 	select {
 	case s.frames <- msg:
 	default:
+		s.dropped.Add(1)
 		s.overflowOnce.Do(func() { close(s.overflow) })
 	}
 }
@@ -1024,6 +1030,9 @@ func (s *clientStream) abort(err error) {
 	}
 	s.terminal = true
 	s.terminalErr = final
+	if isProtocolViolation(final) {
+		s.protocolErrors++
+	}
 	s.snapshotPendingLocked()
 	s.pending = nil
 	s.pendingBytes = 0
@@ -1146,7 +1155,10 @@ func (s *clientStream) cleanup() {
 		if s.releaseSlot != nil {
 			s.releaseSlot()
 		}
-		s.opts.streamEnded(s.metricsEndInfo(), s.outcome())
+		outcome := s.outcome()
+		info := s.metricsEndInfo()
+		info.ReconnectFailure = reconnectFailure(s.conn, outcome)
+		s.opts.streamEnded(info, outcome)
 	})
 }
 
@@ -1165,10 +1177,11 @@ func (s *clientStream) arm() {
 // metricsInfo is the immutable identity reported to Metrics callbacks.
 func (s *clientStream) metricsInfo() StreamMetrics {
 	return StreamMetrics{
-		StreamID:   s.streamID,
-		Procedure:  s.spec.Procedure,
-		StreamType: s.spec.StreamType,
-		StartedAt:  s.startedAt,
+		StreamID:      s.streamID,
+		Procedure:     s.spec.Procedure,
+		StreamType:    s.spec.StreamType,
+		Subscriptions: s.transport.SubscriptionCount(),
+		StartedAt:     s.startedAt,
 	}
 }
 
@@ -1182,6 +1195,7 @@ func (s *clientStream) metricsEndInfo() StreamMetrics {
 		messages, bytes = len(s.pending), s.pendingBytes
 	}
 	openLatency, sendWait := s.openLatency, s.sendWait
+	protocolErrors := s.protocolErrors
 	s.mu.Unlock()
 	info := s.metricsInfo()
 	info.PendingMessages = messages
@@ -1189,6 +1203,8 @@ func (s *clientStream) metricsEndInfo() StreamMetrics {
 	info.Duration = time.Since(s.startedAt)
 	info.OpenLatency = openLatency
 	info.SendWait = sendWait
+	info.DroppedMessages = int(s.dropped.Load())
+	info.ProtocolErrors = protocolErrors
 	return info
 }
 
