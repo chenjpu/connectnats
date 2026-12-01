@@ -49,6 +49,13 @@ linters:
       - linters:
           - canonicalheader
         path: _test.go
+      # The example commands print RPC responses to stdout for demonstration.
+      # gosec's log-injection taint analysis (G706) does not model %d/%q, and a
+      # demo has no log integrity boundary to protect.
+      - linters:
+          - gosec
+        path: ^example/
+        text: G706
 
 formatters:
   enable:
