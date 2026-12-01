@@ -192,7 +192,7 @@ func (s *Service) openPool() error {
 		return errorf(connect.CodeUnavailable, "flush request inbox pool %q: %v", subject, flushErr).WithCause(flushErr)
 	}
 	s.poolSub = sub
-	go s.runPool(sub)
+	go s.runPool(sub.Dropped)
 	return nil
 }
 
@@ -203,26 +203,41 @@ func (s *Service) onPoolClosed() {
 	s.poolGoneOnce.Do(func() { close(s.poolGone) })
 }
 
+// nextPoolDrop folds a cumulative nats.go drop counter into the demux loop.
+// Dropped never decreases, so an unchanged or stale reading must not report the
+// same loss twice; a new reading invalidates every call that was in flight.
+func nextPoolDrop(last, current int, err error) (int, bool) {
+	if err != nil || current <= last {
+		return last, false
+	}
+	return current, true
+}
+
 // runPool demultiplexes the request-inbox pool until it disappears. Messages
 // are routed by the server-generated route token only; Connect-Stream stays a
-// diagnostic header and is never trusted for addressing. sub is passed in so
-// the demux never reads a field that Shutdown clears.
-func (s *Service) runPool(sub *nats.Subscription) {
+// diagnostic header and is never trusted for addressing. dropped is taken from
+// the subscription passed by openPool, so the demux never reads a field that
+// Shutdown clears (ADR-023).
+//
+// A transient drop inside nats.go is not the same as the subscription going
+// away: the calls that were in flight cannot know which frames went missing,
+// but new calls still have a working pool and must keep working (ADR-029 §8).
+func (s *Service) runPool(dropped func() (int, error)) {
 	defer close(s.poolDone)
+	var lastDropped int
 	for {
 		select {
 		case <-s.poolGone:
-			s.abortAllStreams(errorf(connect.CodeUnavailable, "request inbox pool closed"))
+			s.closePool(errorf(connect.CodeUnavailable, "request inbox pool closed"))
 			return
 		case msg := <-s.poolFrames:
-			if dropped, err := sub.Dropped(); err == nil && dropped > 0 {
-				// Frames were lost inside nats.go, so no call can know which
-				// ones went missing. Fail every call rather than let it hang.
-				s.abortAllStreams(errorf(
+			current, err := dropped()
+			if next, changed := nextPoolDrop(lastDropped, current, err); changed {
+				lastDropped = next
+				s.abortStreams(errorf(
 					connect.CodeDataLoss,
-					"request inbox pool dropped %d messages", dropped,
+					"request inbox pool dropped %d messages", next,
 				))
-				return
 			}
 			s.dispatchPool(msg)
 		}
@@ -252,11 +267,11 @@ func (s *Service) dispatchPool(msg *nats.Msg) {
 	stream.deliver(msg)
 }
 
-// abortAllStreams ends every registered call with err and refuses new ones. It
-// runs when the pool disappears and on Shutdown.
-func (s *Service) abortAllStreams(err *connect.Error) {
+// abortStreams ends every registered call with err. It does not close the pool:
+// a transient nats.go drop invalidates the calls that were already in flight,
+// but later calls still have a working subscription and must be served.
+func (s *Service) abortStreams(err *connect.Error) {
 	s.mu.Lock()
-	s.poolClosed = true
 	streams := make([]*serverStream, 0, len(s.streams))
 	for stream := range s.streams {
 		streams = append(streams, stream)
@@ -265,6 +280,16 @@ func (s *Service) abortAllStreams(err *connect.Error) {
 	for _, stream := range streams {
 		stream.abortWith(err)
 	}
+}
+
+// closePool ends every registered call and refuses new ones. It is reserved for
+// the subscription actually going away: Shutdown, a closed connection, or NATS
+// closing the subscription.
+func (s *Service) closePool(err *connect.Error) {
+	s.mu.Lock()
+	s.poolClosed = true
+	s.mu.Unlock()
+	s.abortStreams(err)
 }
 
 // Shutdown stops accepting new RPCs and ends the ones in flight.

@@ -16,6 +16,7 @@ package connectnats
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -295,5 +296,80 @@ func TestServerRejectsVersionOneOpen(t *testing.T) {
 	}
 	if got := conn.NumSubscriptions(); got != baseline {
 		t.Fatalf("subscriptions = %d after the rejection, want %d", got, baseline)
+	}
+}
+
+// TestNextPoolDrop pins the cumulative-counter rule. Dropped never decreases,
+// so a stale or repeated reading must not fail a second generation of calls;
+// only a genuinely larger count is a new loss event.
+func TestNextPoolDrop(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		last        int
+		current     int
+		err         error
+		wantLast    int
+		wantChanged bool
+	}{
+		{name: "counter unavailable", last: 3, current: 9, err: errors.New("unavailable"), wantLast: 3},
+		{name: "initial zero", last: 0, current: 0, wantLast: 0},
+		{name: "first drop", last: 0, current: 4, wantLast: 4, wantChanged: true},
+		{name: "repeated reading", last: 4, current: 4, wantLast: 4},
+		{name: "stale reading", last: 4, current: 2, wantLast: 4},
+		{name: "second drop", last: 4, current: 7, wantLast: 7, wantChanged: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotLast, gotChanged := nextPoolDrop(tc.last, tc.current, tc.err)
+			if gotLast != tc.wantLast || gotChanged != tc.wantChanged {
+				t.Fatalf("nextPoolDrop(%d, %d, %v) = (%d, %t), want (%d, %t)",
+					tc.last, tc.current, tc.err, gotLast, gotChanged, tc.wantLast, tc.wantChanged)
+			}
+		})
+	}
+}
+
+// TestServicePoolDropKeepsAcceptingCalls checks ADR-029 §8: a transient drop
+// inside nats.go ends the calls that were in flight, but it does not retire the
+// subscription. New calls must still be served, unlike after Shutdown or after
+// the subscription actually closes.
+func TestServicePoolDropKeepsAcceptingCalls(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	done := make(chan struct{})
+	rpc := connect.NewServer()
+	rpc.Register(blockingBidiMethod(started, done))
+	rpc.Register(echoMethod(testPingProcedure, "pong:"))
+	service, transport, _, _ := startServicePoolPair(t, rpc)
+
+	stream := openBlockingBidi(t, transport)
+	awaitClosed(t, started, "the handler to receive its request")
+
+	// This is the branch runPool takes when Dropped reports a new loss. Calling
+	// it directly keeps the test deterministic: nats.go offers no way to force
+	// its channel to overflow.
+	service.abortStreams(errorf(connect.CodeDataLoss, "request inbox pool dropped 1 messages"))
+	var res wrapperspb.Int32Value
+	if err := stream.Receive(&res); connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("Receive after pool drop = %v, want data loss", err)
+	}
+	awaitClosed(t, done, "the handler to observe cancellation")
+
+	service.mu.Lock()
+	poolClosed := service.poolClosed
+	service.mu.Unlock()
+	if poolClosed {
+		t.Fatal("a transient pool drop closed the service to new calls")
+	}
+
+	client := connect.NewClient(transport)
+	var out wrapperspb.StringValue
+	if err := client.CallUnary(context.Background(), testSpec(),
+		&wrapperspb.StringValue{Value: "hi"}, &out); err != nil {
+		t.Fatalf("CallUnary after pool drop: %v", err)
+	}
+	if out.Value != "pong:hi" {
+		t.Fatalf("response = %q, want %q", out.Value, "pong:hi")
 	}
 }

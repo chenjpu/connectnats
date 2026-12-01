@@ -555,7 +555,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 5. demux 只按 `routeToken` 查 `sync.Map`；`Connect-Stream` 仍是诊断字段，不参与寻址。
 6. 每流队列与客户端同一公式：`window + controlSlack`，`WithWindow(0)` 时 `readBuffer + controlSlack`。队列满时 demux 非阻塞关闭该流的 `overflow`，reader 以 `CodeDataLoss` 结束该流并取消 handler ctx；其他流不受影响。
 7. 池订阅同样在启动期 fail-fast：flush 后比较前后 `LastError()`，ACL 拒绝映射为 `PermissionDenied`，`max_subscriptions` 映射为 `ResourceExhausted`，`Mount` 直接失败。
-8. 池订阅消失（连接关闭、`Shutdown`、NATS 关闭订阅）时，demux 把所有在飞调用以 `Unavailable` 结束，并拒绝新调用；`sub.Dropped() > 0` 无法归因到单个流，所有在飞调用以 `DataLoss` 结束。
+8. 池订阅消失（连接关闭、`Shutdown`、NATS 关闭订阅）时，demux 把所有在飞调用以 `Unavailable` 结束，并拒绝新调用；`sub.Dropped()` 出现**新增**丢帧时无法归因到单个流，只把当时在飞的调用以 `DataLoss` 结束，**不关闭池**，后续调用继续被服务。`Dropped()` 是累计值，只有比上次观测值增大才算新事件。
 9. `Shutdown` 与 procedure 订阅一起释放池订阅；之后到达的 `open` 得到 503/`Unavailable`。
 
 **后果**：
@@ -563,6 +563,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 - 服务端连接订阅数 = 每个服务一条 endpoint + 实例一条池，与并发无关。`512` 路在飞 bidi 下仍为 2（`TestServicePoolFootprintAtHighConcurrency`），32 路一元调用前后不变（`TestServicePoolsRequestInbox`）。
 - `max_subscriptions=64` 的共享连接上 200 个并发一元调用全部成功，订阅数恒为 3（`TestServicePoolSurvivesLowSubscriptionLimit`）；池化前第 65 个起会挂到 deadline。
 - 池关闭后，在飞调用立即 `Unavailable`，新调用不再静默等待（`TestServicePoolClosureEndsCalls`）。
+- 池瞬时丢帧只终止当时在飞的调用，后续调用仍成功（`TestServicePoolDropKeepsAcceptingCalls`、`TestNextPoolDrop`）；它与池消失后的 `Unavailable` 严格区分，不会让实例永久退出服务。
 - 每个调用少一次 SUB + flush；`ready` 不再等待订阅往返。
 - 破坏性：v0.1 客户端无法与 v0.2 服务端通信，反之亦然。回滚必须同时回滚两端，或部署两套 subject 前缀。
 
