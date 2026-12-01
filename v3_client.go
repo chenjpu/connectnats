@@ -234,6 +234,7 @@ func (c *unaryCall) Send(msg any) error {
 	}
 	header := map[string][]string{}
 	setHeaderInt(header, headerProtocolVersion, protocolVersion3)
+	setHeader(header, headerProcedure, c.spec.Procedure)
 	setHeader(header, headerCodec, c.opts.sendCodec)
 	setHeader(header, headerContentEncoding, c.requestCoding)
 	if stats.CompressedSize > 0 {

@@ -26,6 +26,7 @@ import (
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nuid"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -642,7 +643,11 @@ func TestRejectUnaryDropsInvalidReply(t *testing.T) {
 		t.Fatalf("Flush: %v", err)
 	}
 
-	header := nats.Header{headerProtocolVersion: {"3"}} // protocolVersion3
+	header := nats.Header{
+		headerProtocolVersion: {"3"}, // protocolVersion3
+		headerProcedure:       {"/acme.ping.v1.PingService/Missing"},
+		headerCodec:           {"proto"},
+	}
 	const missing = testSubjectPrefix + ".acme.ping.v1.PingService.Missing"
 	for _, reply := range []string{"bystander.subject", validReply} {
 		msg := &nats.Msg{Subject: missing, Reply: reply, Header: header}
@@ -792,4 +797,201 @@ func TestUnaryV3HandlerWithoutResponse(t *testing.T) {
 		context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res,
 	)
 	natstest.RequireCode(t, err, connect.CodeInternal)
+}
+
+// rawSingleMessageStatus publishes one single-message request and returns the
+// status response. It hand-builds the request so a test can omit or corrupt
+// headers the client would otherwise fill in.
+func rawSingleMessageStatus(
+	t *testing.T,
+	conn *nats.Conn,
+	subject string,
+	header nats.Header,
+	payload []byte,
+) *nats.Msg {
+	t.Helper()
+	reply := defaultInboxPrefix + "." + nuid.Next() + "." + nuid.Next() + "." + inboxResponseSuffix
+	sub, err := conn.SubscribeSync(reply)
+	if err != nil {
+		t.Fatalf("subscribe %q: %v", reply, err)
+	}
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := conn.PublishMsg(&nats.Msg{
+		Subject: subject,
+		Reply:   reply,
+		Header:  header,
+		Data:    payload,
+	}); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	msg, err := sub.NextMsg(2 * time.Second)
+	if err != nil {
+		t.Fatalf("status not delivered: %v", err)
+	}
+	return msg
+}
+
+// TestUnaryV3RejectsInvalidRequests pins the request validation the frame path
+// applies to an open frame. The single-message form carries the same headers
+// minus the frame marker, so a bad request must fail with the same codes.
+func TestUnaryV3RejectsInvalidRequests(t *testing.T) {
+	t.Parallel()
+	valid := func() nats.Header {
+		return nats.Header{
+			headerProtocolVersion: {"3"}, // protocolVersion3
+			headerProcedure:       {testPingProcedure},
+			headerCodec:           {"proto"},
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(nats.Header)
+		code   connect.Code
+	}{
+		{
+			name:   "missing protocol version",
+			mutate: func(h nats.Header) { delete(h, headerProtocolVersion) },
+			code:   connect.CodeInvalidArgument,
+		},
+		{
+			name:   "unsupported protocol version",
+			mutate: func(h nats.Header) { h.Set(headerProtocolVersion, "1") },
+			code:   connect.CodeUnimplemented,
+		},
+		{
+			name:   "missing procedure",
+			mutate: func(h nats.Header) { delete(h, headerProcedure) },
+			code:   connect.CodeInvalidArgument,
+		},
+		{
+			name:   "procedure does not map to the subject",
+			mutate: func(h nats.Header) { h.Set(headerProcedure, "/acme.ping.v1.PingService/Other") },
+			code:   connect.CodeInvalidArgument,
+		},
+		{
+			name:   "missing codec",
+			mutate: func(h nats.Header) { delete(h, headerCodec) },
+			code:   connect.CodeInvalidArgument,
+		},
+		{
+			name:   "unknown codec",
+			mutate: func(h nats.Header) { h.Set(headerCodec, "thrift") },
+			code:   connect.CodeUnimplemented,
+		},
+		{
+			name:   "unknown compression",
+			mutate: func(h nats.Header) { h.Set(headerContentEncoding, "snappy") },
+			code:   connect.CodeUnimplemented,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			conn, _ := natstest.RunServer(t)
+			server := connect.NewServer()
+			server.Register(echoMethod(testPingProcedure, "pong:"))
+			service, err := Mount(conn, server)
+			if err != nil {
+				t.Fatalf("Mount: %v", err)
+			}
+			t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+			header := valid()
+			testCase.mutate(header)
+			msg := rawSingleMessageStatus(t, conn, testOpenSubject, header, nil)
+			if got := msg.Header.Get(headerErrorCode); got != testCase.code.String() {
+				t.Fatalf(
+					"error code = %q, want %q (message %q)",
+					got,
+					testCase.code,
+					msg.Header.Get(headerErrorMessage),
+				)
+			}
+		})
+	}
+}
+
+// TestUnaryV3UnknownProcedureReachesTheUnknownHandler checks the connect Server
+// contract: an unregistered procedure goes to SetUnknownHandler, which receives
+// its own bidi Spec, not a transport error.
+func TestUnaryV3UnknownProcedureReachesTheUnknownHandler(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	// The unknown method lives under a registered service, because Mount
+	// subscribes per service.
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	specs := make(chan connect.Spec, 1)
+	server.SetUnknownHandler(func(_ context.Context, spec connect.Spec, stream connect.ServerStream) error {
+		specs <- spec
+		var req wrapperspb.StringValue
+		if err := stream.Receive(&req); err != nil {
+			return err
+		}
+		return stream.Send(&wrapperspb.StringValue{Value: "unknown:" + req.Value})
+	})
+	transport := startSingleMessageService(t, server)
+	unknown := connect.Spec{
+		Procedure:  "/acme.ping.v1.PingService/Unknown",
+		StreamType: connect.StreamTypeUnary,
+	}
+
+	var res wrapperspb.StringValue
+	if err := connect.NewClient(transport).CallUnary(
+		context.Background(), unknown, &wrapperspb.StringValue{Value: "hi"}, &res,
+	); err != nil {
+		t.Fatalf("CallUnary: %v", err)
+	}
+	if res.Value != "unknown:hi" {
+		t.Errorf("response = %q, want unknown:hi", res.Value)
+	}
+	spec := <-specs
+	if spec.Procedure != unknown.Procedure {
+		t.Errorf("unknown handler procedure = %q, want %q", spec.Procedure, unknown.Procedure)
+	}
+	if spec.StreamType != connect.StreamTypeBidi {
+		t.Errorf("unknown handler stream type = %v, want bidi (core contract)", spec.StreamType)
+	}
+}
+
+// TestUnaryV3NegotiatesResponseEncoding checks that the single-message path
+// honors Connect-Accept-Encoding: the client advertises gzip and the server
+// compresses the response even without WithSendCompression.
+func TestUnaryV3NegotiatesResponseEncoding(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	conn, _ := natstest.RunServer(t)
+	service, err := Mount(conn, server, WithCompressMinBytes(1))
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+	transport, err := NewTransport(conn)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+
+	ctx, info := connect.NewClientContext(context.Background())
+	var res wrapperspb.StringValue
+	if err := connect.NewClient(transport).CallUnary(
+		ctx,
+		testSpec(),
+		&wrapperspb.StringValue{Value: strings.Repeat("x", 4096)},
+		&res,
+	); err != nil {
+		t.Fatalf("CallUnary: %v", err)
+	}
+	if got := info.ResponseEncoding; got != "gzip" {
+		t.Errorf("response encoding = %q, want gzip", got)
+	}
+	if info.ReceiveStats.CompressedSize == 0 {
+		t.Error("response was not compressed")
+	}
 }

@@ -114,20 +114,34 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 	}
 	codecName := singleHeaderValue(header, headerCodec)
 	if codecName == "" {
-		codecName = connect.CodecNameProto
+		return nil, errorf(
+			connect.CodeInvalidArgument,
+			"missing required header %s",
+			headerCodec,
+		)
 	}
 	codec := s.opts.codec(codecName)
 	if codec == nil {
-		return nil, errorf(connect.CodeInvalidArgument, "unknown codec %q", codecName)
+		return nil, errorf(
+			connect.CodeUnimplemented,
+			"unknown codec %q: supported codecs are %v",
+			codecName,
+			s.opts.codecNames(),
+		)
 	}
-	coding := singleHeaderValue(header, headerContentEncoding)
-	if coding == "" {
-		coding = encodingIdentity
+	acceptEncoding, err := headerList(header)
+	if err != nil {
+		return nil, err
 	}
-	decompressor := s.opts.compressor(coding)
-	if decompressor == nil && coding != encodingIdentity {
-		return nil, errorf(connect.CodeInvalidArgument, "unknown content encoding %q", coding)
+	requestCoding, responseCoding, err := negotiateCompression(
+		singleHeaderValue(header, headerContentEncoding),
+		acceptEncoding,
+		s.opts.compressionNames(),
+	)
+	if err != nil {
+		return nil, err
 	}
+	decompressor := s.opts.compressor(requestCoding)
 	var (
 		ctx    context.Context
 		cancel context.CancelFunc
@@ -144,7 +158,6 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 		cancel()
 		return nil, err
 	}
-	responseCoding := s.opts.sendCompression
 	call := &serverUnaryCall{
 		service:        s,
 		conn:           s.conn,
@@ -156,7 +169,7 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 		codec:          codec,
 		decompressor:   decompressor,
 		compressor:     s.opts.compressor(responseCoding),
-		requestCoding:  coding,
+		requestCoding:  requestCoding,
 		responseCoding: responseCoding,
 		ctx:            ctx,
 		cancel:         cancel,
@@ -170,7 +183,7 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 		Spec:             spec,
 		Protocol:         protocolName,
 		Codec:            codecName,
-		RequestEncoding:  coding,
+		RequestEncoding:  requestCoding,
 		ResponseEncoding: responseCoding,
 		TransportInfo: &ServerInfo{
 			Subject:         msg.Subject,
@@ -491,17 +504,75 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 		return
 	}
 	version, ok, err := headerInt(header, headerProtocolVersion)
-	if err != nil || !ok || version != protocolVersion3 {
-		s.rejectUnary(msg.Reply, errorf(connect.CodeUnimplemented, "unsupported protocol version"))
+	if err != nil {
+		s.rejectUnary(msg.Reply, errorf(
+			connect.CodeInvalidArgument,
+			"%s must be a decimal integer",
+			headerProtocolVersion,
+		))
+		return
+	}
+	if !ok {
+		s.rejectUnary(msg.Reply, errorf(
+			connect.CodeInvalidArgument,
+			"missing required header %s",
+			headerProtocolVersion,
+		))
+		return
+	}
+	if version != protocolVersion3 {
+		s.rejectUnary(msg.Reply, errorf(
+			connect.CodeUnimplemented,
+			"unsupported %s %d: this server speaks version %d",
+			headerProtocolVersion,
+			version,
+			protocolVersion3,
+		))
+		return
+	}
+	// The single-message form carries the procedure explicitly. The subject
+	// alone is ambiguous when service names nest: the same subject can be a
+	// short service with a slashed method or a longer service with a plain one.
+	// Validating the header the way the open frame does separates the owner from
+	// a bystander, and lets an unregistered procedure reach Server's unknown
+	// handler under its real name.
+	procedure := singleHeaderValue(header, headerProcedure)
+	if procedure == "" {
+		s.rejectUnary(msg.Reply, errorf(
+			connect.CodeInvalidArgument,
+			"missing required header %s",
+			headerProcedure,
+		))
+		return
+	}
+	procedureService, _, err := splitProcedure(procedure)
+	if err != nil {
+		s.rejectUnary(msg.Reply, err)
+		return
+	}
+	if procedureService != service {
+		// Another mounted service, whose name is a prefix of this subject,
+		// received the same request. Only the owner answers.
+		return
+	}
+	if want, mapErr := subjectForProcedure(s.opts.subjectPrefix, procedure); mapErr != nil || want != msg.Subject {
+		s.rejectUnary(msg.Reply, errorf(
+			connect.CodeInvalidArgument,
+			"procedure %q does not map to subject %q",
+			procedure,
+			msg.Subject,
+		))
 		return
 	}
 	spec, registered := s.routes[msg.Subject]
 	if !registered {
-		s.rejectUnary(msg.Reply, errorf(connect.CodeUnimplemented, "procedure %q not registered", msg.Subject))
-		return
+		// Server.Call runs the unknown handler with its own bidi Spec. The
+		// single-message shape is still unary, so remember that for the
+		// transport's own bookkeeping.
+		spec = connect.Spec{Procedure: procedure, StreamType: connect.StreamTypeUnary}
 	}
 	if spec.StreamType != connect.StreamTypeUnary {
-		s.rejectUnary(msg.Reply, errorf(connect.CodeUnimplemented, "the version 3 single-message form is unary only"))
+		s.rejectUnary(msg.Reply, errorf(connect.CodeUnimplemented, "the single-message form is unary only"))
 		return
 	}
 	if budgetErr := (streamBudget{limit: s.opts.streamMaxBytes}).admit(0, len(msg.Data)); budgetErr != nil {

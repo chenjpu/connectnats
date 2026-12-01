@@ -692,9 +692,9 @@ server: ← end
 
 ## 13. 版本演进
 
-当前发布版本：`2`。版本 3 是未发布原型，线格式与硬切规则见 §13.1。
+当前发布版本：`2`（帧形态）。单消息一元（§13.1）已是默认形态，版本号仍是原型中的 `3`；1.0 将统一为 `1`。
 
-- **v3（v0.3，原型，未发布）**：一元调用改为「一条请求、一条响应」，无 `open`/`ready`/`reqInbox`；取消改为服务级 subject，不再使用 `cancel` 帧。流式调用仍使用 v2 的帧形态。默认关闭，仅在 V2-P9 原型中通过 `WithProtocolVersion3` 启用，详见 §13.1。
+- **v3（原型，默认开启，尚未发布为正式版本）**：一元调用改为「一条请求、一条响应」，无 `open`/`ready`/`reqInbox`；取消改为服务级 subject，不再使用 `cancel` 帧。流式调用仍使用 v2 的帧形态。单消息一元从 C1 起是默认形态；`WithProtocolVersion3` 保留为空操作，1.0 前删除，详见 §13.1。
 - **v2（v0.2）**：`reqInbox` 改为服务端实例级通配订阅 `<inboxPrefix>.<instanceToken>.*.req`，每调用用服务端生成的 `routeToken` 分发；`open` 的 `Connect-Request-Subject` 被忽略，`ready` 必须携带服务端分配的 `Connect-Request-Subject`。破坏性变更：v2 服务端对 v1 `open` 回 `Unimplemented`，v1 客户端无法与 v2 服务端互通（ADR-029）。
 - **v1**：`open` 携带客户端分配的 `reqInbox`，服务端每调用订阅一次。
 
@@ -711,13 +711,13 @@ server: ← end
 
 ### 13.1 版本 3 的单消息一元与取消寻址（原型）
 
-> 状态：V2-P9 原型，默认关闭（`WithProtocolVersion3`），尚未发布。本节记录当前实现，以及一条**尚未定论**的设计约束，供后续评审使用。
+> 状态：从 C1 起默认开启；`WithProtocolVersion3` 保留为空操作，1.0 前删除。本节记录当前实现，以及一条**尚未定论**的设计约束，供后续评审使用。
 
 版本 3 目前只改一元调用，流式调用仍完全按版本 2 的帧形态执行。
 
 | 成员 | 载体 | 说明 |
 |---|---|---|
-| 请求 | 一条消息发布到 `<prefix>.<service>.<method>`（参与 queue group） | 不带 `Connect-Frame`，以 `Connect-Protocol-Version: 3` 与帧式请求区分；编码、压缩、超时、请求元数据都在 header 上 |
+| 请求 | 一条消息发布到 `<prefix>.<service>.<method>`（参与 queue group） | 不带 `Connect-Frame`，以 `Connect-Protocol-Version: 3` 与帧式请求区分；`Connect-Procedure`、`Connect-Codec`、压缩、超时、请求元数据都在 header 上 |
 | 响应 | 一条消息发布到请求方给定的 `respInbox` | 正文是 codec 编码的消息；错误用 `Connect-Error-Code` / `Connect-Error-Message` 表达，trailer 用 `Connect-Trailer-*` 表达 |
 | 取消 | `<prefix>.<service>._cancel.<streamID>` | 客户端从 `respInbox` 的 token 派生 `streamID`；服务端每个实例对该子树一条常数订阅，无 ack，未持有该调用的副本直接丢弃 |
 
@@ -727,7 +727,7 @@ server: ← end
 
 **关闭与排空**：v3 一元调用没有 `end` 帧，因此 `Shutdown` 对每个在途调用发布一条 `Unavailable` 状态，作为它唯一的响应，同时取消 handler 的 ctx，并等 handler 真正退出后才返回——与 v2 的 `end` + `Unavailable` 同义（`TestShutdownAbortsUnaryV3Calls`）。登记发生在 `closed` 检查之内，所以与 `Shutdown` 竞态的请求会被拒绝，而不是在排空开始后启动 handler。
 
-**服务名嵌套时只有一个属主**：服务名允许含点，`acme.ping` 与 `acme.ping.v1.PingService` 可以同时挂载，此时对后者的调用也会命中前者的订阅。v2 用 `open` 的 `Connect-Procedure` 判定，非属主静默丢弃；v3 请求没有 procedure 头，因此 `Mount` 建立 `subject → 属主服务名` 的表，非属主订阅在解码前就丢弃（`TestUnaryV3NestedServiceNamesExecuteOnce`）。少了这条判断，同一个请求会被两条订阅各执行一次 handler，客户端只看到其中一条响应，副作用却发生了两遍。
+**服务名嵌套时只有一个属主**：服务名允许含点，`acme.ping` 与 `acme.ping.v1.PingService` 可以同时挂载，此时对后者的调用也会命中前者的订阅。单消息请求携带 `Connect-Procedure`，服务端像校验 `open` 一样校验它：能解析为 `/service/method`、映射回收到的 subject、且 service 等于当前订阅的服务名；非属主订阅在解码前静默丢弃（`TestUnaryV3NestedServiceNamesExecuteOnce`）。少了这条判断，同一个请求会被两条订阅各执行一次 handler，客户端只看到其中一条响应，副作用却发生了两遍。`Mount` 同时维护 `subject → 属主服务名` 的表，用于已注册方法的快速判定；未注册方法由 procedure header 判定归属并交给 `Server` 的 unknown handler。
 
 **拒绝路径也要校验回复地址**：未知版本、未注册方法、不支持的流型、并发超限这几种拒绝都只发一条状态消息，地址取自请求的 `Reply`。它来自对端，所以发布前必须通过 `validateInbox`（必须以 `<inboxPrefix>.` 开头、无通配符、以 `.resp` 结尾）；非法地址直接丢弃，否则服务端会被当成任意 subject 的发布者（`TestRejectUnaryDropsInvalidReply`）。v2 的 `reject` 一直如此，v3 此前漏掉了这一步。
 
@@ -735,7 +735,7 @@ server: ← end
 
 **`_cancel` 是保留 token**：它占据方法名的位置，后接 `streamID`。取消 subject 比同服务的方法 subject 多一个 token，且 `._cancel.>` 至少要求 `_cancel` 后还有一段，因此名字恰好为 `_cancel` 的方法与取消 subject 不会互相投递——这一点由 NATS 的精确匹配加通配语义保证，由 `TestCancelSubjectDoesNotOverlapMethodSubjects` 覆盖（§14 条目 26）。具体约束有三条：
 
-- 方法名以 `_cancel/` 开头（例如 `/svc/_cancel/status`）时，subject 会落进取消子树：每一条取消广播都会同时被当作一次该方法的调用。版本 3 的 `Mount` 直接以 `InvalidArgument` 拒绝这种注册（`TestMountReservesTheCancelSubtree`）；名字恰好是 `_cancel` 的方法仍然合法。版本 2 没有取消订阅，因此不做限制。
+- 方法名以 `_cancel/` 开头（例如 `/svc/_cancel/status`）时，subject 会落进取消子树：每一条取消广播都会同时被当作一次该方法的调用。`Mount` 直接以 `InvalidArgument` 拒绝这种注册（`TestMountReservesTheCancelSubtree`）；名字恰好是 `_cancel` 的方法仍然合法。
 - Proto 侧挡不住这条：`protoc` 接受以 `_` 开头的标识符（实测 `rpc _cancel` 编过，描述符与生成代码都保留 `_cancel`），但 `buf lint` 的 STANDARD 规则要求 PascalCase 并报错。规范工具链会劝退、`protoc` 不会、手写 `connect.Spec` 更不会，所以校验只能落在 `Mount`。
 - 服务名中不得出现 `._cancel.` 这一段（服务名允许含点）。它不会影响路由，但会让取消 subject 出现两个 `_cancel` 标记；当前实现取最后一个标记，因此只是可读性问题。
 
