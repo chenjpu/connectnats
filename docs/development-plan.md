@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 状态 | v0.2 待发布（语义基准切换到 connect） |
-| 目标版本 | `v0.2.0`（待决策 G 确认；`v0.1.0` 已发布） |
+| 目标版本 | `v0.2.0`（`v0.1.0` 已发布；Unary v3 延后到 v0.3） |
 | 依据 | [design.md](design.md)、[protocol.md](protocol.md)、[decisions.md](decisions.md) |
 | 用法 | 每个任务都有唯一 ID 与验收标准；PR 标题引用任务 ID（如 `M3-T2: client unary send/receive`） |
 

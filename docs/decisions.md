@@ -577,18 +577,26 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 ---
 
-## 待决问题
+## 问题与裁决
 
 | 编号 | 问题 | 影响 | 状态 |
 |---|---|---|---|
 | Q1 | 是否需要 `goaway` 帧 | 优雅退出时可让幂等调用主动重试 | **已关闭**：不做，见 ADR-020 |
-| Q2 | v1 是否加字节窗口 | 大消息 × 窗口的内存峰值 | 待决 |
+| Q2 | 是否在消息窗口之外再加字节窗口 | 大消息 × 窗口的内存峰值 | **已关闭**：不做；字节上界由 `WithStreamMaxBytes` 提供（默认关闭，ADR-024） |
 | Q3 | 未知方法的 `Spec.StreamType` | 影响 unknown handler 可用的流形状 | **已关闭**：`Server.Call` 对未知方法固定传 `StreamTypeBidi`（`connect.go:357`），传输层无法覆盖；改为在 reader 内按客户端声明的 `Connect-Stream-Type` 判定请求方向结束，见 protocol.md §5.3 |
-| Q4 | `Mount` 后动态注册 | 需要 `Service.Reload` | 待决，见 ADR-014 |
+| Q4 | `Mount` 后动态注册 | 需要 `Service.Reload` | **已关闭**：不做；`Mount` 时静态注册，需要变更时重建 `Service`（ADR-014） |
 | Q5a | 客户端响应收件箱多路复用（每 `Transport` 一条通配订阅） | 省掉每个调用 `ChanSubscribe(respInbox)` + flush 的屏障；订阅数 N → 1 | **已完成**（ADR-028）；本机实测每次调用省 11–33µs，真实集群（RTT ≈ 0.25ms）实测 0.40ms/调用、占顺序一元 17–19%，见下方两节「Q5a 收益实测」。**不改线协议**（inbox 已含 3 个 token），后向兼容 |
 | Q5b | 服务端请求收件箱多路复用（每实例一条通配订阅 + 进程内 demux） | 同样省掉服务端 `ChanSubscribe(reqInbox)` + flush | **已完成**（ADR-029）：协议升到 v2 硬切；服务端生成 `routeToken` 并在 `ready` 中返回完整 `reqInbox`；实例级池 + 每流有界队列；v0.1 与 v0.2 不互通 |
-| Q6 | 是否内置 unary 重试拦截器 | 幂等方法在 `Unavailable` 时可自动重试 | 待决；只在 `IdempotencyLevel` 允许时，可能更适合放在用户侧 |
+| Q6 | 是否内置 unary 重试拦截器 | 幂等方法在 `Unavailable` 时可自动重试 | **已关闭**：不做；重试留在用户侧，传输层保持 at-most-once |
 | Q7 | 是否引入 `Connect-Retryable` header | 让服务端诚实表达「未派发就已拒绝」 | 待决；只在「尚未派发」时置位，`handler` 执行过则绝不置位。作为可选 header 属于兼容变更，可留到 M7 |
+
+### v0.2 范围裁决（2026-12-01）
+
+- **版本号**：`v0.2.0`。当前没有生产使用，不先发 rc。
+- **Unary v3**：延后到 v0.3；v0.2 不新增协议版本，四种流型保持现状。
+- **客户端校验**：保持对 `ready` 中 `Connect-Request-Subject` 的强制结构校验（`validateRequestSubject`）：非空、无空白/通配符、以 `.req` 结尾、至少 3 个 token、无空 token；失败以 `Internal` 终止。证据见 `TestClientRejectsFramesBeforeReady` 的 `ready without request subject` 与 `ready with wildcard request subject` 子用例。
+- **输入文档**：`docs/v0.2-iteration-input.md`、`docs/v0.2-protocol-simplification-rfc.md`、`docs/v0.2-rfc-gap-analysis.md` 保持未跟踪，不入库。
+- **Q7**：仍待决，不阻塞 v0.2。
 
 ### Q5 详情：收件箱多路复用
 
