@@ -24,7 +24,7 @@
 
 ### 升级说明（v0.1 → v0.2，破坏性）
 
-- 协议硬切到 v2，v0.1 与 v0.2 不互通；客户端与服务端必须同时升级。v2 服务端对 v1 的 `open` 返回 `Unimplemented`。
+- 协议硬切到 v2，v0.1 与 v0.2 不互通；客户端与服务端必须同时升级。v2 服务端对 v1 的 `open` 返回 `Unimplemented`。v1.0.0 之前不承诺任何跨版本兼容，也不提供兼容矩阵；版本不匹配统一以 `Unimplemented` 快速失败。
 - `open` 不再携带 `Connect-Request-Subject`；服务端在 `ready` 中返回分配的请求 subject。客户端在 `ready` 之前只能发送 `open`。
 - 服务端每个 `Service` 只保留一条 `<inboxPrefix>.<instanceToken>.*.req` 订阅；请按此调整 NATS ACL 与 `max_subscriptions` 预期，订阅足迹不再随并发增长。
 - 默认值：`WithReadMaxBytes` 为 4 MiB；`WithStreamMaxBytes` 默认关闭（`WithWindow(0)` 时必须显式设置）；`WithMaxConcurrentCalls(0)` 表示不限。

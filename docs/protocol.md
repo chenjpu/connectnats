@@ -692,6 +692,8 @@ server: ← end
 - **v2（v0.2）**：`reqInbox` 改为服务端实例级通配订阅 `<inboxPrefix>.<instanceToken>.*.req`，每调用用服务端生成的 `routeToken` 分发；`open` 的 `Connect-Request-Subject` 被忽略，`ready` 必须携带服务端分配的 `Connect-Request-Subject`。破坏性变更：v2 服务端对 v1 `open` 回 `Unimplemented`，v1 客户端无法与 v2 服务端互通（ADR-029）。
 - **v1**：`open` 携带客户端分配的 `reqInbox`，服务端每调用订阅一次。
 
+> **兼容性策略**：v1.0.0 之前不承诺跨版本兼容——不维护双版本、不做能力协商、不提供兼容矩阵；任何非 `2` 的 `Connect-Protocol-Version` 在 `open` 处以 `Unimplemented` 拒绝（§11 步骤 3）。v0.1 与 v0.2 之间没有需要处理的互通问题，上面 v1 一行只描述历史形态。
+
 1. 破坏性变更 MUST 提升 `Connect-Protocol-Version`。该版本号描述的是「Connect-over-NATS」这一协议的版本，不是 Connect 协议本身的版本，也不与 HTTP 上的 `Connect-Protocol-Version` 互相约束。沿用同名是因为两者都表示「本次交互所用的 Connect 系线协议版本」；本协议只跑在 NATS subject 空间上，与 HTTP 上的 Connect 报文互不交集，因此同名不会产生跨传输的歧义。
 2. 新增 **可选 header** 属于兼容变更；接收方 MUST 忽略未知的 `Connect-*` header（`Connect-Frame` 除外）。
 3. 新增 **帧名** 不属于兼容变更：v1 接收方 MUST 把未知 `Connect-Frame` 判为 `Internal`。因此新帧必须通过提升版本号引入，而不是「忽略即兼容」。
