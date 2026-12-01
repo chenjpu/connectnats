@@ -58,79 +58,70 @@ func requireLogged(t *testing.T, logs string, fragments ...string) {
 	}
 }
 
-// TestLoggerRecordsRejectedOpen checks that an open frame failing validation
-// produces one warn record with the stream, procedure, subject, and code the
-// task requires, and that the client still receives the end frame.
-func TestLoggerRecordsRejectedOpen(t *testing.T) {
+// TestLoggerRecordsRejectedRequest checks that a single-message request failing
+// validation produces one warn record with the stream, procedure, subject, and
+// code the task requires, and that the client still receives a status.
+func TestLoggerRecordsRejectedRequest(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewTextHandler(logs, nil))
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := legacyMount(conn, server, WithLogger(logger))
+	service, err := Mount(conn, server, WithLogger(logger))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	headers := call.openHeaders(true)
-	// Version 2 ignores a client-supplied request subject, so trigger the
-	// protocol error with a missing required header instead.
-	delete(headers, headerCodec)
-	call.openOn(
-		call.subject,
-		call.respInbox,
-		headers,
-		marshalString(t, &wrapperspb.StringValue{Value: "hi"}),
-	)
-	endErr, _ := call.expectEnd()
-	natstest.RequireCode(t, endErr, connect.CodeInvalidArgument)
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	// Trigger the protocol error with a missing required header.
+	call.sendString("hi", func(h nats.Header) { delete(h, headerCodec) })
+	natstest.RequireCode(t, call.expectError(), connect.CodeInvalidArgument)
 
 	requireLogged(t, logs.String(),
 		"level=WARN",
 		`msg="`+msgProtocolError+`"`,
-		"stream=raw",
+		"stream="+call.streamID,
 		"procedure="+testPingProcedure,
 		"subject="+testOpenSubject,
 		"code=invalid_argument",
 	)
 }
 
-// TestLoggerRecordsDroppedEnd checks the silent-reply path: an invalid reply
-// inbox has no safe subject to answer on, so no end frame is sent, but the
-// drop is logged instead of vanishing.
-func TestLoggerRecordsDroppedEnd(t *testing.T) {
+// TestLoggerRecordsDroppedStatus checks the silent-reply path: an invalid reply
+// inbox has no safe subject to answer on, so no status is sent, but the drop is
+// logged instead of vanishing.
+func TestLoggerRecordsDroppedStatus(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewTextHandler(logs, nil))
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := legacyMount(conn, server, WithLogger(logger))
+	service, err := Mount(conn, server, WithLogger(logger))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.openOn(
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.publish(
 		call.subject,
 		"$SYS.>",
-		call.openHeaders(true),
+		call.headers(),
 		marshalString(t, &wrapperspb.StringValue{Value: "hi"}),
 	)
 	call.expectSilence()
-	eventually(t, 5*time.Second, "the dropped end frame to be logged", func() bool {
-		return strings.Contains(logs.String(), msgDroppedEnd)
+	eventually(t, 5*time.Second, "the dropped status to be logged", func() bool {
+		return strings.Contains(logs.String(), msgDroppedStatus)
 	})
-	requireLogged(t, logs.String(), `msg="`+msgDroppedEnd+`"`, "subject=$SYS.>")
+	requireLogged(t, logs.String(), `msg="`+msgDroppedStatus+`"`, "subject=$SYS.>")
 }
 
 // TestLoggerRecordsHandlerPanic checks that a handler panic is logged with the
 // three identity fields and the stack, while the client still gets a scrubbed
-// Internal end frame.
+// Internal status.
 func TestLoggerRecordsHandlerPanic(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
@@ -143,22 +134,20 @@ func TestLoggerRecordsHandlerPanic(t *testing.T) {
 			panic("boom")
 		},
 	})
-	service, err := legacyMount(conn, server, WithLogger(logger))
+	service, err := Mount(conn, server, WithLogger(logger))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
-	call.expect(frameReady)
-	endErr, _ := call.expectEnd()
-	natstest.RequireCode(t, endErr, connect.CodeInternal)
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hi", nil)
+	natstest.RequireCode(t, call.expectError(), connect.CodeInternal)
 
 	requireLogged(t, logs.String(),
 		"level=ERROR",
 		`msg="`+msgHandlerPanic+`"`,
-		"stream=raw",
+		"stream="+call.streamID,
 		"procedure="+testPingProcedure,
 		"subject="+testOpenSubject,
 		"panic=boom",

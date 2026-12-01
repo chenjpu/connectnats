@@ -486,26 +486,28 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 		return
 	}
 	// Service names may nest (acme.ping and acme.ping.v1.PingService), so one
-	// request can reach several subscriptions. Version 2 detects that from the
-	// procedure header; a version 3 request has none, so the mount table
-	// decides. Only the owning subscription may answer: a bystander that
-	// replied would race the real response, and running its handler would
-	// execute the call twice.
+	// request can reach several subscriptions. Only the owning subscription may
+	// answer: a bystander that replied would race the real response, and running
+	// its handler would execute the call twice. The procedure header, validated
+	// below, decides ownership.
 	if owner, ok := s.owners[msg.Subject]; ok && owner != service {
 		return
 	}
 	header, err := canonicalizeHeaders(msg.Header)
 	if err != nil {
-		s.rejectUnary(msg.Reply, err)
+		s.rejectUnaryRequest(msg, "", err)
 		return
 	}
 	if err := checkHeaderBytes(header, s.opts.headerMaxBytes); err != nil {
-		s.rejectUnary(msg.Reply, err)
+		s.rejectUnaryRequest(msg, "", err)
 		return
 	}
+	// Read the procedure before the version check so every later rejection can
+	// log it, exactly as rejectOpen does for the frame path.
+	procedure := singleHeaderValue(header, headerProcedure)
 	version, ok, err := headerInt(header, headerProtocolVersion)
 	if err != nil {
-		s.rejectUnary(msg.Reply, errorf(
+		s.rejectUnaryRequest(msg, procedure, errorf(
 			connect.CodeInvalidArgument,
 			"%s must be a decimal integer",
 			headerProtocolVersion,
@@ -513,7 +515,7 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 		return
 	}
 	if !ok {
-		s.rejectUnary(msg.Reply, errorf(
+		s.rejectUnaryRequest(msg, procedure, errorf(
 			connect.CodeInvalidArgument,
 			"missing required header %s",
 			headerProtocolVersion,
@@ -521,7 +523,7 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 		return
 	}
 	if version != protocolVersion3 {
-		s.rejectUnary(msg.Reply, errorf(
+		s.rejectUnaryRequest(msg, procedure, errorf(
 			connect.CodeUnimplemented,
 			"unsupported %s %d: this server speaks version %d",
 			headerProtocolVersion,
@@ -536,9 +538,8 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 	// Validating the header the way the open frame does separates the owner from
 	// a bystander, and lets an unregistered procedure reach Server's unknown
 	// handler under its real name.
-	procedure := singleHeaderValue(header, headerProcedure)
 	if procedure == "" {
-		s.rejectUnary(msg.Reply, errorf(
+		s.rejectUnaryRequest(msg, procedure, errorf(
 			connect.CodeInvalidArgument,
 			"missing required header %s",
 			headerProcedure,
@@ -547,7 +548,7 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 	}
 	procedureService, _, err := splitProcedure(procedure)
 	if err != nil {
-		s.rejectUnary(msg.Reply, err)
+		s.rejectUnaryRequest(msg, procedure, err)
 		return
 	}
 	if procedureService != service {
@@ -556,7 +557,7 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 		return
 	}
 	if want, mapErr := subjectForProcedure(s.opts.subjectPrefix, procedure); mapErr != nil || want != msg.Subject {
-		s.rejectUnary(msg.Reply, errorf(
+		s.rejectUnaryRequest(msg, procedure, errorf(
 			connect.CodeInvalidArgument,
 			"procedure %q does not map to subject %q",
 			procedure,
@@ -572,7 +573,7 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 		spec = connect.Spec{Procedure: procedure, StreamType: connect.StreamTypeUnary}
 	}
 	if spec.StreamType != connect.StreamTypeUnary {
-		s.rejectUnary(msg.Reply, errorf(connect.CodeUnimplemented, "the single-message form is unary only"))
+		s.rejectUnaryRequest(msg, procedure, errorf(connect.CodeUnimplemented, "the single-message form is unary only"))
 		return
 	}
 	if budgetErr := (streamBudget{limit: s.opts.streamMaxBytes}).admit(0, len(msg.Data)); budgetErr != nil {
@@ -590,7 +591,7 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 	call, err := newServerUnaryCall(s, service, spec, msg)
 	if err != nil {
 		s.release()
-		s.rejectUnary(msg.Reply, err)
+		s.rejectUnaryRequest(msg, procedure, err)
 		return
 	}
 	if !s.registerUnary(call) {
@@ -624,6 +625,20 @@ func (s *Service) rejectUnary(reply string, err error) {
 		payload = nil
 	}
 	_ = s.conn.PublishMsg(&nats.Msg{Subject: reply, Header: nats.Header(header), Data: payload})
+}
+
+// rejectUnaryRequest logs a request-validation failure and answers it with a
+// status. It mirrors rejectOpen on the frame path: the record carries whatever
+// identity the request still offers, and only protocol errors are logged here.
+// Runtime rejections (budget, concurrency, shutdown) call rejectUnary directly,
+// so a busy or draining server does not flood the log.
+func (s *Service) rejectUnaryRequest(msg *nats.Msg, procedure string, err error) {
+	streamID := ""
+	if id, idErr := streamIDFromResponseInbox(s.opts.inboxPrefix, msg.Reply); idErr == nil {
+		streamID = id
+	}
+	s.opts.logProtocolError(streamID, procedure, msg.Subject, err)
+	s.rejectUnary(msg.Reply, err)
 }
 
 // dispatchCancel routes one cancellation broadcast to the call that holds it.
