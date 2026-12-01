@@ -57,6 +57,12 @@ type serverStream struct {
 	respInbox     string
 	singleRequest bool
 
+	// Timing reported through [StreamMetrics]. startedAt is immutable after
+	// construction; openLatency and sendWait are guarded by mu.
+	startedAt   time.Time
+	openLatency time.Duration
+	sendWait    time.Duration
+
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -127,6 +133,7 @@ func newServerStream(
 		conn:          service.conn,
 		opts:          service.opts,
 		spec:          spec,
+		startedAt:     time.Now(),
 		codec:         service.opts.codec(req.codec),
 		compressor:    service.opts.compressor(responseCoding),
 		decompressor:  service.opts.compressor(requestCoding),
@@ -180,7 +187,7 @@ func newServerStream(
 	for key, values := range req.requestHeader.All() {
 		stream.info.RequestHeader().SetValues(key, append([]string(nil), values...))
 	}
-	stream.clock.start(time.Now())
+	stream.clock.start(stream.startedAt)
 	return stream
 }
 
@@ -204,6 +211,7 @@ func (s *serverStream) run() {
 		s.cleanup()
 		return
 	}
+	s.markReady()
 	// Register after ready: the server must not ping before its first frame
 	// (protocol.md §4.1 rule 6 and §9).
 	s.keepalive = s.service.keepalive.register(s)
@@ -575,7 +583,10 @@ func (s *serverStream) sendLocked(payload []byte, stats connect.MessageStats) er
 			s.mu.Lock()
 			continue
 		}
-		if err := s.waitCreditLocked(); err != nil {
+		waitStart := time.Now()
+		err := s.waitCreditLocked()
+		s.sendWait += time.Since(waitStart)
+		if err != nil {
 			s.stall.resetLocked()
 			return err
 		}
@@ -662,6 +673,16 @@ func (s *serverStream) sendReady() error {
 	setHeaderInt(frame.header, headerWindow, int64(s.recv.limit))
 	setHeader(frame.header, headerRequestSubject, s.reqInbox)
 	return s.publishLocked(s.respInbox, frame, nil)
+}
+
+// markReady records the handshake latency and reports it, outside the stream
+// lock, to the optional StreamReady callback.
+func (s *serverStream) markReady() {
+	s.mu.Lock()
+	s.openLatency = time.Since(s.startedAt)
+	latency := s.openLatency
+	s.mu.Unlock()
+	s.opts.streamReady(s.metricsInfo(), latency)
 }
 
 // sendCredit publishes a stand-alone credit frame. It is best effort: a failing
@@ -828,18 +849,23 @@ func (s *serverStream) metricsInfo() StreamMetrics {
 		Procedure:  s.spec.Procedure,
 		StreamType: s.spec.StreamType,
 		Server:     true,
+		StartedAt:  s.startedAt,
 	}
 }
 
-// metricsEndInfo adds the requests that the handler left buffered. The stream
-// has finished when finish calls this, so the queue is final.
+// metricsEndInfo adds the timing and requests that the handler left buffered.
+// The stream has finished when finish calls this, so the queue is final.
 func (s *serverStream) metricsEndInfo() StreamMetrics {
 	s.mu.Lock()
 	messages, bytes := len(s.pending), s.pendingBytes
+	openLatency, sendWait := s.openLatency, s.sendWait
 	s.mu.Unlock()
 	info := s.metricsInfo()
 	info.PendingMessages = messages
 	info.PendingBytes = bytes
+	info.Duration = time.Since(s.startedAt)
+	info.OpenLatency = openLatency
+	info.SendWait = sendWait
 	return info
 }
 

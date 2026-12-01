@@ -54,10 +54,17 @@ type outboundFrame struct {
 // mu, and cond wakes a caller waiting for ready, for credit, for the end of the
 // stream, or for a message.
 type clientStream struct {
-	conn *nats.Conn
-	opts *options
-	spec connect.Spec
-	info *connect.CallInfo // from connect.CallInfoForClientContext, may be nil
+	conn      *nats.Conn
+	transport *Transport
+	opts      *options
+	spec      connect.Spec
+	info      *connect.CallInfo // from connect.CallInfoForClientContext, may be nil
+
+	// Timing reported through [StreamMetrics]. startedAt is immutable after
+	// construction; openLatency and sendWait are guarded by mu.
+	startedAt   time.Time
+	openLatency time.Duration
+	sendWait    time.Duration
 
 	streamID  string
 	subject   string
@@ -157,6 +164,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		return nil, err
 	}
 	streamID := nuid.Next()
+	startedAt := time.Now()
 	capacity := t.opts.window + controlSlack
 	if t.opts.window == 0 {
 		// The queue also carries control frames (ready, end, ping), so the
@@ -164,11 +172,13 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		capacity = t.opts.readBuffer + controlSlack
 	}
 	stream := &clientStream{
-		conn:     t.conn,
-		opts:     t.opts,
-		spec:     spec,
-		streamID: streamID,
-		subject:  subject,
+		conn:      t.conn,
+		transport: t,
+		opts:      t.opts,
+		spec:      spec,
+		startedAt: startedAt,
+		streamID:  streamID,
+		subject:   subject,
 		// The request inbox is server-owned in version 2: it arrives in ready
 		// and is filled in by handleReady before any follow-up frame can be
 		// published.
@@ -212,7 +222,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		return nil, err
 	}
 	t.opts.streamStarted(stream.metricsInfo())
-	stream.clock.start(time.Now())
+	stream.clock.start(startedAt)
 	// Registering before open is published lets the loop notice a server that
 	// never answers; the ping itself waits for ready (protocol.md §4.1).
 	stream.keepalive = t.keepalive.register(stream)
@@ -316,7 +326,10 @@ func (s *clientStream) sendLocked(payload []byte, stats connect.MessageStats) er
 			s.mu.Lock()
 			continue
 		}
-		if err := s.waitCreditLocked(); err != nil {
+		waitStart := time.Now()
+		err := s.waitCreditLocked()
+		s.sendWait += time.Since(waitStart)
+		if err != nil {
 			s.stall.resetLocked()
 			return err
 		}
@@ -813,6 +826,7 @@ func (s *clientStream) handleReady(frame *frame) bool {
 		return false
 	}
 	s.ready = true
+	s.openLatency = time.Since(s.startedAt)
 	s.reqInbox = ready.requestInbox
 	s.responseCoding = ready.contentCoding
 	s.decompressor = s.opts.compressor(ready.contentCoding)
@@ -832,9 +846,11 @@ func (s *clientStream) handleReady(frame *frame) bool {
 	if !canceled {
 		flushErr = s.flushOutboxLocked()
 	}
+	latency := s.openLatency
 	s.cond.Broadcast()
 	s.mu.Unlock()
 
+	s.opts.streamReady(s.metricsInfo(), latency)
 	// The context ended while open was in flight. The server is listening now,
 	// so tell it to stop instead of waiting for the keepalive timeout.
 	s.settle()
@@ -1152,10 +1168,11 @@ func (s *clientStream) metricsInfo() StreamMetrics {
 		StreamID:   s.streamID,
 		Procedure:  s.spec.Procedure,
 		StreamType: s.spec.StreamType,
+		StartedAt:  s.startedAt,
 	}
 }
 
-// metricsEndInfo adds the buffered messages that the stream never delivered.
+// metricsEndInfo adds the timing and buffered messages of a released stream.
 // The termination paths drop the queue, so they snapshot it first; a clean end
 // that left messages queued has no snapshot and reads the live queue instead.
 func (s *clientStream) metricsEndInfo() StreamMetrics {
@@ -1164,10 +1181,14 @@ func (s *clientStream) metricsEndInfo() StreamMetrics {
 	if !s.pendingCaptured {
 		messages, bytes = len(s.pending), s.pendingBytes
 	}
+	openLatency, sendWait := s.openLatency, s.sendWait
 	s.mu.Unlock()
 	info := s.metricsInfo()
 	info.PendingMessages = messages
 	info.PendingBytes = bytes
+	info.Duration = time.Since(s.startedAt)
+	info.OpenLatency = openLatency
+	info.SendWait = sendWait
 	return info
 }
 

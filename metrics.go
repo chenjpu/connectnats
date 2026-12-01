@@ -14,7 +14,11 @@
 
 package connectnats
 
-import "connectrpc.com/connect/v2"
+import (
+	"time"
+
+	"connectrpc.com/connect/v2"
+)
 
 // StreamMetrics identifies one stream in [Metrics] callbacks. It is an
 // immutable snapshot taken by the transport.
@@ -28,6 +32,19 @@ type StreamMetrics struct {
 	// Server reports which side ran the callback: true for a mounted service,
 	// false for a Transport.
 	Server bool
+	// StartedAt is when the stream was created (client) or accepted (server).
+	// It is set in StreamStarted and repeated in StreamEnded.
+	StartedAt time.Time
+	// Duration is the wall-clock time from StartedAt to StreamEnded. It is zero
+	// in StreamStarted.
+	Duration time.Duration
+	// OpenLatency is the time from StartedAt to the ready handshake: ready
+	// received on a client, ready published on a server. It is zero in
+	// StreamStarted and zero in StreamEnded when ready never completed.
+	OpenLatency time.Duration
+	// SendWait is the total time Send spent waiting for the peer's receive
+	// window. Waiting for ready is excluded. It is zero in StreamStarted.
+	SendWait time.Duration
 	// PendingMessages and PendingBytes report what was still buffered and never
 	// consumed by the application when the stream ended. They are zero in
 	// StreamStarted, and zero in StreamEnded when the application drained the
@@ -51,6 +68,11 @@ type Metrics struct {
 	// StreamStarted runs once a stream is accepted by a service or created by
 	// a transport. Every StreamStarted is followed by exactly one StreamEnded.
 	StreamStarted func(StreamMetrics)
+	// StreamReady runs once when the ready handshake completes: the client
+	// accepted the server's ready frame, or the server published its own. The
+	// latency is the same value StreamEnded later reports as OpenLatency. A
+	// stream that ends before ready has no StreamReady callback.
+	StreamReady func(StreamMetrics, time.Duration)
 	// StreamEnded runs once when the stream releases its resources. The error
 	// is nil for a clean completion and the terminal error otherwise; use
 	// connect.CodeOf to bucket failures.
@@ -64,6 +86,13 @@ type Metrics struct {
 func (o *options) streamStarted(info StreamMetrics) {
 	if o != nil && o.metrics.StreamStarted != nil {
 		o.metrics.StreamStarted(info)
+	}
+}
+
+// streamReady reports a completed handshake, if the callback is set.
+func (o *options) streamReady(info StreamMetrics, latency time.Duration) {
+	if o != nil && o.metrics.StreamReady != nil {
+		o.metrics.StreamReady(info, latency)
 	}
 }
 

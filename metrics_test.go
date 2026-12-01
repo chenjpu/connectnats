@@ -33,11 +33,18 @@ type metricsEnd struct {
 	err  *connect.Error
 }
 
+// metricsReady pairs a StreamReady snapshot with its handshake latency.
+type metricsReady struct {
+	info    StreamMetrics
+	latency time.Duration
+}
+
 // metricsRecorder collects callback invocations. blockedCh signals the first
 // credit wait so tests can release a deliberately stalled sender.
 type metricsRecorder struct {
 	mu      sync.Mutex
 	started []StreamMetrics
+	ready   []metricsReady
 	ended   []metricsEnd
 	blocked []StreamMetrics
 
@@ -53,6 +60,11 @@ func (r *metricsRecorder) metrics() Metrics {
 		StreamStarted: func(info StreamMetrics) {
 			r.mu.Lock()
 			r.started = append(r.started, info)
+			r.mu.Unlock()
+		},
+		StreamReady: func(info StreamMetrics, latency time.Duration) {
+			r.mu.Lock()
+			r.ready = append(r.ready, metricsReady{info: info, latency: latency})
 			r.mu.Unlock()
 		},
 		StreamEnded: func(info StreamMetrics, err *connect.Error) {
@@ -78,6 +90,24 @@ func (r *metricsRecorder) snapshot() (started []StreamMetrics, ended []metricsEn
 	return append([]StreamMetrics(nil), r.started...),
 		append([]metricsEnd(nil), r.ended...),
 		append([]StreamMetrics(nil), r.blocked...)
+}
+
+// readySnapshot copies the StreamReady callbacks seen so far.
+func (r *metricsRecorder) readySnapshot() []metricsReady {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]metricsReady(nil), r.ready...)
+}
+
+// waitForReady waits for count StreamReady callbacks.
+func (r *metricsRecorder) waitForReady(t *testing.T, count int) []metricsReady {
+	t.Helper()
+	var ready []metricsReady
+	eventually(t, 5*time.Second, "both sides to report the ready handshake", func() bool {
+		ready = r.readySnapshot()
+		return len(ready) >= count
+	})
+	return ready
 }
 
 // waitForEnds waits for the client and server ends of one call.
