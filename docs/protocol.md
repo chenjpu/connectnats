@@ -188,6 +188,8 @@ payload:
 
 ### 4.1 帧清单
 
+> 本节描述**帧形态**，即协议版本 2。协议版本 3 的一元调用只有一条请求与一条响应，没有 `open`/`ready`/`reqInbox`，因此下列依赖 `reqInbox` 的规则（规则 4、6、10 等）不适用于 v3；v3 的取消寻址见 §13.1。
+
 | `Connect-Frame` | 方向 | payload | 说明 |
 |---|---|---|---|
 | `open` | C→S | 可选：一条请求消息 | 会话首帧；唯一走 open subject 的帧；`Connect-Request-Subject` 在 v2 中已被忽略 |
@@ -196,7 +198,7 @@ payload:
 | `msg` | 双向 | 一条请求/响应消息 | 必须带 `Connect-Seq` |
 | `close-send` | C→S | 空 | 请求方向结束（对应 `CloseSend`） |
 | `end` | S→C | end-stream message（§7） | 终止帧，`respInbox` 上的最后一条 |
-| `cancel` | C→S | 空 | 客户端放弃整个 RPC，`reqInbox` 上的最后一条 |
+| `cancel` | C→S | 空 | 客户端放弃整个 RPC，`reqInbox` 上的最后一条。**仅存在于版本 2**：版本 3 没有 `reqInbox`，取消改为服务级 subject（§13.1） |
 | `credit` | 双向 | 空 | 携带 `Connect-Consumed` |
 | `ping` | 双向 | 空 | 保活；NATS 无连接级存活通知，因此显式化 |
 
@@ -690,14 +692,15 @@ server: ← end
 
 ## 13. 版本演进
 
-当前版本：`2`。
+当前发布版本：`2`。版本 3 是未发布原型，线格式与硬切规则见 §13.1。
 
+- **v3（v0.3，原型，未发布）**：一元调用改为「一条请求、一条响应」，无 `open`/`ready`/`reqInbox`；取消改为服务级 subject，不再使用 `cancel` 帧。流式调用仍使用 v2 的帧形态。默认关闭，仅在 V2-P9 原型中通过 `WithProtocolVersion3` 启用，详见 §13.1。
 - **v2（v0.2）**：`reqInbox` 改为服务端实例级通配订阅 `<inboxPrefix>.<instanceToken>.*.req`，每调用用服务端生成的 `routeToken` 分发；`open` 的 `Connect-Request-Subject` 被忽略，`ready` 必须携带服务端分配的 `Connect-Request-Subject`。破坏性变更：v2 服务端对 v1 `open` 回 `Unimplemented`，v1 客户端无法与 v2 服务端互通（ADR-029）。
 - **v1**：`open` 携带客户端分配的 `reqInbox`，服务端每调用订阅一次。
 
-> **兼容性策略**：v1.0.0 之前不承诺跨版本兼容——不维护双版本、不做能力协商、不提供兼容矩阵；任何非 `2` 的 `Connect-Protocol-Version` 在 `open` 处以 `Unimplemented` 拒绝（§11 步骤 3）。v0.1 与 v0.2 之间没有需要处理的互通问题，上面 v1 一行只描述历史形态。
+> **兼容性策略**：v1.0.0 之前不承诺跨版本兼容——不维护双版本、不做能力协商、不提供兼容矩阵；在帧形态中，任何非 `2` 的 `Connect-Protocol-Version` 在 `open` 处以 `Unimplemented` 拒绝（§11 步骤 3）；版本 3 的一元请求不带 `open`，按结构判别拒绝，见 §13.1。v0.1 与 v0.2 之间没有需要处理的互通问题，上面 v1 一行只描述历史形态。
 
-`Connect-Protocol-Version` 的强制程度两侧不对称：`open` 上必需，缺失或不可解析为 `InvalidArgument`（§11 步骤 2）；`ready` 上可选。理由是客户端已在 `open` 中声明自己的版本，`ready` 的版本只是回执而非协商输入；出现时必须等于 `2`，不可解析或不符按本地协议错误 `Internal` 终止（§12.5），而不是 `Unimplemented`——对端已经回应了本次调用，说明方法存在。
+`Connect-Protocol-Version` 的强制程度两侧不对称（以下均指帧形态）：`open` 上必需，缺失或不可解析为 `InvalidArgument`（§11 步骤 2）；`ready` 上可选。理由是客户端已在 `open` 中声明自己的版本，`ready` 的版本只是回执而非协商输入；出现时必须等于 `2`，不可解析或不符按本地协议错误 `Internal` 终止（§12.5），而不是 `Unimplemented`——对端已经回应了本次调用，说明方法存在。
 
 1. 破坏性变更 MUST 提升 `Connect-Protocol-Version`。该版本号描述的是「Connect-over-NATS」这一协议的版本，不是 Connect 协议本身的版本，也不与 HTTP 上的 `Connect-Protocol-Version` 互相约束。沿用同名是因为两者都表示「本次交互所用的 Connect 系线协议版本」；本协议只跑在 NATS subject 空间上，与 HTTP 上的 Connect 报文互不交集，因此同名不会产生跨传输的歧义。
 2. 新增 **可选 header** 属于兼容变更；接收方 MUST 忽略未知的 `Connect-*` header（`Connect-Frame` 除外）。
@@ -705,6 +708,47 @@ server: ← end
 4. 新增 `Stream-Type` 值属于兼容变更；接收方按注册表权威处理（§5.3）。
 5. `end` 的 JSON 允许新增字段；接收方 MUST 忽略未知字段。
 6. `end` 的顶层结构（`error` / `metadata`）与 connect 的 end-stream message 一致，因此**不得**在本协议内改名或重排语义；若要换编码，MUST 提升版本号。
+
+### 13.1 版本 3 的单消息一元与取消寻址（原型）
+
+> 状态：V2-P9 原型，默认关闭（`WithProtocolVersion3`），尚未发布。本节记录当前实现，以及一条**尚未定论**的设计约束，供后续评审使用。
+
+版本 3 目前只改一元调用，流式调用仍完全按版本 2 的帧形态执行。
+
+| 成员 | 载体 | 说明 |
+|---|---|---|
+| 请求 | 一条消息发布到 `<prefix>.<service>.<method>`（参与 queue group） | 不带 `Connect-Frame`，以 `Connect-Protocol-Version: 3` 与帧式请求区分；编码、压缩、超时、请求元数据都在 header 上 |
+| 响应 | 一条消息发布到请求方给定的 `respInbox` | 正文是 codec 编码的消息；错误用 `Connect-Error-Code` / `Connect-Error-Message` 表达，trailer 用 `Connect-Trailer-*` 表达 |
+| 取消 | `<prefix>.<service>._cancel.<streamID>` | 客户端从 `respInbox` 的 token 派生 `streamID`；服务端每个实例对该子树一条常数订阅，无 ack，未持有该调用的副本直接丢弃 |
+
+因为版本 3 没有 `open`/`ready`/`reqInbox`，§4.1 中依赖 `reqInbox` 或 `ready` 的规则（2、4、6、10）不适用于 v3 一元调用；规则 5 的语义（收到终止响应后不再发取消）仍然成立。
+
+**硬切**：开启 v3 的服务端对帧式一元 `open` 回 `Unimplemented`；v2 服务端对单消息一元请求回 `Unimplemented`（用 v2 的 `end` 帧表达，v3 客户端可以解码）。两侧都不做双解析、不做能力协商；回滚靠版本控制整体回退。
+
+**`_cancel` 是保留 token**：它占据方法名的位置，后接 `streamID`。取消 subject 比同服务的方法 subject 多一个 token，且 `._cancel.>` 至少要求 `_cancel` 后还有一段，因此名字恰好为 `_cancel` 的方法与取消 subject 不会互相投递——这一点由 NATS 的精确匹配加通配语义保证，已用临时探针实测。需要遵守的约束有两条：
+
+- 方法名的首段不得是 `_cancel`（例如 `/svc/_cancel/x`）。这种方法的 subject 会同时匹配服务级的取消订阅：调用本身仍由 queue group 投递，但会附带一次必然未命中的取消查表。
+- 服务名中不得出现 `._cancel.` 这一段（服务名允许含点）。它不会影响路由，但会让取消 subject 出现两个 `_cancel` 标记；当前实现取最后一个标记，因此只是可读性问题。
+
+#### 取消的寻址：帧、subject 与扇出（未来探讨方向，未定）
+
+v2 的取消是帧（`Connect-Frame: cancel` 发到该调用的 `reqInbox`），v3 的取消是 subject。差别不在编码，而在「是否存在每调用的请求方向通道」：
+
+| 组合 | 取消寻址 | 建链往返 | 一条取消的投递数 |
+|---|---|---|---|
+| v2（现状） | `reqInbox` 上的 `cancel` 帧 | 2 RTT（`open` → `ready`） | 1（精确命中持有者） |
+| v3（原型） | 服务级 `_cancel.>` 订阅 | 1 RTT | 该服务的副本数 N |
+| v3 复用帧 | 需要每调用 `reqInbox` | 退回 2 RTT | 1 |
+
+三者不可兼得：客户端在收到响应前不知道哪个副本持有该调用，要么先问一次（`ready`，或 B 方案的 ack，多一次往返），要么向该服务的所有副本广播（扇出 N）。因此「帧 + 扇出 1 + 1 RTT」不存在。
+
+留待后续讨论的选项（未定，不改变当前实现）：
+
+1. 若愿意付一次 ack，可把取消收回帧形态，扇出回到 1。它与 v2 的差别是用 ack 替代 `ready`，而不是复用 `reqInbox`。
+2. 若坚持「取消必须是帧」的命名，唯一自洽的形态是请求里携带 `Connect-Cancel-Subject`、由服务端按调用订阅；那是 ADR-028/029 明确排除的每调用订阅，订阅数随并发增长，不采纳。
+3. 若未来出现第二条控制消息且写者不同（服务端 → 客户端 ack、drain、真正的 credit 控制），再评估是否为控制指令单独设一个 subject 根；触发条件与 `$` 前缀的实测结论见 `decisions.md` Q3。
+
+当前实现固定为上表第 2 行（v3 原型），理由是去掉 `ready` 屏障正是 v3 收益的来源；`ready` 的往返成本与 1.6× 门槛见 `decisions.md` 的 Q3/Q4 节。
 
 ---
 
