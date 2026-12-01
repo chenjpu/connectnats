@@ -229,6 +229,7 @@ replace connectrpc.com/connect/v2 => ../connect-go
 | [docs/decisions.md](docs/decisions.md) | 关键取舍与备选方案 |
 | [docs/v0.2-gap-analysis.md](docs/v0.2-gap-analysis.md) | v0.2 差异分析、协议状态表与 P0 实施计划 |
 | [docs/v1.0-release-checklist.md](docs/v1.0-release-checklist.md) | 1.0.0 发布门禁清单 |
+| [docs/micro-adapter.md](docs/micro-adapter.md) | 1.0 之后的 `$SRV` 发现适配器设计草案（未实现） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更与 1.0.0 发布说明 |
 
 ## 许可证
