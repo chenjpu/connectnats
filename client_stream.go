@@ -240,6 +240,9 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 // deliver hands one pool frame to the reader without blocking. A full queue is
 // a slow consumer on this stream alone: it wakes the reader, which fails the
 // call with DataLoss, while the demux moves on to the next stream.
+// id returns the stream token used as the routing key in the pool.
+func (s *clientStream) id() string { return s.streamID }
+
 func (s *clientStream) deliver(msg *nats.Msg) {
 	select {
 	case <-s.overflow:

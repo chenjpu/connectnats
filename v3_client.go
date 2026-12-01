@@ -1,0 +1,397 @@
+// Copyright 2026 The Connect Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connectnats
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"strings"
+	"sync"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nuid"
+)
+
+const (
+	// cancelToken is the reserved subject token that separates the
+	// cancellation subtree of a service from its procedure subjects.
+	cancelToken = "_cancel"
+)
+
+// cancelCallSubject is the cancellation address of one call. The client derives
+// streamID from its own response inbox token, so the server never has to echo
+// it and no acknowledgement is needed.
+func cancelCallSubject(prefix, service, streamID string) string {
+	return prefix + "." + service + "." + cancelToken + "." + streamID
+}
+
+// unaryCall is the client side of a version 3 unary RPC: one request message
+// and one response message, with no handshake and no server-owned request
+// inbox. It shares the transport's response-inbox pool with the frame-based
+// calls, so the subscription footprint is unchanged.
+//
+// Send publishes the request once; Receive blocks until the single response is
+// delivered, the call's context ends, or the transport shuts the call down.
+type unaryCall struct {
+	t         *Transport
+	opts      *options
+	spec      connect.Spec
+	info      *connect.CallInfo
+	conn      *nats.Conn
+	streamID  string
+	subject   string
+	respInbox string
+	service   string
+
+	codec         connect.Codec
+	compressor    connect.Compressor
+	requestCoding string
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu   sync.Mutex
+	cond *sync.Cond
+
+	sent        bool
+	cancelSent  bool
+	closed      bool
+	received    bool
+	terminal    bool
+	terminalErr error
+	inbound     *nats.Msg
+
+	startedAt   time.Time
+	releaseSlot func()
+	cleanupOnce sync.Once
+}
+
+var _ connect.ClientStream = (*unaryCall)(nil)
+var _ clientCall = (*unaryCall)(nil)
+
+// newUnaryCall builds one version 3 unary call and registers its token in the
+// transport's response-inbox pool.
+func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryCall, error) {
+	subject, err := subjectForProcedure(t.opts.subjectPrefix, spec.Procedure)
+	if err != nil {
+		return nil, err
+	}
+	if err := t.reserve(); err != nil {
+		return nil, err
+	}
+	service, _, _ := splitProcedure(spec.Procedure)
+	streamID := nuid.Next()
+	call := &unaryCall{
+		t:             t,
+		opts:          t.opts,
+		spec:          spec,
+		conn:          t.conn,
+		streamID:      streamID,
+		subject:       subject,
+		respInbox:     t.poolPrefix + streamID + "." + inboxResponseSuffix,
+		service:       service,
+		codec:         t.opts.codec(t.opts.sendCodec),
+		compressor:    t.opts.compressor(t.opts.sendCompression),
+		requestCoding: t.opts.sendCompression,
+		startedAt:     time.Now(),
+	}
+	call.cond = sync.NewCond(&call.mu)
+	call.ctx, call.cancel = context.WithCancel(ctx)
+	var once sync.Once
+	call.releaseSlot = func() { once.Do(func() { t.detach(call) }) }
+	if info, ok := connect.CallInfoForClientContext(ctx); ok && info != nil {
+		info.Spec = spec
+		info.Protocol = protocolName
+		info.Codec = t.opts.sendCodec
+		info.RequestEncoding = t.opts.sendCompression
+		info.ResponseEncoding = encodingIdentity
+		info.TransportInfo = &ClientInfo{
+			StreamID:        streamID,
+			RequestSubject:  subject,
+			ResponseSubject: call.respInbox,
+			ServerURL:       t.conn.ConnectedUrlRedacted(),
+		}
+		call.info = info
+	}
+	if err := t.attach(call); err != nil {
+		call.cancel()
+		t.abandon()
+		return nil, err
+	}
+	go call.watchContext()
+	return call, nil
+}
+
+// id returns the token the transport routes this call's responses by.
+func (c *unaryCall) id() string { return c.streamID }
+
+// deliver records the one response message of the call. It runs on the pool
+// subscription callback, so it only stores the message and wakes Receive.
+func (c *unaryCall) deliver(msg *nats.Msg) {
+	c.mu.Lock()
+	if !c.received && !c.terminal {
+		c.inbound = msg
+		c.received = true
+	}
+	c.cond.Broadcast()
+	c.mu.Unlock()
+}
+
+// abort ends the call from the transport side, either at shutdown or when the
+// response-inbox pool fails.
+func (c *unaryCall) abort(err error) {
+	c.mu.Lock()
+	if !c.terminal {
+		c.terminal = true
+		c.terminalErr = err
+	}
+	c.cond.Broadcast()
+	c.mu.Unlock()
+	c.cleanup()
+}
+
+// SendHeaders is a no-op: a version 3 unary call has no separate header frame.
+func (c *unaryCall) SendHeaders() error { return nil }
+
+// CloseSend is a no-op: the single request message already ended the request
+// direction.
+func (c *unaryCall) CloseSend() error { return nil }
+
+// Send publishes the single request message. A second Send is a programming
+// error and fails without touching the wire.
+func (c *unaryCall) Send(msg any) error {
+	c.mu.Lock()
+	if c.terminal {
+		err := c.terminalErr
+		c.mu.Unlock()
+		return err
+	}
+	if c.sent {
+		c.mu.Unlock()
+		return errorf(connect.CodeInternal, "a version 3 unary call accepts exactly one request message")
+	}
+	c.mu.Unlock()
+
+	payload, stats, err := encodeMessage(
+		c.ctx,
+		c.codec,
+		c.compressor,
+		c.opts.compressMinBytes,
+		c.opts.sendMaxBytes,
+		msg,
+	)
+	if err != nil {
+		return err
+	}
+	header := map[string][]string{}
+	setHeaderInt(header, headerProtocolVersion, protocolVersion3)
+	setHeader(header, headerCodec, c.opts.sendCodec)
+	setHeader(header, headerContentEncoding, c.requestCoding)
+	if stats.CompressedSize > 0 {
+		setHeaderBool(header, headerCompressed, true)
+	}
+	if encodings := c.opts.compressionNames(); len(encodings) > 0 {
+		setHeaderList(header, encodings)
+	}
+	if deadline, ok := c.ctx.Deadline(); ok {
+		millis := int64(time.Until(deadline) / time.Millisecond)
+		if millis < 1 {
+			millis = 1
+		}
+		setHeaderInt(header, headerTimeoutMs, millis)
+	}
+	if c.info != nil {
+		if err := encodeMetadata(c.info.RequestHeader(), headerRequestPrefix, header); err != nil {
+			return err
+		}
+	}
+	if err := c.conn.PublishMsg(&nats.Msg{
+		Subject: c.subject,
+		Reply:   c.respInbox,
+		Header:  nats.Header(header),
+		Data:    payload,
+	}); err != nil {
+		return mapPublishError(err)
+	}
+	c.mu.Lock()
+	c.sent = true
+	if c.info != nil {
+		c.info.SendStats = stats
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+// Receive reads the single response message. It blocks until the response
+// arrives, the call's context ends, or the transport aborts the call, and it
+// returns io.EOF for a call that was released without a response.
+func (c *unaryCall) Receive(msg any) error {
+	c.mu.Lock()
+	for !c.received && !c.terminal {
+		if err := c.ctx.Err(); err != nil {
+			c.mu.Unlock()
+			c.onContextDone()
+			return contextError(err)
+		}
+		c.cond.Wait()
+	}
+	if !c.received {
+		err := c.terminalErr
+		c.mu.Unlock()
+		c.cleanup()
+		if err == nil {
+			return io.EOF
+		}
+		return err
+	}
+	raw := c.inbound
+	c.mu.Unlock()
+	defer c.cleanup()
+
+	// A NATS status message carries Status instead of Connect-Error-Code. It is
+	// how a publish with no subscribers reports itself.
+	if status := raw.Header.Get(natsStatusHeader); status != "" {
+		return errorf(connect.CodeUnavailable, "NATS status %s: %s", status, raw.Header.Get(natsDescriptionHeader))
+	}
+	header, err := canonicalizeHeaders(raw.Header)
+	if err != nil {
+		return err
+	}
+	if codeName := singleHeaderValue(header, headerErrorCode); codeName != "" {
+		return connect.NewError(parseConnectCode(codeName), singleHeaderValue(header, headerErrorMessage))
+	}
+	// A version 2 server answers an unrecognized request with an end frame, so
+	// a version 3 client talking to it reports the server's status instead of
+	// a decode failure. That is one side of the version 3 hard cut.
+	if kind := singleHeaderValue(header, headerFrame); kind == string(frameEnd) {
+		remote, _, decodeErr := decodeEndStream(raw.Data)
+		if decodeErr != nil {
+			return decodeErr
+		}
+		if remote == nil {
+			return errorf(connect.CodeInternal, "server closed the call without a response")
+		}
+		return remote
+	}
+	coding := singleHeaderValue(header, headerContentEncoding)
+	if coding == "" {
+		coding = encodingIdentity
+	}
+	decompressor := c.opts.compressor(coding)
+	if decompressor == nil && coding != encodingIdentity {
+		return errorf(connect.CodeUnimplemented, "unknown response encoding %q", coding)
+	}
+	decoded, err := decompressMessage(
+		streamMessage{raw: raw.Data, compressed: singleHeaderValue(header, headerCompressed) == "1"},
+		decompressor,
+		coding,
+		c.opts.readMaxBytes,
+	)
+	if err != nil {
+		return err
+	}
+	if err := c.codec.UnmarshalRead(c.ctx, bytes.NewReader(decoded.data), msg); err != nil {
+		return errorf(connect.CodeInvalidArgument, "unmarshal message: %v", err).WithCause(err)
+	}
+	if c.info != nil {
+		c.info.ReceiveStats = connect.MessageStats{Size: decoded.size, CompressedSize: decoded.compressedSize}
+		c.info.ResponseEncoding = coding
+		if err := decodeMetadata(header, headerResponsePrefix, headerRequestPrefix, c.info.ResponseHeader()); err != nil {
+			return err
+		}
+		for key, values := range header {
+			if !strings.HasPrefix(key, headerTrailerPrefix) {
+				continue
+			}
+			name, ok := canonicalHeaderName(strings.TrimPrefix(key, headerTrailerPrefix))
+			if !ok {
+				continue
+			}
+			c.info.ResponseTrailer().SetValues(name, append([]string(nil), values...))
+		}
+	}
+	return nil
+}
+
+// Close abandons the call. It publishes the cancellation once, to the
+// service-level cancellation subject, so every replica drops the work it may be
+// holding.
+func (c *unaryCall) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	alreadyTerminal := c.terminal
+	if !alreadyTerminal {
+		c.terminal = true
+		c.terminalErr = contextError(context.Canceled)
+	}
+	c.cond.Broadcast()
+	c.mu.Unlock()
+	if !alreadyTerminal {
+		c.publishCancel()
+	}
+	c.cleanup()
+	return nil
+}
+
+// watchContext ends the call when its context ends, publishing cancellation
+// once and releasing the response-inbox route.
+func (c *unaryCall) watchContext() {
+	<-c.ctx.Done()
+	c.onContextDone()
+}
+
+// onContextDone is the terminal path shared by watchContext and a Receive that
+// observes the context ending while it waits.
+func (c *unaryCall) onContextDone() {
+	c.publishCancel()
+	c.mu.Lock()
+	if !c.terminal {
+		c.terminal = true
+		c.terminalErr = contextError(c.ctx.Err())
+	}
+	c.cond.Broadcast()
+	c.mu.Unlock()
+	c.cleanup()
+}
+
+// publishCancel publishes at most one best-effort cancellation. A call that
+// already received its response, or that never sent a request, has nothing to
+// cancel, and a publish without subscribers is dropped by NATS.
+func (c *unaryCall) publishCancel() {
+	c.mu.Lock()
+	skip := c.cancelSent || !c.sent || c.received
+	c.cancelSent = true
+	c.mu.Unlock()
+	if skip {
+		return
+	}
+	_ = c.conn.Publish(cancelCallSubject(c.opts.subjectPrefix, c.service, c.streamID), nil)
+}
+
+// cleanup releases the call exactly once: the context, the response-inbox
+// route, and the transport's concurrency slot.
+func (c *unaryCall) cleanup() {
+	c.cleanupOnce.Do(func() {
+		c.cancel()
+		c.releaseSlot()
+	})
+}

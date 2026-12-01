@@ -79,14 +79,24 @@ type Transport struct {
 	// pending counts streams that reserved a slot but have not attached yet,
 	// so Close cannot return while a call is still being set up.
 	pending int
-	// streams holds every attached stream, which is what Close aborts.
-	streams map[string]*clientStream
+	// streams holds every attached call, which is what Close aborts. A call is
+	// either a frame-based clientStream or a single-message unaryCall.
+	streams map[string]clientCall
 	// drained closes once the transport is closed and no stream is left.
 	drained     chan struct{}
 	drainedOnce sync.Once
 }
 
 var _ connect.Transport = (*Transport)(nil)
+
+// clientCall is the part of a client-side call the transport needs for
+// routing and shutdown. Both the frame-based clientStream and the
+// single-message unaryCall implement it.
+type clientCall interface {
+	deliver(*nats.Msg)
+	abort(error)
+	id() string
+}
 
 // NewTransport returns a Transport that publishes calls over conn. The options
 // configure codecs, compression, the receive window, size limits, and the cap
@@ -115,7 +125,7 @@ func NewTransport(conn *nats.Conn, options ...Option) (*Transport, error) {
 		poolFrames: make(chan *nats.Msg, poolQueueCapacity(opts)),
 		poolGone:   make(chan struct{}),
 		poolDone:   make(chan struct{}),
-		streams:    make(map[string]*clientStream),
+		streams:    make(map[string]clientCall),
 		drained:    make(chan struct{}),
 	}
 	if err := transport.openPool(); err != nil {
@@ -219,11 +229,11 @@ func (t *Transport) dispatch(msg *nats.Msg) {
 	if !ok {
 		return
 	}
-	stream, ok := value.(*clientStream)
+	call, ok := value.(clientCall)
 	if !ok {
 		return
 	}
-	stream.deliver(msg)
+	call.deliver(msg)
 }
 
 // abortAll ends every attached stream with err and refuses new ones. It is used
@@ -239,8 +249,8 @@ func (t *Transport) abortAll(err error) {
 }
 
 // snapshotStreamsLocked copies the live set. The caller must hold mu.
-func (t *Transport) snapshotStreamsLocked() []*clientStream {
-	streams := make([]*clientStream, 0, len(t.streams))
+func (t *Transport) snapshotStreamsLocked() []clientCall {
+	streams := make([]clientCall, 0, len(t.streams))
 	for _, stream := range t.streams {
 		streams = append(streams, stream)
 	}
@@ -255,6 +265,9 @@ func (t *Transport) snapshotStreamsLocked() []*clientStream {
 // CodeResourceExhausted; a closed transport or a closed connection reports
 // CodeCanceled or CodeUnavailable.
 func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
+	if t.opts.protocolVersion3 && spec.StreamType == connect.StreamTypeUnary {
+		return newUnaryCall(ctx, t, spec)
+	}
 	stream, err := newClientStream(ctx, t, spec)
 	if err != nil {
 		return nil, err
@@ -396,7 +409,7 @@ func (t *Transport) abandon() {
 // attach moves a reserved stream into the live set and the routing table. It
 // fails when the transport closed or the pool disappeared while the stream was
 // being built; the caller then abandons the reservation.
-func (t *Transport) attach(stream *clientStream) error {
+func (t *Transport) attach(stream clientCall) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
@@ -412,17 +425,17 @@ func (t *Transport) attach(stream *clientStream) error {
 	default:
 	}
 	t.pending--
-	t.streams[stream.streamID] = stream
-	t.routes.Store(stream.streamID, stream)
+	t.streams[stream.id()] = stream
+	t.routes.Store(stream.id(), stream)
 	return nil
 }
 
 // detach removes an attached stream, its route, and its concurrency slot. It is
 // safe for a stream that never attached: the slot is released either way.
-func (t *Transport) detach(stream *clientStream) {
-	t.routes.Delete(stream.streamID)
+func (t *Transport) detach(stream clientCall) {
+	t.routes.Delete(stream.id())
 	t.mu.Lock()
-	delete(t.streams, stream.streamID)
+	delete(t.streams, stream.id())
 	t.closeDrainedLocked()
 	t.mu.Unlock()
 	t.sem.release()

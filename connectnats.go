@@ -78,6 +78,9 @@ type options struct {
 	sendStallTimeout  time.Duration
 	logger            *slog.Logger
 	metrics           Metrics
+	// protocolVersion3 switches unary calls to the version 3 single-message
+	// form. Streaming calls keep the version 2 frame form even when it is set.
+	protocolVersion3 bool
 }
 
 // newOptions applies opts on top of the defaults and validates the result.
@@ -384,4 +387,23 @@ func WithMetrics(metrics Metrics) Option {
 // to abandon it with Close or the call's context.
 func WithSendStallTimeout(timeout time.Duration) Option {
 	return optionFunc(func(settings *options) { settings.sendStallTimeout = timeout })
+}
+
+// WithProtocolVersion3 makes unary calls use the version 3 single-message
+// form: one request message and one response message, with no open or ready
+// handshake. Streaming calls keep the version 2 frame form.
+//
+// Version 3 is a hard cut. A version 3 server rejects a version 2 unary open
+// with CodeUnimplemented, and a version 2 server rejects a version 3
+// single-message request the same way; there is no negotiation and no dual
+// parse. Both sides of a deployment must set this option together.
+//
+// Client cancellation uses the service-level wildcard subject
+// <prefix>.<service>._cancel.<streamID>: the client derives <streamID> from its
+// response inbox token, so no acknowledgement is needed, and every replica of
+// the service receives the cancel. That is a deliberate trade: the happy path
+// stays at two messages and one round trip, and the cancellation path costs
+// one message per replica.
+func WithProtocolVersion3() Option {
+	return optionFunc(func(settings *options) { settings.protocolVersion3 = true })
 }
