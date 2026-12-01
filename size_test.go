@@ -47,13 +47,13 @@ func TestClientSendMaxBytes(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: req.Value})
 		},
 	})
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := NewTransport(conn, WithSendMaxBytes(8))
+	transport, err := legacyNewTransport(conn, WithSendMaxBytes(8))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -99,13 +99,13 @@ func TestClientSendMaxBytesCompressed(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, ""))
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := NewTransport(
+	transport, err := legacyNewTransport(
 		conn,
 		WithSendCompression("gzip"),
 		WithCompressMinBytes(1),
@@ -146,7 +146,7 @@ func TestServerSendMaxBytes(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: strings.Repeat("x", 32)})
 		},
 	})
-	service, err := Mount(conn, server, WithSendMaxBytes(8))
+	service, err := legacyMount(conn, server, WithSendMaxBytes(8))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -173,13 +173,13 @@ func TestClientMaxPayload(t *testing.T) {
 	})
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, ""))
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := NewTransport(conn)
+	transport, err := legacyNewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestServerOpenHeaderLimit(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -238,7 +238,7 @@ func TestServerOpenHeaderLimitOption(t *testing.T) {
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
 	const limit = 1024
-	service, err := Mount(conn, server, WithHeaderMaxBytes(limit))
+	service, err := legacyMount(conn, server, WithHeaderMaxBytes(limit))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -299,13 +299,13 @@ func TestClientHeaderLimit(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(bigResponseHeaderMethod(2048))
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := NewTransport(conn, WithHeaderMaxBytes(1024))
+	transport, err := legacyNewTransport(conn, WithHeaderMaxBytes(1024))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -339,7 +339,7 @@ func TestServerStreamHeaderLimit(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: "unreachable"})
 		},
 	})
-	service, err := Mount(conn, server, WithHeaderMaxBytes(1024))
+	service, err := legacyMount(conn, server, WithHeaderMaxBytes(1024))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -365,13 +365,13 @@ func TestClientHeaderLimitDisabled(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(bigResponseHeaderMethod(2048))
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := NewTransport(conn, WithHeaderMaxBytes(0))
+	transport, err := legacyNewTransport(conn, WithHeaderMaxBytes(0))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -408,7 +408,7 @@ func TestServerMaxPayload(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: strings.Repeat("x", 4096)})
 		},
 	})
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}

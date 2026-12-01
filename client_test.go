@@ -32,6 +32,22 @@ import (
 // connected to the same server.
 func startService(t *testing.T, server *connect.Server, options ...Option) *Transport {
 	t.Helper()
+	// Tests that assert frame-level unary behaviour keep using the frame form;
+	// the single-message form is exercised through startSingleMessageService.
+	legacy := make([]Option, 0, len(options)+1)
+	legacy = append(legacy, options...)
+	legacy = append(legacy, withLegacyUnaryFrames())
+	return startServiceWith(t, server, legacy...)
+}
+
+// startSingleMessageService is startService without the legacy unary route.
+func startSingleMessageService(t *testing.T, server *connect.Server, options ...Option) *Transport {
+	t.Helper()
+	return startServiceWith(t, server, options...)
+}
+
+func startServiceWith(t *testing.T, server *connect.Server, options ...Option) *Transport {
+	t.Helper()
 	conn, _ := natstest.RunServer(t)
 	service, err := Mount(conn, server, options...)
 	if err != nil {

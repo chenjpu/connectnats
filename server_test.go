@@ -281,7 +281,7 @@ func TestMountGroupsProceduresByService(t *testing.T) {
 		echoMethod("/acme.one.v1.One/Bar", "bar:"),
 		echoMethod("/acme.two.v1.Two/Baz", "baz:"),
 	)
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -290,8 +290,8 @@ func TestMountGroupsProceduresByService(t *testing.T) {
 			t.Errorf("Shutdown: %v", err)
 		}
 	})
-	if got := len(service.subs); got != 2 {
-		t.Errorf("subscriptions = %d, want one per service (2)", got)
+	if got := len(service.subs); got != 4 {
+		t.Errorf("subscriptions = %d, want a method and a cancellation subscription per service (4)", got)
 	}
 	if got := len(service.routes); got != 3 {
 		t.Errorf("routes = %d, want 3", got)
@@ -321,7 +321,7 @@ func TestMountRejectsInvalidOptions(t *testing.T) {
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
-			if service, err := Mount(conn, server, testCase.opt); err == nil {
+			if service, err := legacyMount(conn, server, testCase.opt); err == nil {
 				_ = service.Shutdown(context.Background())
 				t.Fatal("want error, got nil")
 			}
@@ -413,7 +413,7 @@ func TestServerUnaryRoundTrip(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: "pong:" + req.Value})
 		},
 	})
-	service, err := Mount(conn, server, WithWindow(16))
+	service, err := legacyMount(conn, server, WithWindow(16))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -524,7 +524,7 @@ func TestServerUnaryMultipleMessages(t *testing.T) {
 			return ctx.Err()
 		},
 	})
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -645,7 +645,7 @@ func TestServerUnknownProcedureUsesDeclaredCardinality(t *testing.T) {
 		}
 		return stream.Send(&wrapperspb.StringValue{Value: "unknown:" + req.Value})
 	})
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -690,7 +690,7 @@ func TestServerConcurrencyLimit(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: "ok"})
 		},
 	})
-	service, err := Mount(conn, server, WithMaxConcurrentCalls(1))
+	service, err := legacyMount(conn, server, WithMaxConcurrentCalls(1))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -743,7 +743,7 @@ func TestServerConcurrencyLimitRejectsWithoutRouting(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: "ok"})
 		},
 	})
-	service, err := Mount(serverConn, server, WithMaxConcurrentCalls(2))
+	service, err := legacyMount(serverConn, server, WithMaxConcurrentCalls(2))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -817,7 +817,7 @@ func TestServerPanicIsInternal(t *testing.T) {
 			panic("boom")
 		},
 	})
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -843,7 +843,7 @@ func TestServerServiceMismatchIsDropped(t *testing.T) {
 		echoMethod(testPingProcedure, "pong:"),
 		echoMethod("/acme.ping.v1/Other", "other:"),
 	)
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -866,7 +866,7 @@ func TestServerShutdownUnsubscribes(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -896,7 +896,7 @@ func TestServerShutdownEndsInFlightCalls(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}))
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -928,7 +928,7 @@ func TestServerClientCancelSendsNoEnd(t *testing.T) {
 			return ctx.Err()
 		},
 	})
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -953,7 +953,7 @@ func TestServerErrorScrubbing(t *testing.T) {
 			return remote
 		},
 	})
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -981,7 +981,7 @@ func TestServerPlainErrorIsUnknown(t *testing.T) {
 			return errors.New("database on fire")
 		},
 	})
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -1013,7 +1013,7 @@ func TestServerHeadersWithoutMessage(t *testing.T) {
 			return connect.NewError(connect.CodePermissionDenied, "denied")
 		},
 	})
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -1069,7 +1069,7 @@ func TestServerRequestDecodeFailures(t *testing.T) {
 			conn, _ := natstest.RunServer(t)
 			server := connect.NewServer()
 			server.Register(echoMethod(testPingProcedure, "pong:"))
-			service, err := Mount(conn, server, testCase.options...)
+			service, err := legacyMount(conn, server, testCase.options...)
 			if err != nil {
 				t.Fatalf("Mount: %v", err)
 			}
@@ -1093,7 +1093,7 @@ func TestServerCompressedRoundTrip(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := Mount(conn, server, WithCompressMinBytes(1))
+	service, err := legacyMount(conn, server, WithCompressMinBytes(1))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -1147,7 +1147,7 @@ func mountEcho(t *testing.T, conn *nats.Conn) *Service {
 	t.Helper()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}

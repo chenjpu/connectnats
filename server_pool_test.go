@@ -39,7 +39,7 @@ func startServicePoolPair(
 ) (*Service, *Transport, *nats.Conn, *nats.Conn) {
 	t.Helper()
 	serverConn, srv := natstest.RunServer(t)
-	service, err := Mount(serverConn, rpc, options...)
+	service, err := legacyMount(serverConn, rpc, options...)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -53,7 +53,7 @@ func startServicePoolPair(
 		t.Fatalf("client connect: %v", err)
 	}
 	t.Cleanup(clientConn.Close)
-	transport, err := NewTransport(clientConn, options...)
+	transport, err := legacyNewTransport(clientConn, options...)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -71,9 +71,10 @@ func TestServicePoolsRequestInbox(t *testing.T) {
 	_, transport, serverConn, _ := startServicePoolPair(t, rpc)
 
 	baseline := serverConn.NumSubscriptions()
-	// One endpoint subscription for the service and one request-inbox pool.
-	if baseline != 2 {
-		t.Fatalf("subscriptions after Mount = %d, want the endpoint and the pool", baseline)
+	// One endpoint subscription, one cancellation subscription, and one
+	// request-inbox pool.
+	if baseline != 3 {
+		t.Fatalf("subscriptions after Mount = %d, want the endpoint, the cancellation subtree, and the pool", baseline)
 	}
 
 	client := connect.NewClient(transport)
@@ -185,7 +186,7 @@ func TestServicePoolSurvivesLowSubscriptionLimit(t *testing.T) {
 	})
 	rpc := connect.NewServer()
 	rpc.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := Mount(conn, rpc)
+	service, err := legacyMount(conn, rpc)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -194,7 +195,7 @@ func TestServicePoolSurvivesLowSubscriptionLimit(t *testing.T) {
 			t.Errorf("Shutdown: %v", err)
 		}
 	})
-	transport, err := NewTransport(conn)
+	transport, err := legacyNewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -218,9 +219,10 @@ func TestServicePoolSurvivesLowSubscriptionLimit(t *testing.T) {
 			t.Fatalf("CallUnary: %v", err)
 		}
 	}
-	// Endpoint plus server pool plus client pool, independent of call count.
-	if got := conn.NumSubscriptions(); got != 3 {
-		t.Fatalf("subscriptions = %d after %d calls, want 3", got, calls)
+	// Endpoint plus cancellation subtree plus server pool plus client pool,
+	// independent of call count.
+	if got := conn.NumSubscriptions(); got != 4 {
+		t.Fatalf("subscriptions = %d after %d calls, want 4", got, calls)
 	}
 }
 
@@ -268,7 +270,7 @@ func TestServerRejectsVersionOneOpen(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	rpc := connect.NewServer()
 	rpc.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := Mount(conn, rpc)
+	service, err := legacyMount(conn, rpc)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}

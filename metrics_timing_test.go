@@ -134,7 +134,7 @@ func TestMetricsClientOpenLatency(t *testing.T) {
 	const readyDelay = 50 * time.Millisecond
 	conn, _ := natstest.RunServer(t)
 	recorder := newMetricsRecorder()
-	transport, err := NewTransport(conn, WithMetrics(recorder.metrics()))
+	transport, err := legacyNewTransport(conn, WithMetrics(recorder.metrics()))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestMetricsOpenLatencyWithoutReady(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
 	recorder := newMetricsRecorder()
-	transport, err := NewTransport(conn, WithMetrics(recorder.metrics()))
+	transport, err := legacyNewTransport(conn, WithMetrics(recorder.metrics()))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

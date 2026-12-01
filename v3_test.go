@@ -34,7 +34,7 @@ func TestUnaryV3RoundTrip(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	transport := startService(t, server, WithProtocolVersion3())
+	transport := startSingleMessageService(t, server)
 	client := connect.NewClient(transport)
 
 	var res wrapperspb.StringValue
@@ -55,7 +55,7 @@ func TestUnaryV3MethodError(t *testing.T) {
 			return connect.NewError(connect.CodeNotFound, "missing")
 		},
 	})
-	transport := startService(t, server, WithProtocolVersion3())
+	transport := startSingleMessageService(t, server)
 	client := connect.NewClient(transport)
 
 	var res wrapperspb.StringValue
@@ -80,7 +80,7 @@ func TestUnaryV3MetadataAndTrailer(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: "echo:" + req.Value})
 		},
 	})
-	transport := startService(t, server, WithProtocolVersion3())
+	transport := startSingleMessageService(t, server)
 	client := connect.NewClient(transport)
 
 	ctx, info := connect.NewClientContext(context.Background())
@@ -104,8 +104,8 @@ func TestUnaryV3Compressed(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	options := []Option{WithProtocolVersion3(), WithSendCompression("gzip"), WithCompressMinBytes(1)}
-	transport := startService(t, server, options...)
+	options := []Option{WithSendCompression("gzip"), WithCompressMinBytes(1)}
+	transport := startSingleMessageService(t, server, options...)
 	client := connect.NewClient(transport)
 
 	var res wrapperspb.StringValue
@@ -120,7 +120,7 @@ func TestUnaryV3Compressed(t *testing.T) {
 func TestUnaryV3NoResponders(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
-	transport, err := NewTransport(conn, WithProtocolVersion3())
+	transport, err := NewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestUnaryV3ClientCancel(t *testing.T) {
 			return ctx.Err()
 		},
 	})
-	transport := startService(t, server, WithProtocolVersion3())
+	transport := startSingleMessageService(t, server)
 	client := connect.NewClient(transport)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -202,13 +202,14 @@ func startVersions(
 	return transport
 }
 
-// TestUnaryV3ServerRejectsVersion2Unary checks the version 3 side of the hard
-// cut: a frame-based unary open is a version 2 call and is not served.
+// TestUnaryV3ServerRejectsVersion2Unary checks one side of the unary shape cut:
+// a server serving the single-message form rejects a frame-based unary open, and
+// answers in the frame shape so the peer can read the status.
 func TestUnaryV3ServerRejectsVersion2Unary(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	transport := startVersions(t, server, []Option{WithProtocolVersion3()}, nil)
+	transport := startVersions(t, server, nil, []Option{withLegacyUnaryFrames()})
 	client := connect.NewClient(transport)
 
 	var res wrapperspb.StringValue
@@ -216,14 +217,14 @@ func TestUnaryV3ServerRejectsVersion2Unary(t *testing.T) {
 	natstest.RequireCode(t, err, connect.CodeUnimplemented)
 }
 
-// TestVersion2ServerRejectsUnaryV3 checks the version 2 side of the hard cut: a
-// single-message request is reported as unimplemented, in a shape the version 3
-// client can still read.
+// TestVersion2ServerRejectsUnaryV3 checks the other side: the frame-form mount
+// used by the frame tests has no single-message form, so it reports the request
+// as unimplemented in a shape the single-message client can read.
 func TestVersion2ServerRejectsUnaryV3(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	transport := startVersions(t, server, nil, []Option{WithProtocolVersion3()})
+	transport := startVersions(t, server, []Option{withLegacyUnaryFrames()}, nil)
 	client := connect.NewClient(transport)
 
 	var res wrapperspb.StringValue
@@ -257,7 +258,7 @@ func TestUnaryV3CancelReachesTheReplicaThatHoldsTheCall(t *testing.T) {
 		return server
 	}
 	for _, server := range []*connect.Server{newReplica(), newReplica()} {
-		service, err := Mount(conn, server, WithProtocolVersion3())
+		service, err := Mount(conn, server)
 		if err != nil {
 			t.Fatalf("Mount: %v", err)
 		}
@@ -267,7 +268,7 @@ func TestUnaryV3CancelReachesTheReplicaThatHoldsTheCall(t *testing.T) {
 			}
 		})
 	}
-	transport, err := NewTransport(conn, WithProtocolVersion3())
+	transport, err := NewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -317,7 +318,7 @@ func TestUnaryV3ReportsMetrics(t *testing.T) {
 	}
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	transport := startService(t, server, WithProtocolVersion3(), WithMetrics(metrics))
+	transport := startSingleMessageService(t, server, WithMetrics(metrics))
 	client := connect.NewClient(transport)
 
 	var res wrapperspb.StringValue
@@ -363,7 +364,7 @@ func TestUnaryV3KeepsStreamingOnVersion2Frames(t *testing.T) {
 			return nil
 		},
 	})
-	transport := startService(t, server, WithProtocolVersion3())
+	transport := startSingleMessageService(t, server)
 	client := connect.NewClient(transport)
 
 	stream, err := client.CallServerStream(
@@ -457,33 +458,26 @@ func TestCancelSubjectDoesNotOverlapMethodSubjects(t *testing.T) {
 	expectNone(exact, "method subject")
 }
 
-// TestMountReservesTheCancelSubtree pins the registration-time guard: under
-// version 3 a method named _cancel/<sub> maps into the cancellation subtree, so
-// Mount refuses it. A method named exactly _cancel stays legal on both versions,
-// and version 2 never needs the guard because it has no cancellation
-// subscription.
+// TestMountReservesTheCancelSubtree pins the registration-time guard: a method
+// named _cancel/<sub> maps into the cancellation subtree every service
+// subscribes to, so Mount refuses it. A method named exactly _cancel stays
+// legal, because the cancellation wildcard needs a token after _cancel.
 func TestMountReservesTheCancelSubtree(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
 	cases := []struct {
 		name      string
 		procedure string
-		version3  bool
 		wantErr   bool
 	}{
-		{"plain cancel method on version 3", "/acme.ping.v1.PingService/_cancel", true, false},
-		{"cancel subtree on version 3", "/acme.ping.v1.PingService/_cancel/status", true, true},
-		{"cancel subtree on version 2", "/acme.ping.v1.PingService/_cancel/status", false, false},
+		{"plain cancel method", "/acme.ping.v1.PingService/_cancel", false},
+		{"cancel subtree", "/acme.ping.v1.PingService/_cancel/status", true},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			server := connect.NewServer()
 			server.Register(echoMethod(testCase.procedure, ""))
-			var options []Option
-			if testCase.version3 {
-				options = append(options, WithProtocolVersion3())
-			}
-			service, err := Mount(conn, server, options...)
+			service, err := Mount(conn, server)
 			if testCase.wantErr {
 				if err == nil {
 					_ = service.Shutdown(context.Background())
@@ -524,11 +518,11 @@ func TestShutdownAbortsUnaryV3Calls(t *testing.T) {
 		close(exited)
 		return ctx.Err()
 	}))
-	service, err := Mount(conn, server, WithProtocolVersion3())
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
-	transport, err := NewTransport(conn, WithProtocolVersion3())
+	transport, err := NewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -586,7 +580,7 @@ func TestUnaryV3NestedServiceNamesExecuteOnce(t *testing.T) {
 		countedMethod("/acme.ping/Ping", &outerRuns),
 		countedMethod("/acme.ping.v1.PingService/Ping", &innerRuns),
 	)
-	transport := startService(t, server, WithProtocolVersion3())
+	transport := startSingleMessageService(t, server)
 	client := connect.NewClient(transport)
 
 	call := func(procedure string) {
@@ -623,7 +617,7 @@ func TestRejectUnaryDropsInvalidReply(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, ""))
-	service, err := Mount(conn, server, WithProtocolVersion3())
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -689,7 +683,7 @@ func TestUnaryV3KeepsErrorDetails(t *testing.T) {
 				WithDetail(&connect.ErrorDetail{Type: "google.protobuf.StringValue", Value: detail})
 		},
 	})
-	transport := startService(t, server, WithProtocolVersion3())
+	transport := startSingleMessageService(t, server)
 
 	var res wrapperspb.StringValue
 	err = connect.NewClient(transport).CallUnary(
@@ -724,7 +718,7 @@ func TestUnaryV3ResponseEndsTheStream(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	transport := startService(t, server, WithProtocolVersion3())
+	transport := startSingleMessageService(t, server)
 
 	stream, err := connect.NewClient(transport).CallClientStream(context.Background(), testSpec())
 	if err != nil {
@@ -762,7 +756,7 @@ func TestUnaryV3EnforcesStreamBudget(t *testing.T) {
 			return nil
 		},
 	})
-	transport := startService(t, server, WithProtocolVersion3(), WithStreamMaxBytes(1<<20))
+	transport := startSingleMessageService(t, server, WithStreamMaxBytes(1<<20))
 
 	var res wrapperspb.StringValue
 	err := connect.NewClient(transport).CallUnary(
@@ -791,7 +785,7 @@ func TestUnaryV3HandlerWithoutResponse(t *testing.T) {
 			return nil
 		},
 	})
-	transport := startService(t, server, WithProtocolVersion3())
+	transport := startSingleMessageService(t, server)
 
 	var res wrapperspb.StringValue
 	err := connect.NewClient(transport).CallUnary(

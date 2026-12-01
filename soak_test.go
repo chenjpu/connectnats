@@ -118,13 +118,13 @@ func TestSoak(t *testing.T) {
 		Spec:    bidiSpec(),
 		Handler: cumSumMethod().Handler,
 	})
-	service, err := Mount(conn, server, WithQueueGroup("soak"))
+	service, err := legacyMount(conn, server, WithQueueGroup("soak"))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := NewTransport(conn)
+	transport, err := legacyNewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -194,7 +194,7 @@ func TestSoak(t *testing.T) {
 				return
 			case <-ticker.C:
 			}
-			churn, err := NewTransport(conn)
+			churn, err := legacyNewTransport(conn)
 			if err != nil {
 				record(fmt.Errorf("churn NewTransport: %w", err))
 				return

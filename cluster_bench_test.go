@@ -109,7 +109,7 @@ func newClusterPair(tb testing.TB, clientURL, serverURL, tag string) *clusterPai
 
 	server := connect.NewServer()
 	server.Register(echoMethod(procedure, "pong:"))
-	service, err := Mount(serverConn, server, WithSubjectPrefix(prefix))
+	service, err := legacyMount(serverConn, server, WithSubjectPrefix(prefix))
 	if err != nil {
 		tb.Fatalf("Mount: %v", err)
 	}
@@ -118,7 +118,7 @@ func newClusterPair(tb testing.TB, clientURL, serverURL, tag string) *clusterPai
 			tb.Errorf("Shutdown: %v", err)
 		}
 	})
-	transport, err := NewTransport(clientConn, WithSubjectPrefix(prefix))
+	transport, err := legacyNewTransport(clientConn, WithSubjectPrefix(prefix))
 	if err != nil {
 		tb.Fatalf("NewTransport: %v", err)
 	}

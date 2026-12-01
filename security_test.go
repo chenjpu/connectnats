@@ -33,7 +33,7 @@ func TestServerIgnoresInjectedRequestInbox(t *testing.T) {
 	serverConn, srv := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := Mount(serverConn, server)
+	service, err := legacyMount(serverConn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestServerInjectedReplyInboxIsSilent(t *testing.T) {
 	serverConn, srv := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := Mount(serverConn, server)
+	service, err := legacyMount(serverConn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}

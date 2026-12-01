@@ -120,7 +120,7 @@ func TestCompressionOnlyWrapsMessages(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: strings.Repeat(req.Value, 8)})
 		},
 	})
-	service, err := Mount(conn, server, WithCompressMinBytes(1))
+	service, err := legacyMount(conn, server, WithCompressMinBytes(1))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}

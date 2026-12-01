@@ -70,7 +70,7 @@ func TestServerShutdownWaitsForHandler(t *testing.T) {
 		time.Sleep(releaseDelay)
 		return ctx.Err()
 	}))
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestServerShutdownRespectsContext(t *testing.T) {
 		<-gate
 		return nil
 	}))
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -149,7 +149,7 @@ func TestServerShutdownConcurrentCallersWait(t *testing.T) {
 		<-release
 		return ctx.Err()
 	}))
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -200,13 +200,13 @@ func TestServerShutdownClientRetriesElsewhere(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}))
-	oldService, err := Mount(conn, draining)
+	oldService, err := legacyMount(conn, draining)
 	if err != nil {
 		t.Fatalf("Mount draining: %v", err)
 	}
 	t.Cleanup(func() { _ = oldService.Shutdown(context.Background()) })
 
-	transport, err := NewTransport(conn)
+	transport, err := legacyNewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -230,7 +230,7 @@ func TestServerShutdownClientRetriesElsewhere(t *testing.T) {
 	// leaves, so the subject is never without a subscriber.
 	replacement := connect.NewServer()
 	replacement.Register(echoMethod(testPingProcedure, "pong:"))
-	newService, err := Mount(conn, replacement)
+	newService, err := legacyMount(conn, replacement)
 	if err != nil {
 		t.Fatalf("Mount replacement: %v", err)
 	}
@@ -270,7 +270,7 @@ func TestServerShutdownIdleIgnoresExpiredContext(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}

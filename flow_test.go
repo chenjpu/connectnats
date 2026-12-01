@@ -191,13 +191,13 @@ func TestFlowControlBlocksSendUntilCredit(t *testing.T) {
 	})
 	// The server advertises one unread request; the client may therefore have
 	// only one request message un-consumed at a time.
-	service, err := Mount(conn, server, WithWindow(1))
+	service, err := legacyMount(conn, server, WithWindow(1))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := NewTransport(conn)
+	transport, err := legacyNewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -263,7 +263,7 @@ func TestFlowControlPiggybacksCredit(t *testing.T) {
 	})
 	// A window of eight makes the credit threshold four, so one consumed
 	// request is below it.
-	service, err := Mount(conn, server, WithWindow(8))
+	service, err := legacyMount(conn, server, WithWindow(8))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -302,7 +302,7 @@ func TestFlowControlSendsStandaloneCredit(t *testing.T) {
 		},
 	})
 	// A window of two sets the threshold to one: the first dequeue is enough.
-	service, err := Mount(conn, server, WithWindow(2))
+	service, err := legacyMount(conn, server, WithWindow(2))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -339,7 +339,7 @@ func TestFlowControlPeerExceedsWindow(t *testing.T) {
 			return err
 		},
 	})
-	service, err := Mount(conn, server, WithWindow(1))
+	service, err := legacyMount(conn, server, WithWindow(1))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -401,7 +401,7 @@ func TestFlowControlClientRejectsExcessMessages(t *testing.T) {
 		}
 	}()
 
-	transport, err := NewTransport(conn, WithWindow(1))
+	transport, err := legacyNewTransport(conn, WithWindow(1))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -506,7 +506,7 @@ func TestFlowControlDetectsDroppedFrames(t *testing.T) {
 			return nil
 		},
 	})
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -514,7 +514,7 @@ func TestFlowControlDetectsDroppedFrames(t *testing.T) {
 
 	// An unlimited window disables the subscription's flow-control capacity,
 	// so the one-slot read buffer is what the burst overflows.
-	transport, err := NewTransport(conn, WithWindow(0), WithStreamMaxBytes(64<<20), WithReadBuffer(1))
+	transport, err := legacyNewTransport(conn, WithWindow(0), WithStreamMaxBytes(64<<20), WithReadBuffer(1))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

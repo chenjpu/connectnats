@@ -42,13 +42,13 @@ func TestSendStallTimeoutClient(t *testing.T) {
 			return ctx.Err()
 		},
 	})
-	service, err := Mount(conn, server, WithWindow(1))
+	service, err := legacyMount(conn, server, WithWindow(1))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := NewTransport(conn, WithSendStallTimeout(100*time.Millisecond))
+	transport, err := legacyNewTransport(conn, WithSendStallTimeout(100*time.Millisecond))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -93,13 +93,13 @@ func TestSendStallTimeoutCreditArrives(t *testing.T) {
 			return nil
 		},
 	})
-	service, err := Mount(conn, server, WithWindow(1))
+	service, err := legacyMount(conn, server, WithWindow(1))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := NewTransport(conn, WithSendStallTimeout(time.Second))
+	transport, err := legacyNewTransport(conn, WithSendStallTimeout(time.Second))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestSendStallTimeoutServer(t *testing.T) {
 			return err
 		},
 	})
-	service, err := Mount(conn, server, WithSendStallTimeout(100*time.Millisecond))
+	service, err := legacyMount(conn, server, WithSendStallTimeout(100*time.Millisecond))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}

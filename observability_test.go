@@ -52,7 +52,7 @@ func TestServerInfoFields(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: "ok"})
 		},
 	})
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -99,13 +99,13 @@ func TestClientInfoFieldsAfterCall(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := Mount(conn, server)
+	service, err := legacyMount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := NewTransport(conn)
+	transport, err := legacyNewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -157,7 +157,7 @@ func TestClientInfoRedactsPassword(t *testing.T) {
 	serverConn, srv := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := Mount(serverConn, server)
+	service, err := legacyMount(serverConn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -174,7 +174,7 @@ func TestClientInfoRedactsPassword(t *testing.T) {
 	}
 	t.Cleanup(clientConn.Close)
 
-	transport, err := NewTransport(clientConn)
+	transport, err := legacyNewTransport(clientConn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

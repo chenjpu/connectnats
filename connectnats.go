@@ -78,9 +78,11 @@ type options struct {
 	sendStallTimeout  time.Duration
 	logger            *slog.Logger
 	metrics           Metrics
-	// protocolVersion3 switches unary calls to the version 3 single-message
-	// form. Streaming calls keep the version 2 frame form even when it is set.
-	protocolVersion3 bool
+	// legacyUnaryFrames routes unary calls through the frame form. Unary uses
+	// the single-message form by default; this exists so tests that assert
+	// frame-level unary behaviour keep running while they are migrated, and is
+	// removed once they are.
+	legacyUnaryFrames bool
 }
 
 // newOptions applies opts on top of the defaults and validates the result.
@@ -389,26 +391,17 @@ func WithSendStallTimeout(timeout time.Duration) Option {
 	return optionFunc(func(settings *options) { settings.sendStallTimeout = timeout })
 }
 
-// WithProtocolVersion3 makes unary calls use the version 3 single-message
-// form: one request message and one response message, with no open or ready
-// handshake. Streaming calls keep the version 2 frame form.
+// WithProtocolVersion3 is a no-op: unary calls already use the single-message
+// form, and streaming calls keep the frame form.
 //
-// Version 3 is a hard cut. A version 3 server rejects a version 2 unary open
-// with CodeUnimplemented, and a version 2 server rejects a version 3
-// single-message request the same way; there is no negotiation and no dual
-// parse. Both sides of a deployment must set this option together.
-//
-// Client cancellation uses the service-level wildcard subject
-// <prefix>.<service>._cancel.<streamID>: the client derives <streamID> from its
-// response inbox token, so no acknowledgement is needed, and every replica of
-// the service receives the cancel. That is a deliberate trade: the happy path
-// stays at two messages and one round trip, and the cancellation path costs
-// one message per replica.
-//
-// The cancellation subtree lives under each service, so Mount rejects a method
-// named _cancel/<sub> (for example _cancel/status) while this option is set: its
-// subject would fall inside that subtree. A method named exactly _cancel stays
-// legal, because the cancellation wildcard requires a token after _cancel.
+// Deprecated: it has no effect and will be removed before v1.0.0.
 func WithProtocolVersion3() Option {
-	return optionFunc(func(settings *options) { settings.protocolVersion3 = true })
+	return optionFunc(func(*options) {})
+}
+
+// withLegacyUnaryFrames routes unary calls through the frame form. It exists
+// only for the tests that assert frame-level unary behaviour and is deleted
+// with them; unary uses the single-message form everywhere else.
+func withLegacyUnaryFrames() Option {
+	return optionFunc(func(settings *options) { settings.legacyUnaryFrames = true })
 }

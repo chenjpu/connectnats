@@ -46,7 +46,7 @@ func TestServerExitsBeforeReady(t *testing.T) {
 		t.Fatalf("flush subscription: %v", err)
 	}
 
-	transport, err := NewTransport(conn, WithKeepalive(50*time.Millisecond, 500*time.Millisecond))
+	transport, err := legacyNewTransport(conn, WithKeepalive(50*time.Millisecond, 500*time.Millisecond))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -119,13 +119,13 @@ func TestCommittedButServerCrash(t *testing.T) {
 			return ctx.Err()
 		},
 	})
-	service, err := Mount(serviceConn, server)
+	service, err := legacyMount(serviceConn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := NewTransport(conn, WithKeepalive(50*time.Millisecond, 500*time.Millisecond))
+	transport, err := legacyNewTransport(conn, WithKeepalive(50*time.Millisecond, 500*time.Millisecond))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

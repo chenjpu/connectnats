@@ -93,14 +93,14 @@ func newClusterBlockingPair(
 			}
 		},
 	})
-	service, err := Mount(serverConn, server, WithSubjectPrefix(prefix))
+	service, err := legacyMount(serverConn, server, WithSubjectPrefix(prefix))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = service.Shutdown(context.Background())
 	})
-	transport, err := NewTransport(clientConn, WithSubjectPrefix(prefix))
+	transport, err := legacyNewTransport(clientConn, WithSubjectPrefix(prefix))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

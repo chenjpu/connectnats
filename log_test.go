@@ -68,7 +68,7 @@ func TestLoggerRecordsRejectedOpen(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(logs, nil))
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := Mount(conn, server, WithLogger(logger))
+	service, err := legacyMount(conn, server, WithLogger(logger))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -108,7 +108,7 @@ func TestLoggerRecordsDroppedEnd(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(logs, nil))
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := Mount(conn, server, WithLogger(logger))
+	service, err := legacyMount(conn, server, WithLogger(logger))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestLoggerRecordsHandlerPanic(t *testing.T) {
 			panic("boom")
 		},
 	})
-	service, err := Mount(conn, server, WithLogger(logger))
+	service, err := legacyMount(conn, server, WithLogger(logger))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -174,7 +174,7 @@ func TestLoggerRecordsClientProtocolError(t *testing.T) {
 	conn, _ := natstest.RunServer(t)
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewTextHandler(logs, nil))
-	transport, err := NewTransport(conn, WithLogger(logger))
+	transport, err := legacyNewTransport(conn, WithLogger(logger))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

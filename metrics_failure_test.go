@@ -166,7 +166,7 @@ func TestMetricsClientProtocolError(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
 	recorder := newMetricsRecorder()
-	transport, err := NewTransport(conn, WithMetrics(recorder.metrics()))
+	transport, err := legacyNewTransport(conn, WithMetrics(recorder.metrics()))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -209,7 +209,7 @@ func TestMetricsServerProtocolError(t *testing.T) {
 			return stream.Receive(&req)
 		},
 	})
-	service, err := Mount(conn, server, WithMetrics(recorder.metrics()))
+	service, err := legacyMount(conn, server, WithMetrics(recorder.metrics()))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -283,7 +283,7 @@ func TestMetricsReconnectFailure(t *testing.T) {
 	recorder := newMetricsRecorder()
 	server := connect.NewServer()
 	server.Register(cumSumMethod())
-	service, err := Mount(serviceConn, server, WithKeepalive(50*time.Millisecond, time.Second))
+	service, err := legacyMount(serviceConn, server, WithKeepalive(50*time.Millisecond, time.Second))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -299,7 +299,7 @@ func TestMetricsReconnectFailure(t *testing.T) {
 		t.Fatalf("connect client connection: %v", err)
 	}
 	t.Cleanup(clientConn.Close)
-	transport, err := NewTransport(
+	transport, err := legacyNewTransport(
 		clientConn,
 		WithKeepalive(50*time.Millisecond, time.Second),
 		WithMetrics(recorder.metrics()),
@@ -348,21 +348,21 @@ func TestMetricsSubscriptionCount(t *testing.T) {
 	recorder := newMetricsRecorder()
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := Mount(conn, server, WithMetrics(recorder.metrics()))
+	service, err := legacyMount(conn, server, WithMetrics(recorder.metrics()))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
-	transport, err := NewTransport(conn, WithMetrics(recorder.metrics()))
+	transport, err := legacyNewTransport(conn, WithMetrics(recorder.metrics()))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
 	t.Cleanup(func() { _ = transport.Close() })
 
-	// One service subscription plus the request-inbox pool on the server, and
-	// one response pool on the client.
-	if got := service.SubscriptionCount(); got != 2 {
-		t.Errorf("service subscription count = %d, want 2", got)
+	// One service subscription, the request-inbox pool, and the cancellation
+	// subscription on the server, and one response pool on the client.
+	if got := service.SubscriptionCount(); got != 3 {
+		t.Errorf("service subscription count = %d, want 3", got)
 	}
 	if got := transport.SubscriptionCount(); got != 1 {
 		t.Errorf("transport subscription count = %d, want 1", got)
@@ -381,7 +381,7 @@ func TestMetricsSubscriptionCount(t *testing.T) {
 	for _, info := range started {
 		want := 1
 		if info.Server {
-			want = 2
+			want = 3
 		}
 		if info.Subscriptions != want {
 			t.Errorf("%+v subscriptions = %d, want %d", info, info.Subscriptions, want)
@@ -390,7 +390,7 @@ func TestMetricsSubscriptionCount(t *testing.T) {
 	for _, end := range recorder.waitForEnds(t, 2)[:2] {
 		want := 1
 		if end.info.Server {
-			want = 2
+			want = 3
 		}
 		if end.info.Subscriptions != want {
 			t.Errorf("%+v subscriptions = %d, want %d", end.info, end.info.Subscriptions, want)

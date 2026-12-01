@@ -43,7 +43,7 @@ func startSplitServiceOn(
 ) (*Transport, *nats.Conn) {
 	t.Helper()
 	serverConn, srv := natstest.RunServerWithOptions(t, configure)
-	service, err := Mount(serverConn, server, options...)
+	service, err := legacyMount(serverConn, server, options...)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -57,7 +57,7 @@ func startSplitServiceOn(
 		t.Fatalf("client connect: %v", err)
 	}
 	t.Cleanup(clientConn.Close)
-	transport, err := NewTransport(clientConn, options...)
+	transport, err := legacyNewTransport(clientConn, options...)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestTransportPoolFitsSubscriptionLimit(t *testing.T) {
 	conn, _ := natstest.RunServerWithOptions(t, func(opts *server.Options) {
 		opts.MaxSubs = limit
 	})
-	service, err := Mount(conn, rpc)
+	service, err := legacyMount(conn, rpc)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestTransportPoolFitsSubscriptionLimit(t *testing.T) {
 			t.Errorf("Shutdown: %v", err)
 		}
 	})
-	transport, err := NewTransport(conn)
+	transport, err := legacyNewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -179,10 +179,11 @@ func TestTransportPoolFitsSubscriptionLimit(t *testing.T) {
 			t.Fatalf("only %d of %d handlers started under max_subscriptions=%d", i, calls, limit)
 		}
 	}
-	// One endpoint subscription, one server request-inbox pool, and one client
-	// response-inbox pool: the footprint is constant in the number of calls.
-	if got := conn.NumSubscriptions(); got != 3 {
-		t.Fatalf("subscriptions = %d with %d calls in flight, want 3", got, calls)
+	// One endpoint subscription, one cancellation subscription, one server
+	// request-inbox pool, and one client response-inbox pool: the footprint is
+	// constant in the number of calls.
+	if got := conn.NumSubscriptions(); got != 4 {
+		t.Fatalf("subscriptions = %d with %d calls in flight, want 4", got, calls)
 	}
 
 	// Close cancels the handlers; they return through ctx.Done and the streams
@@ -213,7 +214,7 @@ func TestTransportRejectsWhenPoolIsDenied(t *testing.T) {
 	if err := conn.Flush(); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
-	if _, err := NewTransport(conn); connect.CodeOf(err) != connect.CodeResourceExhausted {
+	if _, err := legacyNewTransport(conn); connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("NewTransport over the limit = %v, want resource_exhausted", err)
 	}
 	if got := conn.NumSubscriptions(); got != 1 {
@@ -225,7 +226,7 @@ func TestTransportRejectsWhenPoolIsDenied(t *testing.T) {
 	if err := warm.Unsubscribe(); err != nil {
 		t.Fatalf("warm unsubscribe: %v", err)
 	}
-	transport, err := NewTransport(conn)
+	transport, err := legacyNewTransport(conn)
 	if err != nil {
 		t.Fatalf("NewTransport after freeing a slot: %v", err)
 	}

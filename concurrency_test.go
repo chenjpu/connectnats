@@ -31,7 +31,7 @@ import (
 func TestTransportMaxConcurrentCalls(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
-	transport, err := NewTransport(conn, WithMaxConcurrentCalls(1))
+	transport, err := legacyNewTransport(conn, WithMaxConcurrentCalls(1))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
@@ -68,7 +68,7 @@ func TestTransportMaxConcurrentCalls(t *testing.T) {
 func TestTransportMaxConcurrentCallsUnlimited(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
-	transport, err := NewTransport(conn, WithMaxConcurrentCalls(0))
+	transport, err := legacyNewTransport(conn, WithMaxConcurrentCalls(0))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

@@ -51,8 +51,9 @@ type Service struct {
 	opts   *options
 	routes map[string]connect.Spec
 	// owners maps a subject to the service that registered it. Service names may
-	// nest, so one request can reach several subscriptions; version 3 has no
-	// procedure header to tell an owner from a bystander, and this table does.
+	// nest, so one request can reach several subscriptions; the single-message
+	// form has no procedure header to tell an owner from a bystander, and this
+	// table does.
 	owners    map[string]string
 	subs      []*nats.Subscription
 	sem       callLimiter
@@ -127,10 +128,10 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 			return nil, fmt.Errorf("connectnats: procedure %q and another method map to subject %q", spec.Procedure, subject)
 		}
 		service, method, _ := splitProcedure(spec.Procedure)
-		if opts.protocolVersion3 && reservedCancelMethod(method) {
+		if reservedCancelMethod(method) {
 			return nil, errorf(
 				connect.CodeInvalidArgument,
-				"connectnats: mount %q: method %q is reserved for version 3 call cancellation",
+				"connectnats: mount %q: method %q is reserved for call cancellation",
 				spec.Procedure, method,
 			)
 		}
@@ -174,21 +175,19 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		}
 		service.subs = append(service.subs, subscription)
 	}
-	if opts.protocolVersion3 {
-		// The cancellation subtree is a plain subscription, not a queue group:
-		// a replica must see every cancel because it cannot know which replica
-		// the queue group picked. The handler only does a map lookup.
-		for _, name := range services {
-			cancelSubject := cancelServiceSubject(opts.subjectPrefix, name)
-			cancelSub, cancelErr := conn.Subscribe(cancelSubject, func(msg *nats.Msg) {
-				service.dispatchCancel(msg)
-			})
-			if cancelErr != nil {
-				service.unsubscribeAll()
-				return nil, fmt.Errorf("connectnats: subscribe %q: %w", cancelSubject, cancelErr)
-			}
-			service.subs = append(service.subs, cancelSub)
+	// The cancellation subtree is a plain subscription, not a queue group:
+	// a replica must see every cancel because it cannot know which replica
+	// the queue group picked. The handler only does a map lookup.
+	for _, name := range services {
+		cancelSubject := cancelServiceSubject(opts.subjectPrefix, name)
+		cancelSub, cancelErr := conn.Subscribe(cancelSubject, func(msg *nats.Msg) {
+			service.dispatchCancel(msg)
+		})
+		if cancelErr != nil {
+			service.unsubscribeAll()
+			return nil, fmt.Errorf("connectnats: subscribe %q: %w", cancelSubject, cancelErr)
 		}
+		service.subs = append(service.subs, cancelSub)
 	}
 	// The pool flush covers the service subscriptions as well, so a client
 	// cannot open a call before both are visible to the NATS server.
@@ -330,10 +329,10 @@ func (s *Service) closePool(err *connect.Error) {
 }
 
 // SubscriptionCount returns the number of NATS subscriptions this service
-// owns: one request-inbox pool plus one per registered service, plus one more
-// per service when WithProtocolVersion3 added its cancellation subtree. It is
-// zero after Shutdown. The connection may carry subscriptions created by other
-// users; only the ones Mount created are counted.
+// owns: one request-inbox pool, plus one method subscription and one
+// cancellation subscription per registered service. It is zero after Shutdown.
+// The connection may carry subscriptions created by other users; only the ones
+// Mount created are counted.
 func (s *Service) SubscriptionCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
