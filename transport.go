@@ -265,7 +265,7 @@ func (t *Transport) snapshotStreamsLocked() []clientCall {
 // CodeResourceExhausted; a closed transport or a closed connection reports
 // CodeCanceled or CodeUnavailable.
 func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
-	if !t.opts.legacyUnaryFrames && spec.StreamType == connect.StreamTypeUnary {
+	if spec.StreamType == connect.StreamTypeUnary {
 		call, err := newUnaryCall(ctx, t, spec)
 		if err != nil {
 			return nil, err

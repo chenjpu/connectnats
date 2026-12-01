@@ -78,11 +78,6 @@ type options struct {
 	sendStallTimeout  time.Duration
 	logger            *slog.Logger
 	metrics           Metrics
-	// legacyUnaryFrames routes unary calls through the frame form. Unary uses
-	// the single-message form by default; this exists so tests that assert
-	// frame-level unary behaviour keep running while they are migrated, and is
-	// removed once they are.
-	legacyUnaryFrames bool
 }
 
 // newOptions applies opts on top of the defaults and validates the result.

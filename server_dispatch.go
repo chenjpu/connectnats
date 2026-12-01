@@ -35,15 +35,6 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 	// A single-message request has no Connect-Frame. Its absence is the
 	// discriminator for the unary form; the version header is checked inside.
 	if _, isFrame := msg.Header[headerFrame]; !isFrame {
-		if s.opts.legacyUnaryFrames {
-			// The legacy frame route has no single-message form. Answer in the
-			// frame shape so the peer can read the status.
-			s.rejectOpen(msg, errorf(
-				connect.CodeUnimplemented,
-				"unary calls must use the frame form here",
-			))
-			return
-		}
 		s.dispatchUnaryV3(service, msg)
 		return
 	}
@@ -80,7 +71,7 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 	}
 	singleRequest := spec.StreamType == connect.StreamTypeUnary ||
 		spec.StreamType == connect.StreamTypeServer
-	if req.streamType == connect.StreamTypeUnary && !s.opts.legacyUnaryFrames {
+	if req.streamType == connect.StreamTypeUnary {
 		// Unary is a single-message call. A frame-based unary open is not a
 		// shape this package serves, so reject it instead of running the
 		// handler and returning a frame response nothing will read.
