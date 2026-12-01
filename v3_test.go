@@ -1,0 +1,392 @@
+// Copyright 2026 The Connect Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connectnats
+
+import (
+	"context"
+	"errors"
+	"io"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connectnats/internal/natstest"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+)
+
+func TestUnaryV3RoundTrip(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	transport := startService(t, server, WithProtocolVersion3())
+	client := connect.NewClient(transport)
+
+	var res wrapperspb.StringValue
+	if err := client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res); err != nil {
+		t.Fatalf("CallUnary: %v", err)
+	}
+	if res.Value != "pong:hi" {
+		t.Fatalf("value = %q, want %q", res.Value, "pong:hi")
+	}
+}
+
+func TestUnaryV3MethodError(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: testSpec(),
+		Handler: func(context.Context, connect.Spec, connect.ServerStream) error {
+			return connect.NewError(connect.CodeNotFound, "missing")
+		},
+	})
+	transport := startService(t, server, WithProtocolVersion3())
+	client := connect.NewClient(transport)
+
+	var res wrapperspb.StringValue
+	err := client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res)
+	natstest.RequireCode(t, err, connect.CodeNotFound)
+}
+
+func TestUnaryV3MetadataAndTrailer(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: testSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			info, _ := connect.CallInfoForServerContext(ctx)
+			info.ResponseHeader().Set("x-response", "header")
+			info.ResponseHeader().Set("x-echo", info.RequestHeader().Get("x-request"))
+			info.ResponseTrailer().Set("x-trailer", "done")
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			return stream.Send(&wrapperspb.StringValue{Value: "echo:" + req.Value})
+		},
+	})
+	transport := startService(t, server, WithProtocolVersion3())
+	client := connect.NewClient(transport)
+
+	ctx, info := connect.NewClientContext(context.Background())
+	info.RequestHeader().Set("x-request", "client")
+	var res wrapperspb.StringValue
+	if err := client.CallUnary(ctx, testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res); err != nil {
+		t.Fatalf("CallUnary: %v", err)
+	}
+	if got := info.ResponseHeader().Get("x-response"); got != "header" {
+		t.Errorf("response header = %q, want %q", got, "header")
+	}
+	if got := info.ResponseHeader().Get("x-echo"); got != "client" {
+		t.Errorf("echoed header = %q, want %q", got, "client")
+	}
+	if got := info.ResponseTrailer().Get("x-trailer"); got != "done" {
+		t.Errorf("response trailer = %q, want %q", got, "done")
+	}
+}
+
+func TestUnaryV3Compressed(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	options := []Option{WithProtocolVersion3(), WithSendCompression("gzip"), WithCompressMinBytes(1)}
+	transport := startService(t, server, options...)
+	client := connect.NewClient(transport)
+
+	var res wrapperspb.StringValue
+	if err := client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "compress me"}, &res); err != nil {
+		t.Fatalf("CallUnary: %v", err)
+	}
+	if res.Value != "pong:compress me" {
+		t.Fatalf("value = %q", res.Value)
+	}
+}
+
+func TestUnaryV3NoResponders(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	transport, err := NewTransport(conn, WithProtocolVersion3())
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	client := connect.NewClient(transport)
+
+	var res wrapperspb.StringValue
+	err = client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "x"}, &res)
+	natstest.RequireCode(t, err, connect.CodeUnavailable)
+}
+
+func TestUnaryV3ClientCancel(t *testing.T) {
+	t.Parallel()
+	handlerStarted := make(chan struct{})
+	handlerDone := make(chan error, 1)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: testSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, _ connect.ServerStream) error {
+			close(handlerStarted)
+			<-ctx.Done()
+			handlerDone <- ctx.Err()
+			return ctx.Err()
+		},
+	})
+	transport := startService(t, server, WithProtocolVersion3())
+	client := connect.NewClient(transport)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		var res wrapperspb.StringValue
+		errCh <- client.CallUnary(ctx, testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res)
+	}()
+	select {
+	case <-handlerStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not start")
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		natstest.RequireCode(t, err, connect.CodeCanceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("call did not return after cancel")
+	}
+	select {
+	case err := <-handlerDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("handler context error = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler was not canceled")
+	}
+}
+
+// startVersions mounts server with serverOptions and dials it with
+// clientOptions, so the two sides can be configured for different protocol
+// versions.
+func startVersions(
+	t *testing.T,
+	server *connect.Server,
+	serverOptions, clientOptions []Option,
+) *Transport {
+	t.Helper()
+	conn, _ := natstest.RunServer(t)
+	service, err := Mount(conn, server, serverOptions...)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := service.Shutdown(context.Background()); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+	})
+	transport, err := NewTransport(conn, clientOptions...)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	return transport
+}
+
+// TestUnaryV3ServerRejectsVersion2Unary checks the version 3 side of the hard
+// cut: a frame-based unary open is a version 2 call and is not served.
+func TestUnaryV3ServerRejectsVersion2Unary(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	transport := startVersions(t, server, []Option{WithProtocolVersion3()}, nil)
+	client := connect.NewClient(transport)
+
+	var res wrapperspb.StringValue
+	err := client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res)
+	natstest.RequireCode(t, err, connect.CodeUnimplemented)
+}
+
+// TestVersion2ServerRejectsUnaryV3 checks the version 2 side of the hard cut: a
+// single-message request is reported as unimplemented, in a shape the version 3
+// client can still read.
+func TestVersion2ServerRejectsUnaryV3(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	transport := startVersions(t, server, nil, []Option{WithProtocolVersion3()})
+	client := connect.NewClient(transport)
+
+	var res wrapperspb.StringValue
+	err := client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res)
+	natstest.RequireCode(t, err, connect.CodeUnimplemented)
+}
+
+// TestUnaryV3CancelReachesTheReplicaThatHoldsTheCall checks the D′ claim: the
+// request is queue-delivered to one replica, but the cancellation is a plain
+// subscription, so every replica sees it. Only the holder has a route and acts,
+// and the handler that is actually running observes the cancellation.
+func TestUnaryV3CancelReachesTheReplicaThatHoldsTheCall(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	handlerStarted := make(chan struct{}, 1)
+	handlerCanceled := make(chan error, 2)
+	newReplica := func() *connect.Server {
+		server := connect.NewServer()
+		server.Register(connect.Method{
+			Spec: testSpec(),
+			Handler: func(ctx context.Context, _ connect.Spec, _ connect.ServerStream) error {
+				select {
+				case handlerStarted <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				handlerCanceled <- ctx.Err()
+				return ctx.Err()
+			},
+		})
+		return server
+	}
+	for _, server := range []*connect.Server{newReplica(), newReplica()} {
+		service, err := Mount(conn, server, WithProtocolVersion3())
+		if err != nil {
+			t.Fatalf("Mount: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := service.Shutdown(context.Background()); err != nil {
+				t.Errorf("Shutdown: %v", err)
+			}
+		})
+	}
+	transport, err := NewTransport(conn, WithProtocolVersion3())
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	client := connect.NewClient(transport)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		var res wrapperspb.StringValue
+		errCh <- client.CallUnary(ctx, testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res)
+	}()
+	select {
+	case <-handlerStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not start")
+	}
+	cancel()
+	select {
+	case err := <-handlerCanceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("handler context error = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the replica holding the call was not canceled")
+	}
+	select {
+	case err := <-errCh:
+		natstest.RequireCode(t, err, connect.CodeCanceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("call did not return after cancel")
+	}
+}
+
+// TestUnaryV3ReportsMetrics checks that both sides report a version 3 call, so
+// enabling the option does not leave a hole in the Metrics stream lifecycle.
+func TestUnaryV3ReportsMetrics(t *testing.T) {
+	t.Parallel()
+	type event struct {
+		info   StreamMetrics
+		server bool
+	}
+	started := make(chan event, 4)
+	ended := make(chan event, 4)
+	metrics := Metrics{
+		StreamStarted: func(info StreamMetrics) { started <- event{info, info.Server} },
+		StreamEnded:   func(info StreamMetrics, _ *connect.Error) { ended <- event{info, info.Server} },
+	}
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	transport := startService(t, server, WithProtocolVersion3(), WithMetrics(metrics))
+	client := connect.NewClient(transport)
+
+	var res wrapperspb.StringValue
+	if err := client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res); err != nil {
+		t.Fatalf("CallUnary: %v", err)
+	}
+	collect := func(events <-chan event) map[bool]bool {
+		seen := map[bool]bool{}
+		for len(seen) < 2 {
+			select {
+			case ev := <-events:
+				seen[ev.server] = true
+				if ev.info.Procedure != testPingProcedure {
+					t.Errorf("procedure = %q, want %q", ev.info.Procedure, testPingProcedure)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for both sides; saw %v", seen)
+			}
+		}
+		return seen
+	}
+	collect(started)
+	collect(ended)
+}
+
+// TestUnaryV3KeepsStreamingOnVersion2Frames checks that the version 3 option is
+// a unary-only change: server streaming still uses the version 2 frame form.
+func TestUnaryV3KeepsStreamingOnVersion2Frames(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: serverStreamSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			for i := 0; i < 3; i++ {
+				if err := stream.Send(&wrapperspb.StringValue{Value: req.Value}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+	transport := startService(t, server, WithProtocolVersion3())
+	client := connect.NewClient(transport)
+
+	stream, err := client.CallServerStream(
+		context.Background(),
+		serverStreamSpec(),
+		&wrapperspb.StringValue{Value: "frame"},
+	)
+	if err != nil {
+		t.Fatalf("CallServerStream: %v", err)
+	}
+	defer stream.Close()
+	var received int
+	for {
+		var res wrapperspb.StringValue
+		receiveErr := stream.Receive(&res)
+		if errors.Is(receiveErr, io.EOF) {
+			break
+		}
+		if receiveErr != nil {
+			t.Fatalf("Receive: %v", receiveErr)
+		}
+		if res.Value != "frame" {
+			t.Fatalf("value = %q, want %q", res.Value, "frame")
+		}
+		received++
+	}
+	if received != 3 {
+		t.Fatalf("received %d messages, want 3", received)
+	}
+}
