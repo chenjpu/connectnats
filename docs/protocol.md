@@ -731,6 +731,8 @@ server: ← end
 
 **拒绝路径也要校验回复地址**：未知版本、未注册方法、不支持的流型、并发超限这几种拒绝都只发一条状态消息，地址取自请求的 `Reply`。它来自对端，所以发布前必须通过 `validateInbox`（必须以 `<inboxPrefix>.` 开头、无通配符、以 `.resp` 结尾）；非法地址直接丢弃，否则服务端会被当成任意 subject 的发布者（`TestRejectUnaryDropsInvalidReply`）。v2 的 `reject` 一直如此，v3 此前漏掉了这一步。
 
+**取消不绑定调用者身份**：`streamID` 来自请求的 `Reply`，同一账号内能看到该请求的客户端都能拼出 `<prefix>.<service>._cancel.<streamID>`；服务端也不校验取消 subject 里的服务 token，同一连接挂载多个服务时跨服务取消可达。能取消的前提是「能看到请求 + 能写 `_cancel.>`」，不需要猜 token，也不需要知道哪个副本持有调用。因此这一层的边界只能由 NATS 账号与 ACL 提供（调用方只 publish 方法 subject、subscribe 仅限自己的 inbox 时，`Reply` 不可见）。取消在响应发出后失效，暴露窗口等于调用持续时间。对端取消不回响应（正常取消时调用者本地已经结束），所以被冒名取消的一方看到的是：服务端 handler 被中止、指标记为 `Canceled`，自己却仍在等，直到自己的 deadline。细节、实测与一个未实现的将来选项见 `decisions.md`「Q3 补充：取消的可信边界」。
+
 **`_cancel` 是保留 token**：它占据方法名的位置，后接 `streamID`。取消 subject 比同服务的方法 subject 多一个 token，且 `._cancel.>` 至少要求 `_cancel` 后还有一段，因此名字恰好为 `_cancel` 的方法与取消 subject 不会互相投递——这一点由 NATS 的精确匹配加通配语义保证，由 `TestCancelSubjectDoesNotOverlapMethodSubjects` 覆盖（§14 条目 26）。具体约束有三条：
 
 - 方法名以 `_cancel/` 开头（例如 `/svc/_cancel/status`）时，subject 会落进取消子树：每一条取消广播都会同时被当作一次该方法的调用。版本 3 的 `Mount` 直接以 `InvalidArgument` 拒绝这种注册（`TestMountReservesTheCancelSubtree`）；名字恰好是 `_cancel` 的方法仍然合法。版本 2 没有取消订阅，因此不做限制。
