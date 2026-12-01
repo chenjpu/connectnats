@@ -1,5 +1,10 @@
 name: nightly
 
+# Not running yet: the repository has no remote and no workflow has ever
+# executed. The file is kept as the intended configuration after the
+# 2026-12-02 ruling that shelved CI/nightly; enabling it requires a remote and
+# the CONNECTNATS_CLUSTER_* secrets.
+
 on:
   schedule:
     - cron: '17 3 * * *'

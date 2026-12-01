@@ -30,7 +30,7 @@
 - 服务端每个 `Service` 只保留一条 `<inboxPrefix>.<instanceToken>.*.req` 订阅；请按此调整 NATS ACL 与 `max_subscriptions` 预期，订阅足迹不再随并发增长。
 - 默认值：`WithReadMaxBytes` 为 4 MiB；`WithStreamMaxBytes` 默认关闭（`WithWindow(0)` 时必须显式设置）；`WithMaxConcurrentCalls(0)` 表示不限。
 - 新增 `Transport.Close` / `Transport.Shutdown`；不会关闭调用方持有的 `*nats.Conn`。
-- 完整发布门禁与回滚步骤见 [`docs/v0.2-release-checklist.md`](docs/v0.2-release-checklist.md)。
+- 完整发布门禁与回滚步骤见 [`docs/v0.2-release-checklist.md`](docs/v0.2-release-checklist.md)。按 2026-12-02 裁决，CI/nightly 与发版动作搁置，`v0.2.0` 尚未打 tag；route/leaf 拓扑与网络分区未验证。
 
 ## [v0.1.0] - 2026-11-30
 

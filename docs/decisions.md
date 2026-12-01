@@ -788,4 +788,13 @@ go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
 - **不新增**：整机重启、滚动重启重试、版本不一致已有等价证据（`reconnect_test.go`、`shutdown_test.go`、`TestServerRejectsVersionOneOpen`、`TestValidateReadyProtocolVersion`）。
 - **影响**：`docs/v0.2-gap-analysis.md` §9.4、`docs/development-plan.md` 的 V2-P1-4、`docs/design.md` §8.4、`.github/workflows/nightly.yml`。
 
+### V2 发布验证裁决（2026-12-02）
+
+**结论**：CI 与 nightly 的配置/运行任务搁置；`v0.2.0` 的 tag、Release 与「CI 全绿」类门禁一并暂停，直到明确解除。
+
+- **现状**：仓库没有 remote，`ci` 与 `nightly` 从未运行；本机 `-race` 因 zig 链接缺少 `synchronization` 动态库不可用，竞态证据只能由 CI 提供。
+- **保留**：本地门禁（`gofmt`、`go vet`、`go test`、`golangci-lint`）仍是每次提交的准入条件。真实 3 节点集群的 Q5b 验收已手工跑过（2026-12-02：5000 次跨节点 unary、512 并发时订阅足迹为常数），但未纳入自动化。
+- **未覆盖**：`-race`、nightly soak（1 小时）、nightly 集群任务、发布动作。
+- **影响**：`docs/v0.2-release-checklist.md` 第 2、3 节标记搁置；不创建 `v0.2.0` tag，不写发布日期。
+
 

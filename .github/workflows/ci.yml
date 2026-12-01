@@ -1,5 +1,9 @@
 name: ci
 
+# Configured but never executed: the repository has no remote. Under the
+# 2026-12-02 ruling, local gofmt/vet/test/lint are the active gates; this
+# workflow is the intended gate once a remote exists.
+
 on:
   push:
     branches: [main]

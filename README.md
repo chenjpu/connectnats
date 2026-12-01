@@ -5,6 +5,8 @@
 > **状态：v0.2 待发布（协议 v2，与 v0.1 不互通）**
 >
 > 已完成 M0–M8 与 v0.2 收敛：wire 层（帧、header/元数据、subject、end-stream、压缩协商、序号/窗口/credit）、服务端与客户端传输、一元/服务端流/客户端流/双向流、流控与保活、运维与安全（`Shutdown`、`Close`、并发上限、size 与 header 预算、subject 防注入、`ServerInfo`/`ClientInfo`、日志与指标）、客户端响应池与服务端请求池（订阅足迹与并发无关）、与 `connectinprocess` 的契约测试，以及发布基准。发布门禁见 [`docs/v0.2-release-checklist.md`](docs/v0.2-release-checklist.md)。
+>
+> **2026-12-02 裁决**：CI/nightly 与发版动作搁置（仓库无 remote，`-race` 本地不可用）。当前门禁以本地 `gofmt`/`go vet`/`go test`/`golangci-lint` 为准；`v0.2.0` 尚未打 tag。route/leaf 拓扑与网络分区未验证。
 
 ## 为什么
 
