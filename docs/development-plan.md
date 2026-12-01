@@ -447,7 +447,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P9-C | v3 用例：往返、方法错误、元数据与 trailer、压缩、no responders、客户端取消、双副本取消、双向硬切、流式不变、指标配对 | 已完成 |
 | V2-P10-B | 文档收尾：`protocol.md` §13.1（线格式、硬切、`_cancel` 保留语义、取消寻址的三角约束）、§4.1 标注 `cancel` 帧仅属 v2、§14 补 v3 条目；`decisions.md` Q3 补充（帧/subject/扇出不可兼得、`$` 前缀实测） | 已完成 |
 | V2-P10-C | `TestCancelSubjectDoesNotOverlapMethodSubjects` 锁定「名为 `_cancel` 的方法与取消 subject 互不投递」；`protocol.md` §14 补条目 21–28（v3 检查清单）；本节登记 v0.3 任务 | 已完成 |
-| V2-P9-D | 基准提交：v2 对照与 v3（含取消）进 `transport_bench_test.go`，沿用 `CONNECTNATS_BENCH_URL` 门控；数字标注「loopback、单机、非跨机器承诺」 | 待办（需先确认口径：顺序延迟 1.18× 低于 1.6× 门槛，并发吞吐约 2.0× 高于门槛） |
+| V2-P9-D | 基准与结论：`transport_bench_test.go` 新增对称的 v2/v3 基准（进程内一对、外部双连接一对、并行档，后者沿用 `CONNECTNATS_BENCH_URL`/`CONNECTNATS_BENCH_PARALLELISM` 门控）与取消成本基准（`BenchmarkCancelPublish`、`BenchmarkCancelDispatchMiss`）；`decisions.md` 的「Q3 实测结论」记录门槛口径（消息数为主判据、饱和吞吐 ≥1.6×、顺序不回归）与结果（2.50× / 2.0–2.3× / 1.18–1.30×） | 已完成 |
 | V2-P10-D | 把 §13.1 的 subject 约束落到实现层：v3 的 `Mount` 拒绝 `_cancel/<子路径>` 形态（`reservedCancelMethod`），v2 不受影响；`_cancel` 本身仍合法。proto 层挡不住（`protoc` 接受首下划线标识符，`buf lint` 只是 lint），故校验放在 `Mount` | 已完成 |
 
 `v0.2.0` tag 与 Release 仍整体暂缓，依赖 CI 与集群验收；版本 3 在 v1.0.0 前不进入正式版本号。
