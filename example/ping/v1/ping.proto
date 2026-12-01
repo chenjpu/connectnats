@@ -1,0 +1,68 @@
+// Copyright 2026 The Connect Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+// The example package mirrors connect-go's internal example so the two can be
+// compared side by side: one unary, one client-streaming, one
+// server-streaming, and one bidirectional RPC.
+package connectnats.example.ping.v1;
+
+option go_package = "connectrpc.com/connectnats/example/ping/v1;pingv1";
+
+message PingRequest {
+  int64 number = 1;
+  string text = 2;
+}
+
+message PingResponse {
+  int64 number = 1;
+  string text = 2;
+}
+
+message SumRequest {
+  int64 number = 1;
+}
+
+message SumResponse {
+  int64 sum = 1;
+}
+
+message CountUpRequest {
+  int64 number = 1;
+}
+
+message CountUpResponse {
+  int64 number = 1;
+}
+
+message CumSumRequest {
+  int64 number = 1;
+}
+
+message CumSumResponse {
+  int64 sum = 1;
+}
+
+// PingService exercises every RPC shape the transport supports.
+service PingService {
+  // Ping echoes its request.
+  rpc Ping(PingRequest) returns (PingResponse) {}
+  // Sum adds the numbers sent on the stream and returns the total.
+  rpc Sum(stream SumRequest) returns (SumResponse) {}
+  // CountUp streams the numbers from 1 to the requested number.
+  rpc CountUp(CountUpRequest) returns (stream CountUpResponse) {}
+  // CumSum streams the running total of the numbers sent on the stream.
+  rpc CumSum(stream CumSumRequest) returns (stream CumSumResponse) {}
+}
