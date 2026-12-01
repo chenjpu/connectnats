@@ -460,3 +460,4 @@ go test -run Example ./...        # 文档示例可编译
 |---|---|---|
 | V2-P11-A | `Shutdown` 与排空纳入 v3 一元调用：为每个在途调用发布 `Unavailable` 作为唯一响应、取消 handler ctx、等 handler 退出后才返回；登记与 `closed` 同锁，避免排空开始后仍启动 handler | 已完成 |
 | V2-P11-B | 服务名嵌套时 v3 只让属主订阅应答：`Mount` 建 `subject → 属主服务名` 表，非属主在解码前丢弃；修正同一请求被执行两次（v2 由 `errServiceMismatch` 保证） | 已完成 |
+| V2-P11-C | v3 的拒绝状态发布前校验回复地址（`validateInbox`），非法地址丢弃并记 `msgDroppedStatus`；与 v2 的 `reject` 对齐，避免服务端向任意 subject 发布 | 已完成 |

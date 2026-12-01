@@ -612,3 +612,61 @@ func TestUnaryV3NestedServiceNamesExecuteOnce(t *testing.T) {
 		t.Fatalf("outer handler ran %d times for its own call, want 1", got)
 	}
 }
+
+// TestRejectUnaryDropsInvalidReply pins the trust boundary on the status reply:
+// a version 3 request for an unknown procedure must not turn the server into a
+// publisher into an arbitrary subject chosen by the peer. A well-formed client
+// inbox still receives the status, so the drop does not hide real errors.
+func TestRejectUnaryDropsInvalidReply(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, ""))
+	service, err := Mount(conn, server, WithProtocolVersion3())
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := service.Shutdown(context.Background()); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+	})
+
+	bystander, err := conn.SubscribeSync("bystander.subject")
+	if err != nil {
+		t.Fatalf("subscribe bystander: %v", err)
+	}
+	t.Cleanup(func() { _ = bystander.Unsubscribe() })
+	validReply := defaultInboxPrefix + ".abc.def." + inboxResponseSuffix
+	status, err := conn.SubscribeSync(validReply)
+	if err != nil {
+		t.Fatalf("subscribe status inbox: %v", err)
+	}
+	t.Cleanup(func() { _ = status.Unsubscribe() })
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	header := nats.Header{headerProtocolVersion: {"3"}} // protocolVersion3
+	const missing = testSubjectPrefix + ".acme.ping.v1.PingService.Missing"
+	for _, reply := range []string{"bystander.subject", validReply} {
+		msg := &nats.Msg{Subject: missing, Reply: reply, Header: header}
+		if err := conn.PublishMsg(msg); err != nil {
+			t.Fatalf("publish reply %q: %v", reply, err)
+		}
+	}
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	if msg, err := bystander.NextMsg(250 * time.Millisecond); err == nil {
+		t.Fatalf("server published to an unvalidated reply subject %q", msg.Subject)
+	}
+	msg, err := status.NextMsg(2 * time.Second)
+	if err != nil {
+		t.Fatalf("status not delivered to a valid inbox: %v", err)
+	}
+	if got := msg.Header.Get(headerErrorCode); got != connect.CodeUnimplemented.String() {
+		t.Fatalf("error code = %q, want %q", got, connect.CodeUnimplemented)
+	}
+}

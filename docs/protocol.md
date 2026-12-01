@@ -729,6 +729,8 @@ server: ← end
 
 **服务名嵌套时只有一个属主**：服务名允许含点，`acme.ping` 与 `acme.ping.v1.PingService` 可以同时挂载，此时对后者的调用也会命中前者的订阅。v2 用 `open` 的 `Connect-Procedure` 判定，非属主静默丢弃；v3 请求没有 procedure 头，因此 `Mount` 建立 `subject → 属主服务名` 的表，非属主订阅在解码前就丢弃（`TestUnaryV3NestedServiceNamesExecuteOnce`）。少了这条判断，同一个请求会被两条订阅各执行一次 handler，客户端只看到其中一条响应，副作用却发生了两遍。
 
+**拒绝路径也要校验回复地址**：未知版本、未注册方法、不支持的流型、并发超限这几种拒绝都只发一条状态消息，地址取自请求的 `Reply`。它来自对端，所以发布前必须通过 `validateInbox`（必须以 `<inboxPrefix>.` 开头、无通配符、以 `.resp` 结尾）；非法地址直接丢弃，否则服务端会被当成任意 subject 的发布者（`TestRejectUnaryDropsInvalidReply`）。v2 的 `reject` 一直如此，v3 此前漏掉了这一步。
+
 **`_cancel` 是保留 token**：它占据方法名的位置，后接 `streamID`。取消 subject 比同服务的方法 subject 多一个 token，且 `._cancel.>` 至少要求 `_cancel` 后还有一段，因此名字恰好为 `_cancel` 的方法与取消 subject 不会互相投递——这一点由 NATS 的精确匹配加通配语义保证，由 `TestCancelSubjectDoesNotOverlapMethodSubjects` 覆盖（§14 条目 26）。具体约束有三条：
 
 - 方法名以 `_cancel/` 开头（例如 `/svc/_cancel/status`）时，subject 会落进取消子树：每一条取消广播都会同时被当作一次该方法的调用。版本 3 的 `Mount` 直接以 `InvalidArgument` 拒绝这种注册（`TestMountReservesTheCancelSubtree`）；名字恰好是 `_cancel` 的方法仍然合法。版本 2 没有取消订阅，因此不做限制。
@@ -798,3 +800,4 @@ v2 的取消是帧（`Connect-Frame: cancel` 发到该调用的 `reqInbox`），
 | 28 | 开启 v3 后流式调用仍走版本 2 帧 | `TestUnaryV3KeepsStreamingOnVersion2Frames` |
 | 29 | v3 调用被 `Shutdown` 终止：客户端收到 `Unavailable` 作为唯一响应，`Shutdown` 等 handler 退出后才返回 | `TestShutdownAbortsUnaryV3Calls` |
 | 30 | 服务名嵌套时只有属主订阅应答，非属主在解码前丢弃，同一请求不会执行两次 | `TestUnaryV3NestedServiceNamesExecuteOnce` |
+| 31 | v3 的拒绝状态只发往通过 `validateInbox` 的回复地址；非法地址丢弃，服务端不会向任意 subject 发布 | `TestRejectUnaryDropsInvalidReply` |

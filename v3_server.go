@@ -518,8 +518,16 @@ func (s *Service) dispatchUnaryV3(service string, msg *nats.Msg) {
 }
 
 // rejectUnary answers a rejected version 3 request with a status response: one
-// message, no body.
+// message, no body. The reply subject came from the peer, so it is validated
+// before it is used as a publish target; an invalid one is dropped, exactly as
+// the version 2 reject path does.
 func (s *Service) rejectUnary(reply string, err error) {
+	if invalid := validateInbox(s.opts.inboxPrefix, reply, serverToClient); invalid != nil {
+		if s.opts.logger != nil {
+			s.opts.logger.Warn(msgDroppedStatus, "subject", reply, "error", invalid.Error())
+		}
+		return
+	}
 	final := connectErrorOf(err)
 	header := map[string][]string{}
 	setHeader(header, headerErrorCode, final.Code().String())

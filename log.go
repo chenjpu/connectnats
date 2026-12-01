@@ -22,6 +22,7 @@ const (
 	msgProtocolError = "connectnats: protocol error"
 	msgHandlerPanic  = "connectnats: panic in handler"
 	msgDroppedEnd    = "connectnats: dropping end frame for an invalid reply inbox"
+	msgDroppedStatus = "connectnats: dropping status for an invalid reply inbox"
 )
 
 // logProtocolError records a frame-level protocol violation. The record always
