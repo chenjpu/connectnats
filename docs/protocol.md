@@ -660,6 +660,7 @@ server: ← end
 | 缺 `Connect-Frame` | 双方 | `Internal`（NATS 状态消息除外，见 §3.1） |
 | NATS 状态消息 `Status: 503` | 客户端 | `Unavailable` |
 | NATS 状态消息，其他 `Status` | 客户端 | `Unavailable`，记录 `Status`/`Description` |
+| 对端在本端 keepalive 超时内没有任何帧 | 双方 | 客户端 `Unavailable`；服务端取消 handler ctx 且不发 `end`（§9） |
 | `ready` 之前收到 `end` | 客户端 | 接受（提前终止），按 payload 的 `error` 终止 |
 | `ready` 重复出现 | 客户端 | `Internal` |
 | `ready` 缺 `Connect-Protocol-Version` | 客户端 | 接受（v2 起该 header 在 `ready` 上可选，见 §13） |
