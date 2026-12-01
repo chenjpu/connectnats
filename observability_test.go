@@ -27,7 +27,7 @@ import (
 )
 
 // TestServerInfoFields checks that every documented ServerInfo field carries
-// the value the open frame supplied, and that the client-side lookup does not
+// the value the request supplied, and that the client-side lookup does not
 // answer from a server context.
 func TestServerInfoFields(t *testing.T) {
 	t.Parallel()
@@ -52,38 +52,31 @@ func TestServerInfoFields(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: "ok"})
 		},
 	})
-	service, err := legacyMount(conn, server)
+	service, err := Mount(conn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
-	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
-	call.expect(frameReady)
-	call.expect(frameMsg)
-	if endErr, _ := call.expectEnd(); endErr != nil {
-		t.Fatalf("end error = %v, want a clean end", endErr)
-	}
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hi", nil)
+	call.expectSuccess()
 
 	info := <-captured
 	if info.Subject != testOpenSubject {
 		t.Errorf("Subject = %q, want %q", info.Subject, testOpenSubject)
 	}
-	if info.RequestSubject != call.reqInbox {
-		t.Errorf("RequestSubject = %q, want %q", info.RequestSubject, call.reqInbox)
+	if info.RequestSubject != "" {
+		t.Errorf("RequestSubject = %q, want empty for a single-message unary call", info.RequestSubject)
 	}
 	if info.ResponseSubject != call.respInbox {
 		t.Errorf("ResponseSubject = %q, want %q", info.ResponseSubject, call.respInbox)
 	}
-	if info.StreamID != "raw" {
-		t.Errorf("StreamID = %q, want raw", info.StreamID)
+	if info.StreamID != call.streamID {
+		t.Errorf("StreamID = %q, want %q", info.StreamID, call.streamID)
 	}
 	if want := queueGroupFor(defaultQueueGroup, testService); info.QueueGroup != want {
 		t.Errorf("QueueGroup = %q, want %q", info.QueueGroup, want)
-	}
-	if err := validateInbox(defaultInboxPrefix, info.RequestSubject, clientToServer); err != nil {
-		t.Errorf("RequestSubject is not a valid request inbox: %v", err)
 	}
 	if err := validateInbox(defaultInboxPrefix, info.ResponseSubject, serverToClient); err != nil {
 		t.Errorf("ResponseSubject is not a valid response inbox: %v", err)

@@ -21,28 +21,33 @@ import (
 )
 
 // ServerInfo is the transport-specific information attached to a server-side
-// connect.CallInfo.TransportInfo. It is a snapshot of what the open frame
-// carried: the service fixes it before the handler runs, and it never changes
-// afterwards, so handlers may read it without synchronization.
+// connect.CallInfo.TransportInfo. It is a snapshot of the request: the service
+// fixes it before the handler runs, and it never changes afterwards, so
+// handlers may read it without synchronization.
+//
+// The transport fills it from whichever wire form carried the call: the single
+// message used by unary RPCs, or the open frame used by streaming RPCs.
 //
 // NATS does not expose the publisher's address or identity, so there is no
-// peer address here; Connect-Stream is the handle that correlates logs across
+// peer address here; the stream ID is the handle that correlates logs across
 // both sides (protocol.md §3).
 type ServerInfo struct {
-	// Subject is the open subject the call arrived on, such as
+	// Subject is the method subject the call arrived on, such as
 	// "connect.rpc.acme.ping.v1.PingService.Ping".
 	Subject string
-	// RequestSubject is the server-assigned inbox the client publishes later
-	// request frames on, sent back in the ready frame
-	// (Connect-Request-Subject). The service routes it through its
-	// per-instance inbox pool instead of subscribing per call.
+	// RequestSubject is the server-assigned inbox that a streaming client
+	// publishes later request frames on, sent back in the ready frame
+	// (Connect-Request-Subject). It is empty for a single-message unary call,
+	// which carries its only request in the initial message.
 	RequestSubject string
 	// ResponseSubject is the inbox the service publishes responses on, taken
-	// from the open message's reply subject.
+	// from the request's reply subject.
 	ResponseSubject string
-	// StreamID is the Connect-Stream token supplied by the client. It is
-	// advisory: the transport does not trust it for routing, but it is the
-	// natural correlation key for server logs and traces.
+	// StreamID identifies the call. A streaming client supplies it in
+	// Connect-Stream; for a single-message unary call it is derived from the
+	// response inbox. It is advisory: the transport does not trust it for
+	// routing, but it is the natural correlation key for server logs and
+	// traces.
 	StreamID string
 	// QueueGroup is the queue group the mounted service uses for this call,
 	// or empty when the service does not load-balance.
@@ -51,14 +56,16 @@ type ServerInfo struct {
 
 // ClientInfo is the transport-specific information attached to a client-side
 // connect.CallInfo.TransportInfo. The transport fills it when it opens the
-// stream, before the first frame is published, and it never changes afterwards.
+// stream, before the first request is published, and it never changes
+// afterwards.
 type ClientInfo struct {
-	// StreamID is the Connect-Stream token this transport generated for the
-	// call. It is shared with the server through the open frame.
+	// StreamID is the token this transport generated for the call. A streaming
+	// client shares it with the server in the open frame; a single-message
+	// unary client encodes it in the response inbox.
 	StreamID string
-	// RequestSubject is the inbox the client publishes request frames on.
-	// The server assigns it and returns it in the ready frame, so this field
-	// stays empty until ready arrives.
+	// RequestSubject is the subject the client publishes requests on. A
+	// single-message unary call publishes to the method subject; a streaming
+	// call publishes to the server-assigned inbox returned in ready.
 	RequestSubject string
 	// ResponseSubject is the inbox the client subscribes to for responses.
 	ResponseSubject string

@@ -24,16 +24,16 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-// TestServerIgnoresInjectedRequestInbox is M7-T5 under version 2: the request
-// inbox is server-owned, so a hostile Connect-Request-Subject must have no
-// effect at all. The call completes normally on the subject from ready, and the
-// server never subscribes to the injected one.
+// TestServerIgnoresInjectedRequestInbox checks that a hostile
+// Connect-Request-Subject has no effect: a single-message unary call carries its
+// only request in the initial publish, so the header is ignored, the call
+// completes normally, and the server never subscribes to the injected subject.
 func TestServerIgnoresInjectedRequestInbox(t *testing.T) {
 	t.Parallel()
 	serverConn, srv := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := legacyMount(serverConn, server)
+	service, err := Mount(serverConn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -64,23 +64,11 @@ func TestServerIgnoresInjectedRequestInbox(t *testing.T) {
 		{"trailing dot", "_INBOX.nuid.raw.req."},
 	}
 	for _, testCase := range cases {
-		call := newRawCall(t, clientConn, testPingProcedure, "unary")
-		headers := call.openHeaders(true)
-		setHeader(headers, headerRequestSubject, testCase.inbox)
-		call.openOn(
-			call.subject,
-			call.respInbox,
-			headers,
-			marshalString(t, &wrapperspb.StringValue{Value: "hi"}),
-		)
-		ready := call.expect(frameReady)
-		if got := headerValue(ready, headerRequestSubject); got == testCase.inbox || got == "" {
-			t.Fatalf("%s: ready request subject = %q, want a server-assigned subject", testCase.name, got)
-		}
-		call.expect(frameMsg)
-		if endErr, _ := call.expectEnd(); endErr != nil {
-			t.Fatalf("%s: call failed: %v", testCase.name, endErr)
-		}
+		call := newRawUnaryCall(t, clientConn, testPingProcedure)
+		call.sendString("hi", func(h nats.Header) {
+			setHeader(h, headerRequestSubject, testCase.inbox)
+		})
+		call.expectSuccess()
 		if got := serverConn.NumSubscriptions(); got != baseline {
 			t.Fatalf(
 				"%s: subscriptions = %d, want %d: a call must not add a subscription",
@@ -100,7 +88,7 @@ func TestServerInjectedReplyInboxIsSilent(t *testing.T) {
 	serverConn, srv := natstest.RunServer(t)
 	server := connect.NewServer()
 	server.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := legacyMount(serverConn, server)
+	service, err := Mount(serverConn, server)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -113,19 +101,18 @@ func TestServerInjectedReplyInboxIsSilent(t *testing.T) {
 	t.Cleanup(clientConn.Close)
 
 	baseline := serverConn.NumSubscriptions()
-	call := newRawCall(t, clientConn, testPingProcedure, "unary")
-	headers := call.openHeaders(true)
+	call := newRawUnaryCall(t, clientConn, testPingProcedure)
 	// A reply in the system account would let the server publish into it.
-	call.openOn(
+	call.publish(
 		call.subject,
 		"$SYS.>",
-		headers,
+		call.headers(),
 		marshalString(t, &wrapperspb.StringValue{Value: "hi"}),
 	)
 	call.expectSilence()
 	if got := serverConn.NumSubscriptions(); got != baseline {
 		t.Fatalf(
-			"subscriptions = %d, want %d: a rejected open must not start a stream",
+			"subscriptions = %d, want %d: a rejected request must not start a call",
 			got,
 			baseline,
 		)

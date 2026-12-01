@@ -262,39 +262,40 @@ func TestServicePoolClosureEndsCalls(t *testing.T) {
 	}
 }
 
-// TestServerRejectsVersionOneOpen pins the hard cut Q5b made: version 2 is not
-// compatible with version 1 clients, and the server says so instead of
-// half-serving a call whose follow-up subject it cannot know.
-func TestServerRejectsVersionOneOpen(t *testing.T) {
+// TestServerRejectsUnsupportedStreamVersion checks the frame path's version
+// gate: a streaming open naming a version this server does not speak is
+// rejected before any call state exists.
+func TestServerRejectsUnsupportedStreamVersion(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
 	rpc := connect.NewServer()
-	rpc.Register(echoMethod(testPingProcedure, "pong:"))
-	service, err := legacyMount(conn, rpc)
+	rpc.Register(echoMethod(testPingProcedure, "pong:"), connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			return stream.Send(&wrapperspb.StringValue{Value: "unreachable"})
+		},
+	})
+	service, err := Mount(conn, rpc)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	call := newRawCall(t, conn, testPingProcedure, "unary")
+	call := newRawCall(t, conn, testBidiProcedure, "bidi")
 	// Count after the test's own response subscription, so only the server's
 	// subscriptions differ.
 	baseline := conn.NumSubscriptions()
-	headers := call.openHeaders(true)
-	setHeaderInt(headers, headerProtocolVersion, 1)
-	// A version 1 open carried its own request inbox; dropping it proves the
-	// version check happens before any version 2 requirement.
-	delete(headers, headerRequestSubject)
-	call.openOn(
-		call.subject,
-		call.respInbox,
-		headers,
-		marshalString(t, &wrapperspb.StringValue{Value: "hi"}),
-	)
+	headers := call.openHeaders(false)
+	setHeaderInt(headers, headerProtocolVersion, 99)
+	call.openOn(call.subject, call.respInbox, headers, nil)
 	endErr, _ := call.expectEnd()
 	natstest.RequireCode(t, endErr, connect.CodeUnimplemented)
-	if !strings.Contains(endErr.Message(), "version 2") {
-		t.Errorf("end message = %q, want it to name version 2", endErr.Message())
+	if !strings.Contains(endErr.Message(), "version") {
+		t.Errorf("end message = %q, want it to mention the version", endErr.Message())
 	}
 	if got := conn.NumSubscriptions(); got != baseline {
 		t.Fatalf("subscriptions = %d after the rejection, want %d", got, baseline)
