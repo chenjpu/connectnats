@@ -113,6 +113,8 @@ connectnats-go/
 ├── keepalive_integration_test.go # 双侧保活超时
 ├── deadline_test.go    # deadline 发 end 与 Close/取消传播
 ├── reconnect_test.go   # NATS 重启后流以 Unavailable 终止
+├── fault_test.go       # ready 前服务端消失、业务提交后实例失联
+├── soak_test.go        # 夜间长稳（CONNECTNATS_SOAK_DURATION 开启）
 ├── shutdown_test.go    # Shutdown 排空：等在途 handler、并发调用、滚动重启重试
 ├── size_test.go        # WithReadMaxBytes/WithSendMaxBytes、header 预算与 max_payload 预检
 ├── security_test.go    # subject 注入防护：通配符 / 系统 subject / 错误前缀不建订阅

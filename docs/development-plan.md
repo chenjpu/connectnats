@@ -423,7 +423,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P1-2 | 客户端 inbox 多路复用：池订阅 + token demux + 每流有界队列（评审编号 V2-P6） | 已完成 |
 | V2-P1-2b | 服务端请求 inbox 池化：实例级通配 + 服务端 `routeToken`；协议升至 v2 硬切（评审编号 Q5b，ADR-029） | 已完成 |
 | V2-P1-3 | 指标补齐（pending、open latency、dropped、protocol errors） | 已完成 |
-| V2-P1-4 | 故障注入（分区/leaf/滚动升级）与夜间长稳 | 待开始 |
+| V2-P1-4 | 故障注入：`ready` 前服务端退出、业务提交后实例失联（`fault_test.go`）；夜间 1h 长稳（`soak_test.go` + `nightly.yml` 的 soak job）；hub/leaf 拓扑按 2026-12-02 裁决搁置 | 已完成 |
 | V2-P1-5 | 版本策略：v1.0.0 前不承诺跨版本兼容（不维护双版本、不做能力协商与兼容矩阵）；非 v2 的 `open` 以 `Unimplemented` 拒绝；新旧互通测试不做 | 已完成 |
 | V2-EX-1 | 可运行示例（参考 connect-go 的 `internal/example`）：`.proto` + 生成代码 + `server`/`client` 命令 + 进程内 NATS 测试 | 已完成 |
 

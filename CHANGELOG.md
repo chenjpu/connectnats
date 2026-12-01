@@ -21,6 +21,7 @@
 - 指标补齐到十项（活跃流与流时长由 Started/Ended 推导）：新增 `StreamMetrics.StartedAt`/`Duration`/`OpenLatency`/`SendWait` 时序字段与 `Metrics.StreamReady` 回调；新增 `DroppedMessages`（本流队列溢出）、`ProtocolErrors`（本地帧/header/状态违规，`DataLoss` 与业务错误不计）、`ReconnectFailure`（结束时连接仍在重连的 `Unavailable` 调用）与 `Subscriptions`。
 - `Transport.SubscriptionCount()` 与 `Service.SubscriptionCount()`：报告本侧订阅足迹（Transport 恒为 1；Service 为服务数 + 1），与并发无关，`Close`/`Shutdown` 后为 0。
 - **可运行示例 `example/`**：参考 connect-go 的 `internal/example`，提供 `PingService` 的 `.proto`、生成代码、`server` 与 `client` 两个命令，覆盖一元、客户端流、服务端流与双向流；`go test ./example/...` 用进程内 NATS 跑通全部四种 RPC，不依赖外部进程。示例与库在同一 module 内，因此常规构建与测试门禁会持续覆盖它。
+- **故障注入与夜间长稳**：`fault_test.go` 覆盖「服务端在 `ready` 前消失」与「业务提交后实例失联」，两者都只能以 `Unavailable` 结束；`soak_test.go` 由 `CONNECTNATS_SOAK_DURATION` 开启，`nightly.yml` 新增独立 soak job（默认 1 小时、带 `-race`），非预期终止码即失败。route/leaf 拓扑测试暂缓（2026-12-02 裁决，环境不具备）。
 
 ### 升级说明（v0.1 → v0.2，破坏性）
 

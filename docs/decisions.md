@@ -779,3 +779,13 @@ go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
 - **2026-12-02，Q8-A/E/F/G**：当前无生产使用，v0.1 与 v0.2 之间不存在互通问题；发布 v1.0.0 之前不考虑兼容性。据此：A 不做互通测试；E/F 不做兼容矩阵、不新建文件；G 复用 CHANGELOG 的升级说明。版本号只用于快速失败：非 `2` 的 `open` → `Unimplemented`（已有测试）。影响：`docs/protocol.md` §13 增加版本策略一段，`CHANGELOG.md` 升级说明补一句，`docs/development-plan.md` 的 V2-P1-5 收敛为「版本策略说明」。
 - **2026-12-02，Q8-B/C/D**：B 按 (a) 保持 `Internal`，补 `protocol.md` §12.5 两行与 `TestValidateReadyProtocolVersion`（`2` 与缺失接受；`3`/`1`/不可解析 → `Internal`）；C 维持 `ready` 的版本 header 可选，理由写进 §13；D 按 (b) 不补未知 header 测试。三项均不改线协议行为。
 
+### V2-P1-4 范围裁决（2026-12-02）
+
+**结论**：本轮只做单节点可复现的故障注入与夜间长稳；hub/leaf 拓扑测试搁置，等具备独立环境后再补。
+
+- **纳入**：服务端在 `ready` 前消失（客户端只能靠保活超时得到 `Unavailable`）、业务提交后实例失联（调用方只见 `Unavailable`）、`CONNECTNATS_SOAK_DURATION` 控制的 1 小时夜间长稳。
+- **搁置**：route/leaf 断开、网络延迟/分区的拓扑复现。理由：当前没有可用的外部 hub/leaf 环境。进程内拓扑的可行性已用一次性探针验证（route/leaf 均能在 0.3s 内建链并跨节点投递），但不纳入本轮验收。
+- **不新增**：整机重启、滚动重启重试、版本不一致已有等价证据（`reconnect_test.go`、`shutdown_test.go`、`TestServerRejectsVersionOneOpen`、`TestValidateReadyProtocolVersion`）。
+- **影响**：`docs/v0.2-gap-analysis.md` §9.4、`docs/development-plan.md` 的 V2-P1-4、`docs/design.md` §8.4、`.github/workflows/nightly.yml`。
+
+

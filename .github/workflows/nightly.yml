@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      soak_duration:
+        description: 'Soak duration as a Go duration (hosted runners cap a job at 6h)'
+        required: false
+        default: '1h'
 
 permissions:
   contents: read
@@ -34,3 +39,25 @@ jobs:
           CONNECTNATS_CLUSTER_URL: ${{ secrets.CONNECTNATS_CLUSTER_URL }}
           CONNECTNATS_CLUSTER_USER: ${{ secrets.CONNECTNATS_CLUSTER_USER }}
           CONNECTNATS_CLUSTER_PASS: ${{ secrets.CONNECTNATS_CLUSTER_PASS }}
+
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # In-process NATS, all four RPC shapes, plus transport churn. The test
+      # fails on any DataLoss/Internal/Unavailable terminal code, so this is a
+      # regression gate, not a load report. Race detection is affordable here
+      # because the run is bounded by wall-clock time.
+      #
+      # A 24h pass is a manual run on a long-lived machine:
+      #   CONNECTNATS_SOAK_DURATION=24h go test -race -run '^TestSoak$' -timeout=25h .
+      - name: Soak
+        run: go test -race -count=1 -run '^TestSoak$' -timeout=75m .
+        env:
+          CONNECTNATS_SOAK_DURATION: ${{ inputs.soak_duration || '1h' }}
+
