@@ -23,6 +23,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connectnats/internal/natstest"
+	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -389,4 +390,66 @@ func TestUnaryV3KeepsStreamingOnVersion2Frames(t *testing.T) {
 	if received != 3 {
 		t.Fatalf("received %d messages, want 3", received)
 	}
+}
+
+// TestCancelSubjectDoesNotOverlapMethodSubjects pins the two subject shapes that
+// protocol.md 13.1 documents: a method named "_cancel" is not delivered to the
+// per-service cancellation wildcard, and an exact subscription on that method
+// subject never sees a cancellation. Both follow from NATS matching semantics,
+// but the transport relies on them, so a regression here would silently route
+// cancellations into a procedure.
+func TestCancelSubjectDoesNotOverlapMethodSubjects(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	const service = "acme.ping.v1.PingService"
+	methodSubject, err := subjectForProcedure(testSubjectPrefix, "/"+service+"/_cancel")
+	if err != nil {
+		t.Fatalf("subjectForProcedure: %v", err)
+	}
+	if want := testSubjectPrefix + "." + service + "." + cancelToken; methodSubject != want {
+		t.Fatalf("method subject = %q, want %q", methodSubject, want)
+	}
+	exact, err := conn.SubscribeSync(methodSubject)
+	if err != nil {
+		t.Fatalf("subscribe %q: %v", methodSubject, err)
+	}
+	t.Cleanup(func() { _ = exact.Unsubscribe() })
+	wildcard, err := conn.SubscribeSync(cancelServiceSubject(testSubjectPrefix, service))
+	if err != nil {
+		t.Fatalf("subscribe cancel wildcard: %v", err)
+	}
+	t.Cleanup(func() { _ = wildcard.Unsubscribe() })
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	publish := func(subject string) {
+		t.Helper()
+		if err := conn.Publish(subject, []byte("x")); err != nil {
+			t.Fatalf("publish %q: %v", subject, err)
+		}
+		if err := conn.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+	}
+	expect := func(sub *nats.Subscription, label string) {
+		t.Helper()
+		if _, err := sub.NextMsg(2 * time.Second); err != nil {
+			t.Fatalf("%s: expected a delivery: %v", label, err)
+		}
+	}
+	expectNone := func(sub *nats.Subscription, label string) {
+		t.Helper()
+		if msg, err := sub.NextMsg(250 * time.Millisecond); err == nil {
+			t.Fatalf("%s: unexpected delivery to %q", label, msg.Subject)
+		}
+	}
+
+	publish(methodSubject)
+	expect(exact, "method subject")
+	expectNone(wildcard, "cancel wildcard")
+
+	publish(cancelCallSubject(testSubjectPrefix, service, "abc123"))
+	expect(wildcard, "cancel subject")
+	expectNone(exact, "method subject")
 }

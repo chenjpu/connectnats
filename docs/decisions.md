@@ -871,7 +871,7 @@ v2 的取消是帧（`Connect-Frame: cancel` 发到该调用的 `reqInbox`），
 - JetStream 接受 `$connect.rpc.>` 与 `connect.rpc.$cancel.>` 作为 stream subject；拒绝 `$SYS.>` / `$JS.>`（`overlap with system api`）。也就是说 `$` 既不自动隔离也不自动被拒，只是把自有命名空间放进服务器的保留区，而那块区域会随服务器特性扩张（`$SYS`、`$JS`、`$KV`、`$OBJ`）。
 - 因此保留 token 沿用 NATS 对客户端保留空间的既有惯例（`_INBOX`），即 `_cancel`。
 
-**已实测的结构事实（in-process，临时探针，未入库）**：精确订阅 `…_cancel` 与通配 `…_cancel.>` 互不投递；方法名恰好为 `_cancel` 的方法与取消 subject 不会互相投递。因此「需要更硬的保留标记以防撞车」这一理由不成立，选择只关乎可读性。P10 可把这两条断言补成常驻测试。
+**已实测的结构事实（in-process）**：精确订阅 `…_cancel` 与通配 `…_cancel.>` 互不投递；方法名恰好为 `_cancel` 的方法与取消 subject 不会互相投递。因此「需要更硬的保留标记以防撞车」这一理由不成立，选择只关乎可读性。常驻测试见 `TestCancelSubjectDoesNotOverlapMethodSubjects`。
 
 ### V2-P1-5 兼容矩阵：待裁决项（2026-12-02）
 

@@ -433,3 +433,21 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P1-7b | 记录外部档实测：顺序/并发两组数据、HTTP 与两消息地板对比、Q3/Q4 的量级边界（`decisions.md` 的「Q3/Q4 前置实测」一节）；结论是 v3 相对 HTTP 只追平，收益来自去掉 `ready` 屏障 | 已完成 |
 
 门禁：每个任务单独提交、diff ≤ 600 行、提交标题含任务 ID；协议/流控/生命周期改动先补测试；性能相关改动必须附前后基准。
+
+## 19. v0.3 迭代（Unary v3）
+
+范围与裁决见 `decisions.md` 的 Q4（协议版本 3 硬切）与 Q3（取消按 D′ 推进）两节；线格式见 `protocol.md` §13.1。本节只登记任务 ID 与状态。
+
+| 任务 ID | 内容 | 状态 |
+|---|---|---|
+| V2-P10-A | 协议版本 3 是硬切：不互通、不双解析、不做能力协商；回滚靠版本控制整体回退（`3d57692`） | 已完成 |
+| V2-P9-D1 | 记录取消路径的放大维度（`_cancel.>` 普通订阅导致 N 倍投递，ACL 挡不住，缓解条件是 O(1) 无分配 handler） | 已完成 |
+| V2-P9-A | v3 单消息一元客户端：`v3.go` 线格式常量 + `v3_client.go`；`clientCall` 接口让池化 demux 同时接纳帧式流与单消息调用 | 已完成 |
+| V2-P9-B | v3 单消息一元服务端：`v3_server.go`、结构判别与双向硬切、每服务 `_cancel.>` 常数订阅、双侧 Metrics | 已完成 |
+| V2-P9-C | v3 用例：往返、方法错误、元数据与 trailer、压缩、no responders、客户端取消、双副本取消、双向硬切、流式不变、指标配对 | 已完成 |
+| V2-P10-B | 文档收尾：`protocol.md` §13.1（线格式、硬切、`_cancel` 保留语义、取消寻址的三角约束）、§4.1 标注 `cancel` 帧仅属 v2、§14 补 v3 条目；`decisions.md` Q3 补充（帧/subject/扇出不可兼得、`$` 前缀实测） | 已完成 |
+| V2-P10-C | `TestCancelSubjectDoesNotOverlapMethodSubjects` 锁定「名为 `_cancel` 的方法与取消 subject 互不投递」；`protocol.md` §14 补条目 21–28（v3 检查清单）；本节登记 v0.3 任务 | 已完成 |
+| V2-P9-D | 基准提交：v2 对照与 v3（含取消）进 `transport_bench_test.go`，沿用 `CONNECTNATS_BENCH_URL` 门控；数字标注「loopback、单机、非跨机器承诺」 | 待办（需先确认口径：顺序延迟 1.18× 低于 1.6× 门槛，并发吞吐约 2.0× 高于门槛） |
+| V2-P10-D | 把 §13.1 的 subject 约束落到实现层：`Mount` 拒绝首段为 `_cancel` 的方法名，或明确记录为不检查的保留词 | 待办（当前只测不拦） |
+
+`v0.2.0` tag 与 Release 仍整体暂缓，依赖 CI 与集群验收；版本 3 在 v1.0.0 前不进入正式版本号。

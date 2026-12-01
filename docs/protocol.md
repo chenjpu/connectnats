@@ -725,7 +725,7 @@ server: ← end
 
 **硬切**：开启 v3 的服务端对帧式一元 `open` 回 `Unimplemented`；v2 服务端对单消息一元请求回 `Unimplemented`（用 v2 的 `end` 帧表达，v3 客户端可以解码）。两侧都不做双解析、不做能力协商；回滚靠版本控制整体回退。
 
-**`_cancel` 是保留 token**：它占据方法名的位置，后接 `streamID`。取消 subject 比同服务的方法 subject 多一个 token，且 `._cancel.>` 至少要求 `_cancel` 后还有一段，因此名字恰好为 `_cancel` 的方法与取消 subject 不会互相投递——这一点由 NATS 的精确匹配加通配语义保证，已用临时探针实测。需要遵守的约束有两条：
+**`_cancel` 是保留 token**：它占据方法名的位置，后接 `streamID`。取消 subject 比同服务的方法 subject 多一个 token，且 `._cancel.>` 至少要求 `_cancel` 后还有一段，因此名字恰好为 `_cancel` 的方法与取消 subject 不会互相投递——这一点由 NATS 的精确匹配加通配语义保证，由 `TestCancelSubjectDoesNotOverlapMethodSubjects` 覆盖（§14 条目 26）。需要遵守的约束有两条：
 
 - 方法名的首段不得是 `_cancel`（例如 `/svc/_cancel/x`）。这种方法的 subject 会同时匹配服务级的取消订阅：调用本身仍由 queue group 投递，但会附带一次必然未命中的取消查表。
 - 服务名中不得出现 `._cancel.` 这一段（服务名允许含点）。它不会影响路由，但会让取消 subject 出现两个 `_cancel` 标记；当前实现取最后一个标记，因此只是可读性问题。
@@ -778,3 +778,16 @@ v2 的取消是帧（`Connect-Frame: cancel` 发到该调用的 `reqInbox`），
 | 18 | `ready` 之前的 `end`（提前终止）被当作正常终止处理，reader 不会卡在等 `ready` | `TestClientAcceptsEarlyEnd` |
 | 19 | `Status` 状态消息（尤其 `503`）在解析帧之前被识别，映射为 `Unavailable` | `TestClientUnaryNoResponders` |
 | 20 | 客户端响应池与服务端请求池都检查 `subscription.Dropped()`；每流队列满时以非阻塞方式报告 `DataLoss`，不影响其他流 | `TestNextPoolDrop`、`TestTransportPoolOverflowIsIsolated`、`TestStreamBudgetClientRejectsSlowConsumer` |
+
+条目 1–20 针对帧形态（版本 2）。版本 3 的单消息一元（§13.1，原型，默认关闭）由下列条目覆盖：
+
+| # | 检查项 | 证据 |
+|---|---|---|
+| 21 | v3 一元是一条请求、一条响应，不存在 `open`/`ready`/`reqInbox` | `TestUnaryV3RoundTrip` |
+| 22 | v3 的错误码与 trailer 由那一条响应承载，不经 `end` 帧 | `TestUnaryV3MethodError`、`TestUnaryV3MetadataAndTrailer` |
+| 23 | v3 沿用同一套消息编码与压缩；无订阅者时 `503` 映射为 `Unavailable` | `TestUnaryV3Compressed`、`TestUnaryV3NoResponders` |
+| 24 | 双向硬切：v3 服务端拒帧式一元 `open`，v2 服务端拒单消息一元请求（后者用 v2 `end` 帧表达） | `TestUnaryV3ServerRejectsVersion2Unary`、`TestVersion2ServerRejectsUnaryV3` |
+| 25 | 取消经服务级 `_cancel.>` 广播，只有持有该调用的副本被取消，其余丢弃 | `TestUnaryV3CancelReachesTheReplicaThatHoldsTheCall`、`TestUnaryV3ClientCancel` |
+| 26 | 名为 `_cancel` 的方法与取消 subject 互不投递 | `TestCancelSubjectDoesNotOverlapMethodSubjects` |
+| 27 | v3 调用在客户端与服务端各报告一次 `StreamStarted` 与 `StreamEnded` | `TestUnaryV3ReportsMetrics` |
+| 28 | 开启 v3 后流式调用仍走版本 2 帧 | `TestUnaryV3KeepsStreamingOnVersion2Frames` |
