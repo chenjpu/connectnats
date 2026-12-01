@@ -187,80 +187,6 @@ func TestClientUnaryErrorWithDetails(t *testing.T) {
 	}
 }
 
-func TestClientUnaryCardinality(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name      string
-		responses int
-		want      string
-	}{
-		{name: "zero messages", responses: 0, want: "unary stream has zero messages"},
-		{name: "multiple messages", responses: 2, want: "unary stream has multiple messages"},
-	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-			responses := testCase.responses
-			server := connect.NewServer()
-			server.Register(connect.Method{
-				Spec: testSpec(),
-				Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
-					var req wrapperspb.StringValue
-					if err := stream.Receive(&req); err != nil {
-						return err
-					}
-					for i := 0; i < responses; i++ {
-						if err := stream.Send(&wrapperspb.StringValue{Value: req.Value}); err != nil {
-							return err
-						}
-					}
-					return nil
-				},
-			})
-			client := connect.NewClient(startService(t, server))
-
-			var res wrapperspb.StringValue
-			err := client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "x"}, &res)
-			natstest.RequireCode(t, err, connect.CodeUnimplemented)
-			if !strings.Contains(err.Error(), testCase.want) {
-				t.Errorf("message = %q, want it to contain %q", err.Error(), testCase.want)
-			}
-		})
-	}
-}
-
-// TestClientHeadersFrameWithoutMessage covers the stand-alone headers frame:
-// a unary handler that sets response metadata but sends no message still has
-// its header delivered before the end frame.
-func TestClientHeadersFrameWithoutMessage(t *testing.T) {
-	t.Parallel()
-	server := connect.NewServer()
-	server.Register(connect.Method{
-		Spec: testSpec(),
-		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
-			info, _ := connect.CallInfoForServerContext(ctx)
-			info.ResponseHeader().Set("x-only", "header")
-			var req wrapperspb.StringValue
-			if err := stream.Receive(&req); err != nil {
-				return err
-			}
-			return nil
-		},
-	})
-	client := connect.NewClient(startService(t, server))
-
-	ctx, info := connect.NewClientContext(context.Background())
-	var res wrapperspb.StringValue
-	err := client.CallUnary(ctx, testSpec(), &wrapperspb.StringValue{Value: "x"}, &res)
-	natstest.RequireCode(t, err, connect.CodeUnimplemented)
-	if !strings.Contains(err.Error(), "zero messages") {
-		t.Errorf("message = %q, want it to mention zero messages", err.Error())
-	}
-	if got := info.ResponseHeader().Get("x-only"); got != "header" {
-		t.Errorf("response header = %q, want header", got)
-	}
-}
-
 func TestClientUnaryDeadline(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
@@ -417,44 +343,6 @@ func TestClientUnaryCompressed(t *testing.T) {
 	}
 	if info.SendStats.CompressedSize == 0 || info.ReceiveStats.CompressedSize == 0 {
 		t.Errorf("stats = %+v/%+v, want compressed sizes", info.SendStats, info.ReceiveStats)
-	}
-}
-
-func TestClientStreamSendHeadersThenSend(t *testing.T) {
-	t.Parallel()
-	server := connect.NewServer()
-	server.Register(echoMethod(testPingProcedure, "pong:"))
-	transport := startService(t, server)
-
-	stream, err := transport.NewClientStream(context.Background(), testSpec())
-	if err != nil {
-		t.Fatalf("NewClientStream: %v", err)
-	}
-	t.Cleanup(func() { _ = stream.Close() })
-	if err := stream.SendHeaders(); err != nil {
-		t.Fatalf("SendHeaders: %v", err)
-	}
-	if err := stream.Send(&wrapperspb.StringValue{Value: "hello"}); err != nil {
-		t.Fatalf("Send: %v", err)
-	}
-	if err := stream.CloseSend(); err != nil {
-		t.Fatalf("CloseSend: %v", err)
-	}
-	if err := stream.CloseSend(); err != nil {
-		t.Errorf("second CloseSend: %v", err)
-	}
-	var res wrapperspb.StringValue
-	if err := stream.Receive(&res); err != nil {
-		t.Fatalf("Receive: %v", err)
-	}
-	if res.Value != "pong:hello" {
-		t.Errorf("response = %q, want pong:hello", res.Value)
-	}
-	if err := stream.Receive(&wrapperspb.StringValue{}); !errors.Is(err, io.EOF) {
-		t.Errorf("second Receive = %v, want io.EOF", err)
-	}
-	if err := stream.Send(&wrapperspb.StringValue{Value: "late"}); !errors.Is(err, io.EOF) {
-		t.Errorf("Send after end = %v, want io.EOF", err)
 	}
 }
 

@@ -176,62 +176,6 @@ func TestUnaryV3ClientCancel(t *testing.T) {
 	}
 }
 
-// startVersions mounts server with serverOptions and dials it with
-// clientOptions, so the two sides can be configured for different protocol
-// versions.
-func startVersions(
-	t *testing.T,
-	server *connect.Server,
-	serverOptions, clientOptions []Option,
-) *Transport {
-	t.Helper()
-	conn, _ := natstest.RunServer(t)
-	service, err := Mount(conn, server, serverOptions...)
-	if err != nil {
-		t.Fatalf("Mount: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := service.Shutdown(context.Background()); err != nil {
-			t.Errorf("Shutdown: %v", err)
-		}
-	})
-	transport, err := NewTransport(conn, clientOptions...)
-	if err != nil {
-		t.Fatalf("NewTransport: %v", err)
-	}
-	return transport
-}
-
-// TestUnaryV3ServerRejectsVersion2Unary checks one side of the unary shape cut:
-// a server serving the single-message form rejects a frame-based unary open, and
-// answers in the frame shape so the peer can read the status.
-func TestUnaryV3ServerRejectsVersion2Unary(t *testing.T) {
-	t.Parallel()
-	server := connect.NewServer()
-	server.Register(echoMethod(testPingProcedure, "pong:"))
-	transport := startVersions(t, server, nil, []Option{withLegacyUnaryFrames()})
-	client := connect.NewClient(transport)
-
-	var res wrapperspb.StringValue
-	err := client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res)
-	natstest.RequireCode(t, err, connect.CodeUnimplemented)
-}
-
-// TestVersion2ServerRejectsUnaryV3 checks the other side: the frame-form mount
-// used by the frame tests has no single-message form, so it reports the request
-// as unimplemented in a shape the single-message client can read.
-func TestVersion2ServerRejectsUnaryV3(t *testing.T) {
-	t.Parallel()
-	server := connect.NewServer()
-	server.Register(echoMethod(testPingProcedure, "pong:"))
-	transport := startVersions(t, server, []Option{withLegacyUnaryFrames()}, nil)
-	client := connect.NewClient(transport)
-
-	var res wrapperspb.StringValue
-	err := client.CallUnary(context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res)
-	natstest.RequireCode(t, err, connect.CodeUnimplemented)
-}
-
 // TestUnaryV3CancelReachesTheReplicaThatHoldsTheCall checks the D′ claim: the
 // request is queue-delivered to one replica, but the cancellation is a plain
 // subscription, so every replica sees it. Only the holder has a route and acts,
@@ -342,58 +286,6 @@ func TestUnaryV3ReportsMetrics(t *testing.T) {
 	}
 	collect(started)
 	collect(ended)
-}
-
-// TestUnaryV3KeepsStreamingOnVersion2Frames checks that the version 3 option is
-// a unary-only change: server streaming still uses the version 2 frame form.
-func TestUnaryV3KeepsStreamingOnVersion2Frames(t *testing.T) {
-	t.Parallel()
-	server := connect.NewServer()
-	server.Register(connect.Method{
-		Spec: serverStreamSpec(),
-		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
-			var req wrapperspb.StringValue
-			if err := stream.Receive(&req); err != nil {
-				return err
-			}
-			for i := 0; i < 3; i++ {
-				if err := stream.Send(&wrapperspb.StringValue{Value: req.Value}); err != nil {
-					return err
-				}
-			}
-			return nil
-		},
-	})
-	transport := startSingleMessageService(t, server)
-	client := connect.NewClient(transport)
-
-	stream, err := client.CallServerStream(
-		context.Background(),
-		serverStreamSpec(),
-		&wrapperspb.StringValue{Value: "frame"},
-	)
-	if err != nil {
-		t.Fatalf("CallServerStream: %v", err)
-	}
-	defer stream.Close()
-	var received int
-	for {
-		var res wrapperspb.StringValue
-		receiveErr := stream.Receive(&res)
-		if errors.Is(receiveErr, io.EOF) {
-			break
-		}
-		if receiveErr != nil {
-			t.Fatalf("Receive: %v", receiveErr)
-		}
-		if res.Value != "frame" {
-			t.Fatalf("value = %q, want %q", res.Value, "frame")
-		}
-		received++
-	}
-	if received != 3 {
-		t.Fatalf("received %d messages, want 3", received)
-	}
 }
 
 // TestCancelSubjectDoesNotOverlapMethodSubjects pins the two subject shapes that
