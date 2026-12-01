@@ -461,4 +461,5 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P11-A | `Shutdown` 与排空纳入 v3 一元调用：为每个在途调用发布 `Unavailable` 作为唯一响应、取消 handler ctx、等 handler 退出后才返回；登记与 `closed` 同锁，避免排空开始后仍启动 handler | 已完成 |
 | V2-P11-B | 服务名嵌套时 v3 只让属主订阅应答：`Mount` 建 `subject → 属主服务名` 表，非属主在解码前丢弃；修正同一请求被执行两次（v2 由 `errServiceMismatch` 保证） | 已完成 |
 | V2-P11-C | v3 的拒绝状态发布前校验回复地址（`validateInbox`），非法地址丢弃并记 `msgDroppedStatus`；与 v2 的 `reject` 对齐，避免服务端向任意 subject 发布 | 已完成 |
-| V2-P11-D | 记录取消的可信边界：v3 的 `streamID` 来自请求 `Reply`（v2 的 `routeToken` 只在私有的 `ready` 里），取消不绑定调用者，`dispatchCancel` 不校验服务 token 故跨服务可达；有效边界只有 NATS 账号/ACL，另记录「调用者段 + ACL」这一未实现的将来选项与三项待确认 | 已完成 |
+| V2-P11-D | 记录取消的可信边界：v3 的 `streamID` 来自请求 `Reply`（v2 的 `routeToken` 只在私有的 `ready` 里），取消不绑定调用者，`dispatchCancel` 不校验服务 token 故跨服务可达；有效边界只有 NATS 账号/ACL，另记录「调用者段 + ACL」这一未实现的将来选项与待确认项 | 已完成 |
+| V2-P11-D1 | 记录取消信任边界的部署前提（一个应用一套账号、不同应用隔离；调用方 subscribe 仅限自己的 inbox），据此把冒名取消从「需账号隔离才成立」降级为「前提成立时不可达」；残余风险为同应用内被攻陷的客户端与凭据泄露，只剩「网关是否限流 `_cancel.>`」待确认 | 已完成 |
