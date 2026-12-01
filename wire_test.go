@@ -432,6 +432,54 @@ func TestValidateReady(t *testing.T) {
 	}
 }
 
+// TestValidateReadyProtocolVersion pins the client-side version policy: the
+// header is optional (a server may omit it, so v2 clients accept a v1-shaped
+// ready), but when present it must parse to the version this package speaks. A
+// mismatch is a local protocol error, not CodeUnimplemented: the peer answered
+// this call, so it did implement the method.
+func TestValidateReadyProtocolVersion(t *testing.T) {
+	t.Parallel()
+	headers := func(version string) map[string][]string {
+		out := map[string][]string{
+			headerFrame:           {string(frameReady)},
+			headerCodec:           {"proto"},
+			headerContentEncoding: {"identity"},
+			headerWindow:          {"8"},
+			headerRequestSubject:  {testRequestInbox},
+		}
+		if version != "" {
+			out[headerProtocolVersion] = []string{version}
+		}
+		return out
+	}
+	for _, testCase := range []struct {
+		name    string
+		version string
+		want    connect.Code
+	}{
+		{name: "missing is accepted", version: ""},
+		{name: "matching", version: "2"},
+		{name: "newer", version: "3", want: connect.CodeInternal},
+		{name: "older", version: "1", want: connect.CodeInternal},
+		{name: "unparseable", version: "two", want: connect.CodeInternal},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			f, err := parseFrame(headers(testCase.version), nil)
+			if err != nil {
+				t.Fatalf("parseFrame: %v", err)
+			}
+			if _, err := validateReady(f); testCase.want == 0 {
+				if err != nil {
+					t.Fatalf("validateReady: unexpected error %v", err)
+				}
+			} else if got := connect.CodeOf(err); got != testCase.want {
+				t.Errorf("validateReady code = %v, want %v (error %v)", got, testCase.want, err)
+			}
+		})
+	}
+}
+
 func TestValidateReadyRejectsBadRequestSubject(t *testing.T) {
 	t.Parallel()
 	for _, subject := range []string{

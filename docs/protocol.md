@@ -662,6 +662,8 @@ server: ← end
 | NATS 状态消息，其他 `Status` | 客户端 | `Unavailable`，记录 `Status`/`Description` |
 | `ready` 之前收到 `end` | 客户端 | 接受（提前终止），按 payload 的 `error` 终止 |
 | `ready` 重复出现 | 客户端 | `Internal` |
+| `ready` 缺 `Connect-Protocol-Version` | 客户端 | 接受（v2 起该 header 在 `ready` 上可选，见 §13） |
+| `ready` 的 `Connect-Protocol-Version` 不可解析或不等于 `2` | 客户端 | `Internal`（对端已回应本次调用，不是「方法未实现」） |
 | `msg` 或 `headers` 在 `ready` 之前出现 | 客户端 | `Internal` |
 | `credit` 或 `ping` 在 `ready` 之前出现 | 客户端/服务端 | 宽容接受（发送方仍 MUST NOT 提前发送，见 §4.1 规则 10） |
 | `Connect-Seq` 跳号 | 双方 | `DataLoss` |
@@ -693,6 +695,8 @@ server: ← end
 - **v1**：`open` 携带客户端分配的 `reqInbox`，服务端每调用订阅一次。
 
 > **兼容性策略**：v1.0.0 之前不承诺跨版本兼容——不维护双版本、不做能力协商、不提供兼容矩阵；任何非 `2` 的 `Connect-Protocol-Version` 在 `open` 处以 `Unimplemented` 拒绝（§11 步骤 3）。v0.1 与 v0.2 之间没有需要处理的互通问题，上面 v1 一行只描述历史形态。
+
+`Connect-Protocol-Version` 的强制程度两侧不对称：`open` 上必需，缺失或不可解析为 `InvalidArgument`（§11 步骤 2）；`ready` 上可选。理由是客户端已在 `open` 中声明自己的版本，`ready` 的版本只是回执而非协商输入；出现时必须等于 `2`，不可解析或不符按本地协议错误 `Internal` 终止（§12.5），而不是 `Unimplemented`——对端已经回应了本次调用，说明方法存在。
 
 1. 破坏性变更 MUST 提升 `Connect-Protocol-Version`。该版本号描述的是「Connect-over-NATS」这一协议的版本，不是 Connect 协议本身的版本，也不与 HTTP 上的 `Connect-Protocol-Version` 互相约束。沿用同名是因为两者都表示「本次交互所用的 Connect 系线协议版本」；本协议只跑在 NATS subject 空间上，与 HTTP 上的 Connect 报文互不交集，因此同名不会产生跨传输的歧义。
 2. 新增 **可选 header** 属于兼容变更；接收方 MUST 忽略未知的 `Connect-*` header（`Connect-Frame` 除外）。

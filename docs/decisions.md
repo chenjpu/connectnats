@@ -589,7 +589,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 | Q5b | 服务端请求收件箱多路复用（每实例一条通配订阅 + 进程内 demux） | 同样省掉服务端 `ChanSubscribe(reqInbox)` + flush | **已完成**（ADR-029）：协议升到 v2 硬切；服务端生成 `routeToken` 并在 `ready` 中返回完整 `reqInbox`；实例级池 + 每流有界队列；v0.1 与 v0.2 不互通 |
 | Q6 | 是否内置 unary 重试拦截器 | 幂等方法在 `Unavailable` 时可自动重试 | **已关闭**：不做；重试留在用户侧，传输层保持 at-most-once |
 | Q7 | 是否引入 `Connect-Retryable` header | 让服务端诚实表达「未派发就已拒绝」 | 待决；只在「尚未派发」时置位，`handler` 执行过则绝不置位。作为可选 header 属于兼容变更，可留到 M7 |
-| Q8 | v0.2 兼容矩阵的口径（测试边界、`ready` 版本错误码、未知 header 证据、矩阵位置与范围） | 决定 V2-P1-5 的验收物与发布说法的可信度 | **部分裁决**：A/E/F/G 已关闭（2026-12-02：v1.0.0 前不考虑兼容性）；B/C/D 待裁决，详见下方「V2-P1-5 兼容矩阵：待裁决项」 |
+| Q8 | v0.2 兼容矩阵的口径（测试边界、`ready` 版本错误码、未知 header 证据、矩阵位置与范围） | 决定 V2-P1-5 的验收物与发布说法的可信度 | **已裁决**（2026-12-02）：A/E/F/G 关闭（v1.0.0 前不考虑兼容性）；B 保持 `Internal` 并补文档与用例；C 维持 `ready` 版本可选；D 不补测试。详见下方「V2-P1-5 兼容矩阵：待裁决项」与「裁决记录」 |
 
 ### v0.2 范围裁决（2026-12-01）
 
@@ -725,7 +725,7 @@ go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
 - 理由：见上方裁决；v1.0.0 之前不存在兼容性承诺，跨版本行为只需要「拒绝」这一条，已由 `wire.go` 的版本检查与 `TestServerRejectsVersionOneOpen` 覆盖。
 - 影响：矩阵中的「v2 → v1」一格从验收项移除，文档不再声称「源码推出、未自动化」。
 
-#### P1-5-B `ready` 版本不匹配的错误码 — 待裁决
+#### P1-5-B `ready` 版本不匹配的错误码 — 已裁决
 
 - 问题：客户端收到 `ready` 且 `Connect-Protocol-Version` 与 2 不符时，应回 `Internal` 还是 `Unimplemented`？
 - 证据：现为 `Internal`（`"server speaks version %d, want %d"`，`wire.go:399-408`）；`open` 方向同性质却是 `Unimplemented`（`wire.go:226-235`）；`protocol.md` §12.5 错误映射表**没有**这一行，即当前行为尚未在协议文档固化。
@@ -734,9 +734,10 @@ go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
   - (b) 改为 `Unimplemented`，与服务端对称，客户端可据此区分「服务端太新/太旧」；代价是在 v0.2 内改变一条已实现路径的终止码，并同步 §12.5、§14 与 CHANGELOG。
 - 倾向：(a)。`Internal` 与 §5.1 中「`ready` 缺必需 header → `Internal`」的既有口径一致；客户端侧的 `Unimplemented` 通常表示「该 RPC 未实现」，与「方法不存在」混淆。
 - 注：本项是错误码语义，不属于跨版本兼容，不受 2026-12-02 裁决影响。
-- 状态：待裁决。
+- 裁决（2026-12-02）：按 (a)。保持 `Internal`，`protocol.md` §12.5 增加「缺失接受 / 不可解析或不等于 `2` → `Internal`」两行，§13 写明「对端已回应本次调用」，并新增 `TestValidateReadyProtocolVersion` 覆盖 `2`/`3`/`1`/不可解析/缺失。不改线协议行为。
+- 状态：已裁决。
 
-#### P1-5-C `ready` 的版本 header 是否强制 — 待裁决
+#### P1-5-C `ready` 的版本 header 是否强制 — 已裁决
 
 - 问题：`Connect-Protocol-Version` 在 `ready` 上缺失时，客户端继续接受还是拒绝？
 - 证据：现在接受（只有 `ok && version != protocolVersion` 才报错，`wire.go:399-401`）；`protocol.md` §5.1 表格把 `ready` 标为「可选」，`open` 标为必需（缺失 → `InvalidArgument`，`wire.go:219-225`）。
@@ -745,7 +746,8 @@ go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
   - (b) 改为必需，更严格，但按 §13 第 1 条属破坏性变更，必须升版本号。
 - 倾向：(a)。v0.2 不再改线协议；不对称有依据——客户端在 `open` 里已声明自己的版本，`ready` 的版本是回执而非协商输入。
 - 注：本项是协议严格性，不属于跨版本兼容；1.0.0 前收紧也没有兼容成本，但仍是线协议行为变化，需要与 B 一起定。
-- 状态：待裁决。
+- 裁决（2026-12-02）：按 (a)。维持可选；`protocol.md` §13 写明「客户端已在 `open` 声明版本，`ready` 的版本是回执而非协商输入」。不升版本、不改校验。
+- 状态：已裁决。
 
 #### P1-5-D 未知 `Connect-*` header 的容忍是否要测试 — 待裁决
 
@@ -755,7 +757,8 @@ go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
   - (a) 补表驱动用例：`open`/`ready`/`msg`/`headers` 各注入一个未知 `Connect-*`，断言调用照常完成；
   - (b) 不补，只在 §14 检查清单登记「代码审查结论」。
 - 倾向：改为 (b)。按 2026-12-02 裁决，未知 header 的容忍属于前向兼容，不在 v1.0.0 前的验收范围；规则保留为实现约束，不补测试。若以后要把它纳入发布证据，再补这 40 行。
-- 状态：待裁决（倾向不做）。
+- 裁决（2026-12-02）：按 (b)。不补注入用例；`parseFrame` 只读所需 header 的结构性保证保留，§13 第 2 条的 MUST 继续作为实现约束。
+- 状态：已裁决（不做）。
 
 #### P1-5-E 矩阵表放在哪 — 已裁决（随 A 关闭）
 
@@ -774,5 +777,5 @@ go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
 #### 裁决记录
 
 - **2026-12-02，Q8-A/E/F/G**：当前无生产使用，v0.1 与 v0.2 之间不存在互通问题；发布 v1.0.0 之前不考虑兼容性。据此：A 不做互通测试；E/F 不做兼容矩阵、不新建文件；G 复用 CHANGELOG 的升级说明。版本号只用于快速失败：非 `2` 的 `open` → `Unimplemented`（已有测试）。影响：`docs/protocol.md` §13 增加版本策略一段，`CHANGELOG.md` 升级说明补一句，`docs/development-plan.md` 的 V2-P1-5 收敛为「版本策略说明」。
-- **仍待裁决**：B（`ready` 版本不匹配的错误码）、C（`ready` 版本 header 是否强制）、D（未知 `Connect-*` header 是否补测试，倾向不做）。
+- **2026-12-02，Q8-B/C/D**：B 按 (a) 保持 `Internal`，补 `protocol.md` §12.5 两行与 `TestValidateReadyProtocolVersion`（`2` 与缺失接受；`3`/`1`/不可解析 → `Internal`）；C 维持 `ready` 的版本 header 可选，理由写进 §13；D 按 (b) 不补未知 header 测试。三项均不改线协议行为。
 
