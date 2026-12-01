@@ -430,5 +430,6 @@ go test -run Example ./...        # 文档示例可编译
 | V2-EX-1 | 可运行示例（参考 connect-go 的 `internal/example`）：`.proto` + 生成代码 + `server`/`client` 命令 + 进程内 NATS 测试 | 已完成 |
 | V2-P1-6 | bidi 退出 experimental（ADR-030）：README、包文档、`design.md`、示例注释与 CHANGELOG 同步；无 API/线协议变化 | 已完成 |
 | V2-P1-7 | 外部服务端基准档：`transport_bench_test.go` 新增 `*External` 基准（`CONNECTNATS_BENCH_URL` 门控，`CONNECTNATS_BENCH_PARALLELISM` 调整并发），用于对比进程内与跨进程 loopback 的每调用成本；未设置环境变量时跳过，`go test ./...` 仍无外部依赖 | 已完成 |
+| V2-P1-7b | 记录外部档实测：顺序/并发两组数据、HTTP 与两消息地板对比、Q3/Q4 的量级边界（`decisions.md` 的「Q3/Q4 前置实测」一节）；结论是 v3 相对 HTTP 只追平，收益来自去掉 `ready` 屏障 | 已完成 |
 
 门禁：每个任务单独提交、diff ≤ 600 行、提交标题含任务 ID；协议/流控/生命周期改动先补测试；性能相关改动必须附前后基准。
