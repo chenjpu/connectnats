@@ -61,7 +61,7 @@ type Service struct {
 
 	// poolPrefix roots every request inbox this instance hands out:
 	// <inboxPrefix>.<instanceToken>. The client learns the full subject from
-	// ready. In version 2 the server owns the request inbox, so credit, cancel,
+	// ready. In the frame form the server owns the request inbox, so credit, cancel,
 	// and close-send can only reach the instance that accepted the open.
 	poolPrefix string
 	poolSub    *nats.Subscription

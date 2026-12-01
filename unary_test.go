@@ -464,7 +464,7 @@ func countedMethod(procedure string, runs *atomic.Int64) connect.Method {
 // mounted service name is a prefix of another, a call to the longer one also
 // matches the shorter subscription; without the check both subscriptions ran
 // the handler, so every side effect happened twice while the client saw one
-// success. Version 2 rejects the same case with errServiceMismatch.
+// success. The frame form rejects the same case with errServiceMismatch.
 func TestUnaryNestedServiceNamesExecuteOnce(t *testing.T) {
 	t.Parallel()
 	var outerRuns, innerRuns atomic.Int64

@@ -127,7 +127,7 @@ func validateSubjectPrefix(prefix string) error {
 // validateInbox checks that subject is a well-formed inbox for the given
 // direction under inboxPrefix. The server validates the response inbox before
 // publishing to it, so a lax check would let a peer make the server publish
-// into "$SYS.>" or a wildcard. Version 2 generates the request inbox on the
+// into "$SYS.>" or a wildcard. The frame form generates the request inbox on the
 // server, so only response inboxes cross the trust boundary.
 func validateInbox(inboxPrefix, subject string, dir direction) error {
 	if subject == "" {

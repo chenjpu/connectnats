@@ -149,7 +149,7 @@ func TestValidateOpenHappyPath(t *testing.T) {
 
 func TestValidateOpenIgnoresRequestSubject(t *testing.T) {
 	t.Parallel()
-	// Version 2 made the request inbox server-owned. A leftover or hostile
+	// The frame form makes the request inbox server-owned. A leftover or hostile
 	// Connect-Request-Subject must not influence validation or routing.
 	for _, inbox := range []string{"_OTHER.nuid.token.req", "_INBOX.>", "$SYS.>", ""} {
 		headers := testOpenHeaders()

@@ -512,7 +512,7 @@ func TestBidiFinalizeOnce(t *testing.T) {
 	call.open(nil, nil)
 	call.expect(frameReady)
 	// The burst races the handler's return: some frames arrive before the end,
-	// some after, and neither may produce a second end frame. Version 2 requires
+	// some after, and neither may produce a second end frame. The frame form requires
 	// ready first, since the request inbox is learned from it.
 	for i := 0; i < 50; i++ {
 		call.send(&wrapperspb.StringValue{Value: fmt.Sprint(i)})

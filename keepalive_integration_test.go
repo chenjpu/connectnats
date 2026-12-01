@@ -85,7 +85,7 @@ func TestClientKeepaliveExpiresSilentServer(t *testing.T) {
 		case <-done:
 			return
 		}
-		// The fake server owns the request inbox in version 2: it picks the
+		// The fake server owns the request inbox in the frame form: it picks the
 		// subject, subscribes to it, and returns it in ready.
 		reqInbox := "_INBOX." + nuid.Next() + "." + nuid.Next() + ".req"
 		frames := make(chan *nats.Msg, 32)

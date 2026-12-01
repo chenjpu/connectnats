@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v0.2 待发布（语义基准切换到 connect） |
-| 目标版本 | `v0.2.0`（`v0.1.0` 已发布；Unary v3 延后到 v0.3） |
+| 状态 | v1.0.0 待发布（唯一 v1 线协议；语义基准为 connect） |
+| 目标版本 | `v1.0.0`（`v0.1.0` 已发布；0.x 线协议与 1.0.0 不互通） |
 | 依据 | [design.md](design.md)、[protocol.md](protocol.md)、[decisions.md](decisions.md) |
 | 用法 | 每个任务都有唯一 ID 与验收标准；PR 标题引用任务 ID（如 `M3-T2: client unary send/receive`） |
 
@@ -450,7 +450,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P9-D | 基准与结论：`transport_bench_test.go` 新增对称的 v2/v3 基准（进程内一对、外部双连接一对、并行档，后者沿用 `CONNECTNATS_BENCH_URL`/`CONNECTNATS_BENCH_PARALLELISM` 门控）与取消成本基准（`BenchmarkCancelPublish`、`BenchmarkCancelDispatchMiss`）；`decisions.md` 的「Q3 实测结论」记录门槛口径（消息数为主判据、饱和吞吐 ≥1.6×、顺序不回归）与结果（2.50× / 2.0–2.3× / 1.18–1.30×） | 已完成 |
 | V2-P10-D | 把 §13.1 的 subject 约束落到实现层：v3 的 `Mount` 拒绝 `_cancel/<子路径>` 形态（`reservedCancelMethod`），v2 不受影响；`_cancel` 本身仍合法。proto 层挡不住（`protoc` 接受首下划线标识符，`buf lint` 只是 lint），故校验放在 `Mount` | 已完成 |
 
-`v0.2.0` tag 与 Release 仍整体暂缓，依赖 CI 与集群验收；版本 3 在 v1.0.0 前不进入正式版本号。
+`v0.2.0` tag 与 Release 仍整体暂缓，依赖 CI 与集群验收。版本 3 原型最终没有单独发版：§19.2 把它与版本 2 的帧形态合并为唯一的 v1，1.0.0 是唯一发布点。
 
 ### 19.1 v3 原型缺陷修正（2026-12-02）
 
@@ -464,3 +464,16 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P11-D | 记录取消的可信边界：v3 的 `streamID` 来自请求 `Reply`（v2 的 `routeToken` 只在私有的 `ready` 里），取消不绑定调用者，`dispatchCancel` 不校验服务 token 故跨服务可达；有效边界只有 NATS 账号/ACL，另记录「调用者段 + ACL」这一未实现的将来选项与待确认项 | 已完成 |
 | V2-P11-D1 | 记录取消信任边界的部署前提（一个应用一套账号、不同应用隔离；调用方 subscribe 仅限自己的 inbox），据此把冒名取消从「需账号隔离才成立」降级为「前提成立时不可达」；残余风险为同应用内被攻陷的客户端与凭据泄露，只剩「网关是否限流 `_cancel.>`」待确认 | 已完成 |
 | V2-P11-E | 把版本 3 的定位写进 v0.2.0 的发布面：README 增加「协议版本 3（原型）」小节与 `WithProtocolVersion3` 选项、状态块注明；CHANGELOG 记入 `[Unreleased]` 新增与升级说明；发布清单增加「Release notes 声明 v3 定位」条目。口径为原型、默认关闭、仅一元、与 v2 一元硬切不互通，性能数字标注 loopback | 已完成 |
+
+### 19.2 v1 收口（V2-P12，2026-12-01）
+
+把 §19/§19.1 的原型并入唯一 v1：一元 = 单消息，流式 = 帧，两者都声明 `Connect-Protocol-Version: 1`；删除版本 2 的帧式一元入口与版本 3 的编号。裁决见 `decisions.md`「Q4 补充」，线格式见 `protocol.md` §13。每步的验收都是 `gofmt`、`go vet`、`go test ./...`、`golangci-lint` 全绿，单次提交 ≤600 行。
+
+| 任务 ID | 内容 | 状态 |
+|---|---|---|
+| V2-P12-C0 | micro（`$SRV`）兼容推迟到 1.0 之后，以 opt-in 适配器交付；1.0 不新增任何 `$SRV` 订阅、选项或测试（`2fd36fb`） | 已完成 |
+| V2-P12-C1 | 一元默认走单消息；保留仅测试可见的 `withLegacyUnaryFrames()` 作为过渡，供尚未迁移的帧式一元用例使用（`dffcf5b`） | 已完成 |
+| V2-P12-C2 | 单消息一元向帧路径看齐：未知过程走 unknown handler，版本/codec/encoding 的错误码与帧路径一致，响应编码走 `negotiateCompression`；新增 `singlemessage_test.go` 驱动，迁移 frame 一元用例（`9f5978a`、`f3fd99f`、`9477c42`） | 已完成 |
+| V2-P12-C3 | 单消息形态的拒绝路径：`rejectUnaryRequest` 记 WARN、拒绝状态只发往通过 `validateInbox` 的地址；迁移 `size`/`observability`/`security`/`server_pool` 与 Mount 配置用例（`1636da9`、`38051ba`、`e73c667`） | 已完成 |
+| V2-P12-C4 | 删除 legacy 帧式一元：跨形态用例、`legacy_test.go` 与 `withLegacyUnaryFrames`；版本号固定为 `1`，删 `WithProtocolVersion3`、`2`/`3` 字面量与 `v3_*` 文件名；新增 `TestServerRejectsFrameUnaryOpen`（`047b75c`、`69e4c48`、`c74ebbd`、`10bd1e2`） | 已完成 |
+| V2-P12-C5 | 发布面统一为 1.0.0：README、CHANGELOG、`decisions.md` 的 Q3/Q4 补充、发布清单改为 `v1.0-release-checklist.md`；`protocol.md` 与实现一致（本节） | 已完成 |

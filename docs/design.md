@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v0.2 待发布（设计已收敛） |
+| 状态 | v1.0.0 待发布（唯一 v1 线协议，设计已收敛） |
 | 适用版本 | connect-go v2（`connectrpc.com/connect/v2`）、nats.go v1.56+ |
 | 语义基准 | connect 协议与服务端/客户端契约；不引入 connect 之外的概念 |
 | 关联文档 | [protocol.md](protocol.md)、[development-plan.md](development-plan.md)、[decisions.md](decisions.md) |
@@ -198,7 +198,7 @@ respInbox:  _INBOX.<transportToken>.<streamToken>.resp
 
 | Header | 出现帧 | 语义 |
 |---|---|---|
-| `Connect-Protocol-Version` | open（必需）/ready（回显） | Connect-over-NATS 协议版本，v2 = `2` |
+| `Connect-Protocol-Version` | 单消息请求（必需）/open（必需）/ready（可选回显） | Connect-over-NATS 协议版本，本文为 `1` |
 | `Connect-Stream` | open | 流 ID（NUID/随机串） |
 | `Connect-Procedure` | open | 完整 procedure（冗余，便于排障） |
 | `Connect-Stream-Type` | open | `unary/server/client/bidi`；注册表冲突时以注册表为准，未知方法时供传输层 reader 判定请求方向何时结束（protocol.md §5.3） |
@@ -1017,7 +1017,7 @@ func WithMetrics(Metrics) Option
 
 ### 15.3 不做什么
 
-- 不做跨协议版本线兼容（v2 硬切）；只测 v1 `open` 被明确拒绝（`TestServerRejectsVersionOneOpen`）。
+- 不做跨协议版本线兼容：0.x 与 1.0.0 不互通，版本不符以 `Unimplemented` 快速失败（`TestServerEarlyTermination` 的 `unsupported protocol version` 子用例）。
 - 不承诺 at-least-once 场景下的“无丢失”测试；对应用 `DataLoss` 的检测与暴露。
 
 ### 15.4 发布基线（M8-T3）
@@ -1063,8 +1063,8 @@ func WithMetrics(Metrics) Option
 | Q3 | 未知方法的 `Spec.StreamType` 是否允许客户端声明 | 已关闭：core 固定 `Bidi`，改由传输层 reader 按声明值判定（protocol.md §5.3） |
 | Q4 | `Mount` 之后如何支持动态注册（`Service.Reload`） | 已关闭：不做；`Mount` 时静态注册（ADR-014） |
 | Q5a | 客户端是否对响应收件箱做多路复用（每 `Transport` 一条通配订阅） | 已关闭：v0.2 已实现（ADR-028）。实测收益 ≈ 每次调用省 1 RTT：本机 11–33µs，真实集群（RTT 0.25ms）0.40ms、占顺序一元 17–19%，见 decisions.md「Q5a 收益实测」 |
-| Q5b | 服务端是否对请求收件箱做多路复用（每服务一条通配订阅） | 已关闭：v0.2 已实现（ADR-029），随协议 v2 硬切；订阅足迹与并发无关 |
+| Q5b | 服务端是否对请求收件箱做多路复用（每服务一条通配订阅） | 已关闭：v0.2 起实现（ADR-029），1.0 沿用；订阅足迹与并发无关 |
 | Q6 | 是否内置 unary 重试拦截器（仅当 `IdempotencyLevel` 允许） | 已关闭：不做；重试留在用户侧 |
-| Q7 | 是否引入 `Connect-Retryable` header（仅未派发时置位） | 搁置（2026-12-02）：暂不引入，不排进 v0.2/v0.3 计划（decisions.md「v0.2 范围裁决」） |
+| Q7 | 是否引入 `Connect-Retryable` header（仅未派发时置位） | 搁置（2026-12-02）：暂不引入，不排进 1.0 计划，1.0 后按需重开（decisions.md「v0.2 范围裁决」） |
 
 已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-030。

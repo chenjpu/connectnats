@@ -20,27 +20,31 @@
 // docs/development-plan.md. The wire layer (frame parsing, header handling,
 // subject mapping, end-stream messages, flow-control arithmetic), the server
 // transport, and the client transport support unary, server-streaming,
-// client-streaming, and bidirectional-streaming calls end to end. A
-// bidirectional stream allows one Send and one Receive to run concurrently, and
+// client-streaming, and bidirectional-streaming calls end to end. Unary calls
+// are one request message and one response message; streaming calls use frames.
+// A bidirectional stream allows one Send and one Receive to run concurrently, and
 // CloseSend closes only the request direction: the handler may keep sending.
-// Bidirectional streams use the same session, credit, and termination path as
-// the other shapes. Trailing metadata travels in the
-// end frame, so no separate trailer frame exists.
+// Streaming calls of every shape use the same session, credit, and termination
+// path. Trailing metadata travels in the end frame for streams and in the
+// response header for unary calls, so no separate trailer frame exists.
 //
-// In short, every RPC is a session made of two NATS subjects: one for
-// client-to-server frames and one for server-to-client frames. An open frame
-// is published on a per-procedure subject so that queue groups can balance
-// calls across service instances; after that, all frames stay on the two
-// per-RPC subjects, which keeps a stream pinned to the instance that accepted
-// it. Neither side subscribes per call: the client pools every response inbox
+// In short, the transport has two forms. A unary RPC publishes one request on a
+// per-procedure subject, so queue groups can balance calls across service
+// instances, and the server answers with one message on the caller's reply
+// inbox; there is no open/ready handshake and no per-call request inbox. A
+// streaming RPC is a session made of two NATS subjects: one for client-to-server
+// frames and one for server-to-client frames. Its open frame is published on the
+// per-procedure subject, and after that all frames stay on the two per-RPC
+// subjects, which keeps a stream pinned to the instance that accepted it. Neither
+// side subscribes per call for either form: the client pools every response inbox
 // under one wildcard subscription per Transport, and the server pools every
 // request inbox under one per Service, so the subscription footprint does not
-// grow with concurrency. Unary, server-streaming, client-streaming, and bidirectional-streaming
-// RPCs share the same framing, flow-control, deadline, and cancellation
-// machinery. Keepalive is shared: one loop covers every stream of a Transport or
-// Service, so idle streams do not each own a timer goroutine. Termination uses
-// connect's own end-stream message shape, carrying the error verdict and the
-// response trailer in a single frame.
+// grow with concurrency. Unary calls reuse the streaming message codec,
+// compression, deadline, and cancellation rules but terminate with a single
+// response. Keepalive is shared: one loop covers every stream of a Transport or
+// Service, so idle streams do not each own a timer goroutine. Termination of a
+// stream uses connect's own end-stream message shape, carrying the error verdict
+// and the response trailer in a single frame.
 //
 // Logging is opt-in: the transport is silent unless WithLogger supplies a
 // logger, and then it records only protocol violations and handler panics.

@@ -74,7 +74,7 @@ func newRawCall(t *testing.T, conn *nats.Conn, procedure, streamType string) *ra
 		subject:    subject,
 		streamType: streamType,
 		window:     16,
-		// Version 2 request inboxes are server-assigned; this placeholder only
+		// Frame-form request inboxes are server-assigned; this placeholder only
 		// gives tests a subject no subscriber watches until ready returns the
 		// real one.
 		reqInbox:  nats.NewInbox() + ".raw.req",
@@ -184,7 +184,7 @@ func (c *rawCall) next() *rawFrame {
 		c.t.Fatalf("parseFrame: %v", err)
 	}
 	if frame.kind == frameReady {
-		// Version 2: the server owns the request inbox and returns it here.
+		// Frame form: the server owns the request inbox and returns it here.
 		// Follow-up frames go to this subject, not to the client-guessed one.
 		if values := frame.header[headerRequestSubject]; len(values) == 1 {
 			c.reqInbox = values[0]

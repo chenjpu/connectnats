@@ -151,7 +151,7 @@ var errServiceMismatch = errors.New("connectnats: procedure service does not mat
 
 // validateOpen applies protocol.md §11 steps 1-11 in order. Steps 12 and 13
 // (concurrency semaphore, request route registration) are server-side resource
-// checks and are not wire concerns. Version 2 assigns the request inbox on the
+// checks and are not wire concerns. The frame form assigns the request inbox on the
 // server, so the open frame carries none.
 //
 // service is the service whose subscription received the frame; subject is the
@@ -211,7 +211,7 @@ func (p openPolicy) validateOpen(f *frame, service, subject, reply string) (*ope
 
 // validateOpenEnvelope applies protocol.md §11 steps 2-6: the protocol
 // version, the procedure, the subscription/service match, the derived subject,
-// and the response inbox. Version 2 has no request inbox in open: the server
+// and the response inbox. The frame form has no request inbox in open: the server
 // allocates it and returns it in ready, so a client-supplied value is ignored.
 func (p openPolicy) validateOpenEnvelope(f *frame, service, subject, reply string) (procedure, method string, err error) {
 	// Step 1: framing already validated by parseFrame.
@@ -265,7 +265,7 @@ func (p openPolicy) validateOpenEnvelope(f *frame, service, subject, reply strin
 		)
 	}
 	// Step 7: the response inbox must stay inside the inbox namespace. The
-	// request inbox is server-owned in version 2, so there is nothing else to
+	// request inbox is server-owned in the frame form, so there is nothing else to
 	// validate here; a client-sent Connect-Request-Subject is ignored.
 	if err := validateInbox(p.inboxPrefix, reply, serverToClient); err != nil {
 		return "", "", err

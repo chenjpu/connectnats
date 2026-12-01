@@ -2,13 +2,13 @@
 
 `connectnats` 是 [connect-go v2](https://connectrpc.com) 的 NATS 传输实现。它把每个 RPC 映射成一条由两个 NATS subject 组成的会话，使 connect 的生成代码、拦截器和 handler 可以直接跑在 NATS 之上，而不需要 `net/http`。
 
-> **状态：v0.2 待发布（协议 v2，与 v0.1 不互通）**
+> **状态：v1.0.0 待发布（协议 v1，已冻结）**
 >
-> 已完成 M0–M8 与 v0.2 收敛：wire 层（帧、header/元数据、subject、end-stream、压缩协商、序号/窗口/credit）、服务端与客户端传输、一元/服务端流/客户端流/双向流、流控与保活、运维与安全（`Shutdown`、`Close`、并发上限、size 与 header 预算、subject 防注入、`ServerInfo`/`ClientInfo`、日志与指标）、客户端响应池与服务端请求池（订阅足迹与并发无关）、与 `connectinprocess` 的契约测试，以及发布基准。发布门禁见 [`docs/v0.2-release-checklist.md`](docs/v0.2-release-checklist.md)。
+> 线协议只有一个版本 `Connect-Protocol-Version: 1`：一元调用是「一条请求、一条响应」的单消息形态，流式调用使用帧（`open`/`ready`/`msg`/`end` 等）。1.0.0 冻结第一版规范；不兼容变更留到 v2.x，1.x 不维护双版本、不做能力协商、不提供兼容矩阵。
 >
-> **v0.3 原型已在树内**：版本 3 的单消息一元（`WithProtocolVersion3`）默认关闭，只改一元调用，流式仍是版本 2 帧；与版本 2 的一元硬切不互通，开启需两端同时设置。见下文「协议版本 3（原型）」与 [`docs/protocol.md`](docs/protocol.md) §13.1。
+> 已完成 M0–M8 与 1.0 收敛：wire 层（帧、header/元数据、subject、end-stream、压缩协商、序号/窗口/credit）、单消息一元、服务端与客户端传输、四种流型、流控与保活、运维与安全（`Shutdown`、`Close`、并发上限、size 与 header 预算、subject 防注入、`ServerInfo`/`ClientInfo`、日志与指标）、客户端响应池与服务端请求池（订阅足迹与并发无关）、与 `connectinprocess` 的契约测试，以及发布基准。发布门禁见 [`docs/v1.0-release-checklist.md`](docs/v1.0-release-checklist.md)。
 >
-> **2026-12-02 裁决**：CI/nightly 与发版动作搁置（仓库无 remote，`-race` 本地不可用）。当前门禁以本地 `gofmt`/`go vet`/`go test`/`golangci-lint` 为准；`v0.2.0` 尚未打 tag。route/leaf 拓扑与网络分区未验证。
+> **2026-12-02 裁决**：CI/nightly 与发版动作搁置（仓库无 remote，`-race` 本地不可用）。当前门禁以本地 `gofmt`/`go vet`/`go test`/`golangci-lint` 为准；`v1.0.0` 尚未打 tag。route/leaf 拓扑与网络分区未验证。
 
 ## 为什么
 
@@ -23,39 +23,41 @@ connect-go v2 已经把 handler 与传输分离：
 
 ## 设计要点
 
-- **每个 RPC 两个 subject**：`reqInbox`（C→S）与 `respInbox`（S→C），每个方向只有一个发布者，天然有序且流粘性稳定。两侧都池化订阅：客户端一条 `*.<stream>.resp`，服务端一条 `*.<route>.req`，订阅足迹与并发无关。
+- **一元是一条请求、一条响应**：请求发布到方法 subject（参与 queue group），响应发布到请求方给定的 `respInbox`。没有 `open`/`ready`，也没有每调用的 `reqInbox`，happy path 2 条消息、1 个 RTT。
+- **流式每 RPC 两个 subject**：`reqInbox`（C→S）与 `respInbox`（S→C），每个方向只有一个发布者，天然有序且流粘性稳定。两侧都池化订阅：客户端一条 `*.<stream>.resp`，服务端一条 `*.<route>.req`，订阅足迹与并发无关。
 - **open 走 procedure subject**：`<prefix>.<service>.<method>`，queue group 只在“选择实例”时生效。
-- **自建帧协议**：`open / ready / headers / msg / close-send / end / cancel / credit / ping`。
-- **显式 `ready` 握手**：服务端注册好请求路由，并在 `ready` 中返回自己分配的 `reqInbox`，客户端才向该 subject 发后续数据，消除 NATS 的“无订阅即丢弃”竞态；`open` 是 `ready` 之前唯一允许发布的帧。
-- **终止即 connect 的 end-stream message**：`end` 的 payload 是 `{"error": …, "metadata": …}`，状态码与 trailer 一次到达，不再有 `Connect-Code` / `Connect-Trailer-*`。
+- **流式自建帧协议**：`open / ready / headers / msg / close-send / end / cancel / credit / ping`。
+- **流式显式 `ready` 握手**：服务端注册好请求路由，并在 `ready` 中返回自己分配的 `reqInbox`，客户端才向该 subject 发后续数据，消除 NATS 的“无订阅即丢弃”竞态；`open` 是 `ready` 之前唯一允许发布的帧。
+- **终止即 connect 的 end-stream message**：流式的 `end` 与一元的错误响应共用 `{"error": …, "metadata": …}`，状态码与 trailer 一次到达。
 - **双向 credit 窗口**：端到端背压；窗口被违反时由 NATS 的慢消费者检测兜底并暴露为 `DataLoss`。
-- **一元、服务端流、客户端流、双向流**共用同一套机制；bidi 自 v0.1 起提供，自 v0.2 起不再标记 experimental。
+- **两种形态、四种流型**：一元走单消息，服务端流/客户端流/双向流走帧；bidi 自 v0.2 起不再标记 experimental。
 - **诚实的语义**：core NATS 是 at-most-once，序号缺口会映射为 `DataLoss`，不做静默重试。
 
 完整设计见 [docs/design.md](docs/design.md)，线协议规范见 [docs/protocol.md](docs/protocol.md)。
 
-## 协议版本 3（原型，默认关闭）
+## 单消息一元
 
-`WithProtocolVersion3` 把一元调用改成「一条请求、一条响应」：没有 `open`/`ready`，也没有每调用的 `reqInbox`，happy path 从 5 条消息、2 个 RTT 降到 2 条消息、1 个 RTT。取消不再走 `cancel` 帧，而是服务级 subject `<prefix>.<service>._cancel.<streamID>`：客户端从自己的响应 inbox 派生 key，服务端每个服务一条常数订阅（不参与 queue group，未持有该调用的副本只做一次 map 查表后丢弃）。
+一元调用不是帧：客户端把一条消息发布到 `<prefix>.<service>.<method>`，服务端把一条响应发布到请求方给出的 `respInbox`。请求与响应都不带 `Connect-Frame`，版本 header 为 `1`；成功响应带 `Connect-Res-*` 与 `Connect-Trailer-*`，错误响应用 `Connect-Error-Code` / `Connect-Error-Message`，正文仍是 connect 的 end-stream message，因此 `details` 与 `debug` 不丢失。
 
-定位与限制：
+判别是结构性的：没有 `Connect-Frame` 即单消息一元；声明为 `unary` 的帧式 `open` 以 `Unimplemented` 拒绝，流式方法收到单消息请求同样拒绝。两者不互相降级。
 
-- **仅一元**。流式调用完全按版本 2 的帧形态执行，即使两端都开启该选项。
-- **默认关闭**。不设置时行为与 v0.2 一致；开启需客户端与服务端同时设置。
-- **硬切，不互通**。v3 服务端对 v2 的一元请求回 `Unimplemented`，v2 服务端对 v3 的一元请求同样；不做双解析、不做能力协商、不提供灰度互通模式。
-- **取消不绑定调用者身份**。有效边界是 NATS 账号与 ACL（一个应用一套账号，调用方 `subscribe` 仅限自己的 inbox），细节与残余风险见 [`docs/decisions.md`](docs/decisions.md)「Q3 补充：取消的可信边界」。
-- **运维前提**。调用方需有 `publish: <prefix>.<service>._cancel.>` 权限；方法名不得以 `_cancel/` 开头（v3 的 `Mount` 以 `InvalidArgument` 拒绝），名字恰好是 `_cancel` 仍合法。
-- **未验证**。route/leaf 拓扑、网络分区与跨机器 RTT 均未测；版本 3 不是 v0.2.0 的发布承诺。
+取消走服务级 subject `<prefix>.<service>._cancel.<streamID>`：客户端从自己的响应 inbox 派生 key，服务端每个服务一条常数订阅（不参与 queue group，未持有该调用的副本只做一次 map 查表后丢弃）。流式调用保留 `reqInbox` 上的 `cancel` 帧。
 
-本机 loopback、外部 `nats-server`、双连接下的一元对比（来源 [`docs/decisions.md`](docs/decisions.md)「Q3 实测结论」）：
+相对 v0.2 的帧式一元（历史数据，仅用于理解收益；来源 [`docs/decisions.md`](docs/decisions.md)「Q3 实测结论」）：
 
-| | v2 | v3 |
+| | v0.2 帧式一元 | v1 单消息一元 |
 |---|---|---|
 | 每调用消息数 | 5.00 | 2.00 |
 | 顺序延迟 | ≈126µs | ≈96µs |
 | 饱和吞吐（96–384 goroutine） | 基准 | 2.0–2.3× |
 
 以上是本机 CPU/loopback 成本，不是跨机器、跨网络或跨版本的性能承诺。
+
+运维前提与边界：
+
+- 调用方需有 `publish: <prefix>.<service>._cancel.>` 权限；方法名不得以 `_cancel/` 开头（`Mount` 以 `InvalidArgument` 拒绝），名字恰好是 `_cancel` 仍合法。
+- **取消不绑定调用者身份**。有效边界是 NATS 账号与 ACL（一个应用一套账号，调用方 `subscribe` 仅限自己的 inbox），细节与残余风险见 [`docs/decisions.md`](docs/decisions.md)「Q3 补充：取消的可信边界」。
+- **未验证**。route/leaf 拓扑、网络分区、跨机器 RTT，以及网关是否限流 `_cancel.>` 均未测。
 
 ## API
 
@@ -101,7 +103,6 @@ WithMaxConcurrentCalls(1024) // 服务端与客户端通用；0 = 不限
 WithSendStallTimeout(0) // 0 = 关闭
 WithLogger(nil)         // nil = 不输出日志
 WithMetrics(Metrics{})  // 零值 = 不回调
-WithProtocolVersion3()  // 一元走 v3 单消息；流式仍为 v2 帧；默认关闭
 ```
 
 [`example_test.go`](example_test.go) 中的 `ExampleNewTransport`、`ExampleMount` 与 `ExampleWithMetrics` 展示客户端、服务端与指标接线，`go test` 会编译它们（示例假定 `nats.DefaultURL` 上有可用的 NATS）。
@@ -113,12 +114,15 @@ WithProtocolVersion3()  // 一元走 v3 单消息；流式仍为 v2 帧；默认
 ```
 connectnats-go/
 ├── connectnats.go      # Option、默认值与校验
-├── transport.go        # connect.Transport 实现
-├── client_stream.go    # 客户端流：open、reader、Send/Receive/Close
+├── transport.go        # connect.Transport 实现：一元走单消息，流式走帧
+├── unary.go            # 单消息一元的 header 与错误常量
+├── unary_client.go     # 单消息一元客户端：请求/响应各一条消息
+├── unary_server.go     # 单消息一元服务端：校验、取消、Shutdown
+├── client_stream.go    # 流式客户端：open、reader、Send/Receive/Close
 ├── message.go          # 收发消息的编解码与压缩（客户端/服务端共用）
 ├── server.go           # Mount、Service、Shutdown
-├── server_dispatch.go  # open 校验、并发信号量、按服务路由
-├── server_stream.go    # 服务端流：ready、Receive/Send、finalize
+├── server_dispatch.go  # 单消息/帧分派、open 校验、并发信号量
+├── server_stream.go    # 流式服务端：ready、Receive/Send、finalize
 ├── wire.go             # 帧编解码与校验
 ├── header.go           # header 常量、canonicalize、错误构造
 ├── metadata.go         # 用户 metadata ↔ Connect-Req-/Connect-Res-
@@ -133,7 +137,9 @@ connectnats-go/
 ├── errors.go           # 错误映射与 scrub
 ├── observability.go    # CallInfo 辅助：ServerInfo / ClientInfo
 ├── doc.go
-├── stream_test.go      # 服务端流 / 客户端流的集成测试
+├── stream_test.go      # 流式服务端/客户端的集成测试
+├── unary_test.go       # 单消息一元：往返、错误、取消、Shutdown、指标
+├── singlemessage_test.go # 手写单消息的测试驱动（rawUnaryCall）
 ├── bidi_test.go        # 双向流集成测试
 ├── flow_test.go        # 窗口/credit、超窗、慢消费者、丢帧检测
 ├── stall_test.go       # WithSendStallTimeout 的客户端/服务端停滞
@@ -166,13 +172,13 @@ connectnats-go/
 
 M0–M8 已落地。剩余或后续工作见 [docs/development-plan.md](docs/development-plan.md)。
 
-## 已知限制与非目标（v1）
+## 已知限制与非目标（1.0）
 
 - **at-most-once**：core NATS 不重传，序号缺口报 `DataLoss`；需要可靠投递时用 JetStream 或应用层确认，不做断点续传。
 - **单条消息 ≤ `max_payload`**：超出映射为 `ResourceExhausted`，v1 不做分块（chunk）。
 - 不做传输层自动重试；是否重试由调用方按 `connect.Code` 与 `Spec.IdempotencyLevel` 决定。
 - 不实现 NATS micro 服务发现协议；不替代 NATS 自身的鉴权、TLS、账号体系。
-- 若账号 ACL 使用 `allow_responses`，默认每个请求只允许 1 个响应；服务端流/双向流需放宽 `max`。v2 的请求 inbox 由服务端分配，客户端还需要显式 `publish: <inboxPrefix>.>`（或收窄到 `*.req` 子树），因为后续帧不再是对 `open` 的响应。
+- 若账号 ACL 使用 `allow_responses`，默认每个请求只允许 1 个响应；服务端流/双向流需放宽 `max`。流式调用的请求 inbox 由服务端分配，客户端还需要显式 `publish: <inboxPrefix>.>`（或收窄到 `*.req` 子树），因为后续帧不再是对 `open` 的响应。一元调用不需要这两项。
 
 ## 结果不确定性与重试
 
@@ -181,7 +187,7 @@ core NATS 是 at-most-once，传输层无法判断业务是否已执行。调用
 | 阶段 | 客户端可观察 | 业务是否可能已执行 | 建议 |
 |---|---|---|---|
 | 请求未派发（入参/配置错误、无订阅） | `InvalidArgument`/`Unavailable` | 否 | 可按幂等性重试 |
-| 已发布 `open` 但未收到 `ready` | `Unavailable`/超时 | 可能 | 仅幂等操作可重试 |
+| 已发布请求但未收到响应（流式为 `open` 未等到 `ready`，一元为请求已发出） | `Unavailable`/超时 | 可能 | 仅幂等操作可重试 |
 | 服务端已接收、handler 未执行 | 客户端不可区分 | 否 | 不假设 |
 | handler 执行中 | 客户端不可区分 | 部分 | 不假设 |
 | **业务已提交、响应丢失** | `Unavailable`/`Canceled`/`DataLoss` | **是** | 用业务幂等键去重 |
@@ -218,11 +224,12 @@ replace connectrpc.com/connect/v2 => ../connect-go
 | 文档 | 内容 |
 |---|---|
 | [docs/design.md](docs/design.md) | 总体架构、客户端/服务端、双向流、流控、错误、安全 |
-| [docs/protocol.md](docs/protocol.md) | subject、帧、header、状态载荷、序号与 credit 的规范 |
+| [docs/protocol.md](docs/protocol.md) | 唯一的 v1 线协议：单消息一元、流式帧、header、状态载荷、序号与 credit |
 | [docs/development-plan.md](docs/development-plan.md) | M0–M8 里程碑、任务 ID、验收标准、测试矩阵、CI 门禁 |
 | [docs/decisions.md](docs/decisions.md) | 关键取舍与备选方案 |
 | [docs/v0.2-gap-analysis.md](docs/v0.2-gap-analysis.md) | v0.2 差异分析、协议状态表与 P0 实施计划 |
-| [CHANGELOG.md](CHANGELOG.md) | 版本变更与 v0.1.0 已知限制 |
+| [docs/v1.0-release-checklist.md](docs/v1.0-release-checklist.md) | 1.0.0 发布门禁清单 |
+| [CHANGELOG.md](CHANGELOG.md) | 版本变更与 1.0.0 发布说明 |
 
 ## 许可证
 

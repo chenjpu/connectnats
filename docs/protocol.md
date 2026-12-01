@@ -146,11 +146,11 @@ service 名本身含 `.`（如 `connect.ping.v1.PingService`），因此订阅 `
 
 ```
 header:
-  Connect-Frame: <frame-name>
-  Connect-Protocol-Version: 2          # open 必需，ready 回显
+  Connect-Frame: <frame-name>          # 单消息一元没有这一行
+  Connect-Protocol-Version: 1          # 单消息请求与 open 必需，ready 可选回显
   ...（见 §5）
 payload:
-  由 Connect-Frame 决定（见 §4）
+  由 Connect-Frame（或无帧的单消息请求）决定（见 §4、§13）
 ```
 
 - 发送方 MUST 使用带 header 的发布（`PublishMsg` / `RespondMsg`），MUST NOT 使用 `Publish(subject, data)` 这类无 header 形式。

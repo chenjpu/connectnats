@@ -2,15 +2,16 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [1.0.0] - 未发布
 
 ### 变更
 
+- **协议统一为 v1（破坏性）**：一元调用改为单消息——一条请求、一条响应，无 `open`/`ready`/每调用 `reqInbox`，happy path 2 条消息、1 个 RTT；取消改为服务级 `<prefix>.<service>._cancel.<streamID>`，每个服务一条常数订阅（不参与 queue group）、无 ack。流式调用保留帧形态。两种形态都声明 `Connect-Protocol-Version: 1`，由 1.0.0 冻结；帧式一元的入口已删除，用错形态得到 `Unimplemented`。本机 loopback 双连接实测（相对 v0.2 帧式一元）：每调用 2.00 对 5.00 条消息，饱和吞吐 2.0–2.3×，顺序延迟 1.18–1.30×——本机数字，不是跨机器承诺。
 - **默认单消息上限改为 4 MiB**：`WithReadMaxBytes` 的默认值从 0（不限）改为 4 MiB，与 connect 的 HTTP 传输一致；需要更大消息时显式调大或设为 0。超限仍为 `ResourceExhausted`。
 - **每流字节预算（`WithStreamMaxBytes`）**：限制一个流中尚未被应用取走的 payload 字节总量，超限以 `ResourceExhausted` 终止该流。默认关闭；`WithWindow(0)` 时必须在两侧显式设置，否则 `NewTransport`/`Mount` 返回配置错误。
 - **`WithMaxConcurrentCalls` 同时约束客户端**：除服务端并发处理数外，现在也限制单个 Transport 的活跃流数，默认 1024；超限时 `NewClientStream` 立即返回 `ResourceExhausted` 且不注册路由。`0` 表示不限；服务端此前对 `0` 会拒绝所有调用，此版本修正为不限。
 - **客户端响应 inbox 池化**：每个 `Transport` 只订阅一条 `<inboxPrefix>.<transportToken>.*.resp`，每个 RPC 只注册一个 `streamToken` 路由，订阅足迹与并发无关（ADR-028）。
-- **服务端请求 inbox 池化，线协议升至 v2（破坏性）**：每个 `Service` 只订阅一条 `<inboxPrefix>.<instanceToken>.*.req`；`open` 不再携带 `Connect-Request-Subject`，改由 `ready` 返回服务端分配的完整请求 subject。v2 服务端拒绝 v1 的 `open`（`Unimplemented`），v0.1 客户端与 v0.2 服务端完全不互通；升级必须同时更新两端或隔离 subject 前缀（ADR-029）。
+- **服务端请求 inbox 池化（破坏性）**：每个 `Service` 只订阅一条 `<inboxPrefix>.<instanceToken>.*.req`；`open` 携带的 `Connect-Request-Subject` 被忽略，改由 `ready` 返回服务端分配的完整请求 subject。订阅足迹不再随并发增长（ADR-029）。
 - **协议文档补齐状态机与迟到帧语义**：`protocol.md` §12 新增客户端/服务端状态表与「帧 × 状态」矩阵；明确 `end`/`cancel` 之后的迟到帧在移除池路由后不可见、不计数（D4），并记录 `credit`/`ping` 在 `ready` 之前到达时接收方当前的宽容行为。
 - **bidi 退出 experimental（ADR-030）**：双向流与其余三种流型共用同一套会话、credit、终止与保活机制，README、包文档与设计文档不再标记 experimental。无 API、无线协议、无默认值变化；v0.1.0 的历史条目保留当时的声明。
 - **结果不确定性与重试语义**：`README` 新增六阶段表与重试规则，`design.md` §12.4 与包文档声明「已提交但响应丢失」无法从传输层区分；`DataLoss` 只表示消息缺失，不表示业务未执行。无 API 或线协议变化。
@@ -20,20 +21,27 @@
 - `WithStreamMaxBytes`：接收缓冲的本地上界，客户端与服务端都生效；按压缩后的线上字节计数，不含 header。
 - `StreamMetrics.PendingMessages`/`PendingBytes`：流结束时仍未被应用消费的消息数与 payload 字节数，在 `StreamEnded` 回调中报告。
 - 指标补齐到十项（活跃流与流时长由 Started/Ended 推导）：新增 `StreamMetrics.StartedAt`/`Duration`/`OpenLatency`/`SendWait` 时序字段与 `Metrics.StreamReady` 回调；新增 `DroppedMessages`（本流队列溢出）、`ProtocolErrors`（本地帧/header/状态违规，`DataLoss` 与业务错误不计）、`ReconnectFailure`（结束时连接仍在重连的 `Unavailable` 调用）与 `Subscriptions`。
-- `Transport.SubscriptionCount()` 与 `Service.SubscriptionCount()`：报告本侧订阅足迹（Transport 恒为 1；Service 为服务数 + 1，开启版本 3 时再为每个服务加一条取消订阅），与并发无关，`Close`/`Shutdown` 后为 0。
+- `Transport.SubscriptionCount()` 与 `Service.SubscriptionCount()`：报告本侧订阅足迹（Transport 恒为 1；Service 为服务数 + 1，另加每个服务一条 `_cancel.>` 取消订阅），与并发无关，`Close`/`Shutdown` 后为 0。
 - **可运行示例 `example/`**：参考 connect-go 的 `internal/example`，提供 `PingService` 的 `.proto`、生成代码、`server` 与 `client` 两个命令，覆盖一元、客户端流、服务端流与双向流；`go test ./example/...` 用进程内 NATS 跑通全部四种 RPC，不依赖外部进程。示例与库在同一 module 内，因此常规构建与测试门禁会持续覆盖它。
 - **故障注入与夜间长稳**：`fault_test.go` 覆盖「服务端在 `ready` 前消失」与「业务提交后实例失联」，两者都只能以 `Unavailable` 结束；`soak_test.go` 由 `CONNECTNATS_SOAK_DURATION` 开启，`nightly.yml` 新增独立 soak job（默认 1 小时、带 `-race`）。长稳在截止前停止发新调用，因此任何错误都判失败，并在运行中比对堆与 goroutine 增长。route/leaf 拓扑测试暂缓（2026-12-02 裁决，环境不具备）。
-- **协议版本 3 的单消息一元（原型，默认关闭）**：`WithProtocolVersion3` 去掉一元调用的 `open`/`ready` 握手与每调用 `reqInbox`，happy path 从 5 条消息、2 个 RTT 降到 2 条消息、1 个 RTT；取消改为服务级 `<prefix>.<service>._cancel.<streamID>`，每个服务一条常数订阅（不参与 queue group）、无 ack。仅覆盖一元，流式仍走版本 2 帧；与版本 2 的一元硬切不互通（双向 `Unimplemented`，无协商、无双解析），开启需两端同时设置。本机 loopback 双连接实测：每调用 2.00 对 5.00 条消息，饱和吞吐 2.0–2.3×，顺序延迟 1.18–1.30×——本机数字，不是跨机器承诺。
 
-### 升级说明（v0.1 → v0.2，破坏性）
+### 删除
 
-- 协议硬切到 v2，v0.1 与 v0.2 不互通；客户端与服务端必须同时升级。v2 服务端对 v1 的 `open` 返回 `Unimplemented`。v1.0.0 之前不承诺任何跨版本兼容，也不提供兼容矩阵；版本不匹配统一以 `Unimplemented` 快速失败。
-- `open` 不再携带 `Connect-Request-Subject`；服务端在 `ready` 中返回分配的请求 subject。客户端在 `ready` 之前只能发送 `open`。
+- `WithProtocolVersion3`（自一元改为单消息后一直是无效果的空操作）。
+- 帧式一元的服务端入口与测试开关；一元只能走单消息，流式只能走帧。
+- `Connect-Protocol-Version` 的 `2`/`3` 字面量与 `v3_*.go` 文件名；源码统一为 `unary_*` 与 `protocolVersion = 1`。
+
+### 升级说明（0.x → 1.0.0，破坏性）
+
+- 1.0.0 是第一份冻结的线协议规范。0.x 的线协议没有稳定承诺（v0.1 的每调用 `reqInbox`、v0.2 的服务端分配 `reqInbox`、以及原型中的单消息一元），与 1.0.0 不互通；升级时客户端与服务端必须同时进行。
+- `Connect-Protocol-Version` 统一为 `1`：缺失或不可解析为 `InvalidArgument`，不等于 `1` 为 `Unimplemented`。一元调用没有 `open`，版本在请求 header 上；流式的版本在 `open` 上。
+- 一元只能发单消息，流式只能发帧；用错形态以 `Unimplemented` 拒绝，不会落回另一种形态。
+- 流式 `open` 不再携带 `Connect-Request-Subject`；服务端在 `ready` 中返回分配的请求 subject。客户端在 `ready` 之前只能发送 `open`。
 - 服务端每个 `Service` 只保留一条 `<inboxPrefix>.<instanceToken>.*.req` 订阅；请按此调整 NATS ACL 与 `max_subscriptions` 预期，订阅足迹不再随并发增长。
 - 默认值：`WithReadMaxBytes` 为 4 MiB；`WithStreamMaxBytes` 默认关闭（`WithWindow(0)` 时必须显式设置）；`WithMaxConcurrentCalls(0)` 表示不限。
 - 新增 `Transport.Close` / `Transport.Shutdown`；不会关闭调用方持有的 `*nats.Conn`。
-- 版本 3 是可选原型，默认仍是版本 2；开启后一元调用与版本 2 不互通（混用得到 `Unimplemented`），流式调用仍互通。开启时调用方需要 `publish: <prefix>.<service>._cancel.>` 权限，且方法名不得以 `_cancel/` 开头。
-- 完整发布门禁与回滚步骤见 [`docs/v0.2-release-checklist.md`](docs/v0.2-release-checklist.md)。按 2026-12-02 裁决，CI/nightly 与发版动作搁置，`v0.2.0` 尚未打 tag；route/leaf 拓扑与网络分区未验证。
+- 一元取消需要调用方 `publish: <prefix>.<service>._cancel.>` 权限，且方法名不得以 `_cancel/` 开头；名字恰好是 `_cancel` 仍合法。
+- 完整发布门禁与回滚步骤见 [`docs/v1.0-release-checklist.md`](docs/v1.0-release-checklist.md)。按 2026-12-02 裁决，CI/nightly 与发版动作搁置，`v1.0.0` 尚未打 tag；route/leaf 拓扑与网络分区未验证。
 
 ## [v0.1.0] - 2026-11-30
 
