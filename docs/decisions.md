@@ -1083,4 +1083,24 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **未覆盖**：`-race`、nightly soak（1 小时）、nightly 集群任务、发布动作。
 - **影响**：`docs/v0.2-release-checklist.md` 第 2、3 节标记搁置；不创建 `v0.2.0` tag，不写发布日期。
 
+### Q8 micro（`$SRV`）兼容裁决（2026-12-02）
+
+**结论**：1.0 不实现 NATS micro 兼容；记录为 1.0 之后的可选能力，以 opt-in 适配器交付。规范口径确认为 `nats.go/micro` 的 `$SRV.PING` / `$SRV.INFO` / `$SRV.STATS` JSON 协议（`io.nats.micro.v1.*_response`），不是 NATS Server 的 `/varz`、`/connz`，也不是 OTel 指标。
+
+- **不纳入 1.0 的原因**：
+  - `$SRV` 位于独立命名空间，不改变 `<prefix>.<service>.<method>` 数据面；1.0 冻结后再加不破坏 v1 wire 契约，晚做不欠技术债。
+  - micro 的 endpoint 统计是单请求单响应模型；四类流里 client-stream / bidi 的“一条请求”口径（一条流还是一条消息、处理时间如何累计）需要先定死，属于新的冻结面。
+  - 每个实例必须对 `$SRV.PING|INFO|STATS` 及其 `<name>`、`<name>.<id>` 变体应答，且**不能**走 queue group；这会增加订阅足迹、`Shutdown` 清理和 `subscribe` 权限白名单（`$SRV.>`），与 ADR-028/029 的足迹结论需要一起重新验收。
+  - 当前 1.0 正在收口“唯一 v1”（V2-P12 C1–C5），不宜同时冻结第二个外部 schema。
+- **1.0 之后的建议形态**：
+  - 新增 opt-in 选项（如 `WithMicroDiscovery(...)`），默认关闭；关闭时零订阅、零行为变化。
+  - 复用现有 `Metrics` 回调作为唯一计数源，不引入第二套计数器。
+  - 只承诺发现（`PING`/`INFO`）与可映射统计（每 endpoint 请求数、错误数、总处理时长）；流式按“一条流 = 一次请求”计数，并在文档中写明裁剪。
+  - `ServiceID` 复用 Mount 的实例 token；`name` / `version` / `metadata` 显式配置，不推断。
+- **待确认（进入实现任务前）**：
+  1. 所有 Mount 服务都发布，还是由选项逐个服务选择；
+  2. streaming 的 `num_requests` 与 `processing_time` 口径；
+  3. `$SRV.>` 的订阅权限如何写进部署前提（只影响 subscribe 白名单）。
+- **影响**：`docs/design.md` §1.3 保持非目标、§13.4 作为后续扩展；1.0 的 README / CHANGELOG 不宣称 micro 支持；本轮不新增任何 `$SRV` 订阅、选项或测试。
+
 
