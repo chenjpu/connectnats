@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -452,4 +453,53 @@ func TestCancelSubjectDoesNotOverlapMethodSubjects(t *testing.T) {
 	publish(cancelCallSubject(testSubjectPrefix, service, "abc123"))
 	expect(wildcard, "cancel subject")
 	expectNone(exact, "method subject")
+}
+
+// TestMountReservesTheCancelSubtree pins the registration-time guard: under
+// version 3 a method named _cancel/<sub> maps into the cancellation subtree, so
+// Mount refuses it. A method named exactly _cancel stays legal on both versions,
+// and version 2 never needs the guard because it has no cancellation
+// subscription.
+func TestMountReservesTheCancelSubtree(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	cases := []struct {
+		name      string
+		procedure string
+		version3  bool
+		wantErr   bool
+	}{
+		{"plain cancel method on version 3", "/acme.ping.v1.PingService/_cancel", true, false},
+		{"cancel subtree on version 3", "/acme.ping.v1.PingService/_cancel/status", true, true},
+		{"cancel subtree on version 2", "/acme.ping.v1.PingService/_cancel/status", false, false},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			server := connect.NewServer()
+			server.Register(echoMethod(testCase.procedure, ""))
+			var options []Option
+			if testCase.version3 {
+				options = append(options, WithProtocolVersion3())
+			}
+			service, err := Mount(conn, server, options...)
+			if testCase.wantErr {
+				if err == nil {
+					_ = service.Shutdown(context.Background())
+					t.Fatalf("Mount accepted %q", testCase.procedure)
+				}
+				if !strings.Contains(err.Error(), cancelToken) {
+					t.Fatalf("error %q does not name the reserved token", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Mount: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := service.Shutdown(context.Background()); err != nil {
+					t.Errorf("Shutdown: %v", err)
+				}
+			})
+		})
+	}
 }

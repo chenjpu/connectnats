@@ -873,6 +873,8 @@ v2 的取消是帧（`Connect-Frame: cancel` 发到该调用的 `reqInbox`），
 
 **已实测的结构事实（in-process）**：精确订阅 `…_cancel` 与通配 `…_cancel.>` 互不投递；方法名恰好为 `_cancel` 的方法与取消 subject 不会互相投递。因此「需要更硬的保留标记以防撞车」这一理由不成立，选择只关乎可读性。常驻测试见 `TestCancelSubjectDoesNotOverlapMethodSubjects`。
 
+**落地（V2-P10-D）**：真正会被取消子树吞掉的是 `_cancel/<子路径>` 这种带斜杠的方法名，其 subject 形如 `<prefix>.<service>._cancel.status`，与取消广播同形。版本 3 的 `Mount` 以 `InvalidArgument` 拒绝它，版本 2 不做限制；名字恰好为 `_cancel` 的方法两侧都合法（`TestMountReservesTheCancelSubtree`）。proto 层构不成边界：`protoc` 接受首下划线标识符，`buf lint` 的 STANDARD 规则只是报错，手写 `connect.Spec` 可以完全绕过，所以校验只能在 `Mount`。
+
 ### V2-P1-5 兼容矩阵：待裁决项（2026-12-02）
 
 先把待裁决的口径记在这里，再动手改代码或文档正文；未收到明确指令前不改线协议、不改错误码。每项裁决后把状态改为「已裁决」，并在文末「裁决记录」写结论。

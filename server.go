@@ -118,8 +118,15 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		if _, duplicate := routes[subject]; duplicate {
 			return nil, fmt.Errorf("connectnats: procedure %q and another method map to subject %q", spec.Procedure, subject)
 		}
+		service, method, _ := splitProcedure(spec.Procedure)
+		if opts.protocolVersion3 && reservedCancelMethod(method) {
+			return nil, errorf(
+				connect.CodeInvalidArgument,
+				"connectnats: mount %q: method %q is reserved for version 3 call cancellation",
+				spec.Procedure, method,
+			)
+		}
 		routes[subject] = spec
-		service, _, _ := splitProcedure(spec.Procedure)
 		byService[service] = append(byService[service], spec)
 	}
 	services := make([]string, 0, len(byService))

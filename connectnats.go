@@ -404,6 +404,11 @@ func WithSendStallTimeout(timeout time.Duration) Option {
 // the service receives the cancel. That is a deliberate trade: the happy path
 // stays at two messages and one round trip, and the cancellation path costs
 // one message per replica.
+//
+// The cancellation subtree lives under each service, so Mount rejects a method
+// named _cancel/<sub> (for example _cancel/status) while this option is set: its
+// subject would fall inside that subtree. A method named exactly _cancel stays
+// legal, because the cancellation wildcard requires a token after _cancel.
 func WithProtocolVersion3() Option {
 	return optionFunc(func(settings *options) { settings.protocolVersion3 = true })
 }

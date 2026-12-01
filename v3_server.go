@@ -35,6 +35,16 @@ func cancelServiceSubject(prefix, service string) string {
 	return prefix + "." + service + "." + cancelToken + ".>"
 }
 
+// reservedCancelMethod reports whether a procedure's method name collides with
+// the version 3 cancellation subtree. A method named "_cancel" is safe: the
+// cancellation wildcard requires a token after "_cancel", so the two subjects
+// never overlap. A slashed method such as "_cancel/status" is not safe: its
+// subject is <prefix>.<service>._cancel.status, which matches the cancellation
+// wildcard, so every cancel would also look like a call to that method.
+func reservedCancelMethod(method string) bool {
+	return strings.HasPrefix(method, cancelToken+"/")
+}
+
 // streamIDFromResponseInbox extracts the per-call token from a version 2 style
 // response inbox: <inboxPrefix>.<transport>.<streamID>.resp. A version 3 client
 // reuses that shape, so the server can address the call's cancellation without
