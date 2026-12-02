@@ -101,11 +101,13 @@ D:\go-tpl\bin\nats-server.exe -m 8222 -js -sd C:\tmp\js
 
 ## 8. 备份
 
-仓库已推送到 `origin`（`github.com/chenjpu/connectnats`），完整历史同时保留在本地。remote 不是备份：误 force-push 或账号丢失都会带走历史，异地备份仍用 bundle：
+仓库已推送到 `origin`（`github.com/chenjpu/connectnats`），完整历史同时保留在本地。两个故障域足以覆盖整机故障，因此不做周期性异地备份（`docs/decisions.md`「备份裁决」）。
+
+如确有归档或迁移需要，可手动生成一次 bundle：
 
 ```powershell
 git bundle create E:\backup\connectnats-go-$(Get-Date -Format yyyyMMdd).bundle --all
 git bundle verify E:\backup\connectnats-go-<date>.bundle
 ```
 
-bundle 是完整历史（含分支与 tag）的单文件备份，可在任意机器用 `git clone <file>.bundle` 还原。
+bundle 是完整历史（含分支与 tag）的单文件快照，可在任意机器用 `git clone <file>.bundle` 还原。它不替代 `origin`，也不设刷新周期。

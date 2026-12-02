@@ -496,7 +496,7 @@ go test -run Example ./...        # 文档示例可编译
 
 | 任务 ID | 内容 | 状态 |
 |---|---|---|
-| V2-P14-A | 异地备份：`git bundle create` 到仓库外介质，命令写入 `dev-environment.md` | 待办（需用户确认介质） |
+| V2-P14-A | 异地备份：`git bundle create` 到仓库外介质 | 已取消（2026-12-02 裁决：GitHub remote 已覆盖整机故障，接受托管方风险；见 `decisions.md`「备份裁决」） |
 | V2-P14-B | micro 线上形状回归：`micro_wire_test.go` 以字面量断言 PING/INFO 字节与 STATS 两级键序，防 `nats.go/micro` 漂移 | 已完成 |
 | V2-P14-C | `docs/dev-environment.md`：工具链路径、PowerShell 门禁命令、换行与编码、提交签名、`-race` 替代路径 | 已完成 |
 | V2-P14-D | 三份 RFC 输入文档移出仓库，归档到 `E:\Opensource\rpc-labs\_archive\v0.2-rfc-inputs\`，`decisions.md` 记录路径 | 已完成 |
@@ -529,7 +529,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P16-G | P2 | 文档漂移与冻结边界：修正 README 的 `-race` 表述、`development-plan` §1 的 micro 非目标、`doc.go` 的里程碑措辞；`protocol.md` 增加「什么会触发 v2」 | 旧描述 grep 为空；文档互链一致 | 待办 |
 | V2-P16-H | P2 | 真实流量：至少一个内部服务 dogfood 一周，或 24 小时 soak；记录 p99、`DataLoss`/`Unavailable`/`ResourceExhausted`、内存与 goroutine | 报告落到 `docs/` 或发布清单证据列 | 待办（需部署环境） |
 
-**建议顺序**：先 A/B 解除发布链路阻塞，再 C/D/E/F 补生产语义，最后 G/H。A 的模块路径与 F 的默认值需要用户裁决；C 的看门狗是否新增 API 也需要裁决。异地备份仍由 V2-P14-A 跟踪，不在此表重复。
+**建议顺序**：先 A/B 解除发布链路阻塞，再 C/D/E/F 补生产语义，最后 G/H。A 的模块路径与 F 的默认值需要用户裁决；C 的看门狗是否新增 API 也需要裁决。V2-P14-A 已按「备份裁决」取消，不在此表重复。
 
 **与发布清单的关系**：A/B 是 `v1.0-release-checklist.md` §2 解除搁置的前置条件；A 的 proxy 核对对应 §3；C/D/E/F 的结论要回填 §1 的证据列；G 完成前不认为「文档与实现一致」这一项真正通过。
 
