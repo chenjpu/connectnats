@@ -1136,7 +1136,9 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 ### nightly 集群证据裁决（2026-12-02）：自包含 3 节点，不依赖外部 secrets
 
-**结论**：nightly 的 `cluster` job 在 runner 内用 `nats:2` service containers 起 3 个 route 互联的节点，测试连接发布到宿主机的 4225/4226/4227。`CONNECTNATS_CLUSTER_URL` 仍可由 secret 覆盖，用于指向真实部署。
+**结论**：nightly 的 `cluster` job 在 runner 内用 `nats:2` 容器起 3 个 route 互联的节点，测试连接发布到宿主机的 4225/4226/4227。`CONNECTNATS_CLUSTER_URL` 仍可由 secret 覆盖，用于指向真实部署。
+
+**为什么不是 `services:`**（2026-12-02 修正）：最初写成 `services` 加 `options: --cluster ...`，并以为 `options` 会追加在镜像名之后成为容器参数。查 runner 源码（`DockerCommandManager.DockerCreate`）后否证：`ContainerCreateOptions` 被放在镜像名**之前**，是 `docker create` 的 flag，`--cluster` 会被 docker 当作未知 flag 直接失败。`services` 也没有 `command` 键。改为挂载配置文件同样不可行——service container 在 `actions/checkout` 之前启动，仓库里的配置那时还不存在，docker 会把不存在的文件路径创建成目录。所以节点改在 checkout 之后用一条 `docker run` 步骤启动，参数语义与本地完全一致。
 
 **理由**：
 

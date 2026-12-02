@@ -1,8 +1,8 @@
 name: nightly
 
-# The cluster job starts a three-node NATS cluster as service containers, so
-# the cross-node tests run on every scheduled build without repository secrets.
-# It is single-host with routes: interest propagation and route forwarding are
+# The cluster job starts a three-node NATS cluster on the runner, so the
+# cross-node tests run on every scheduled build without repository secrets. It
+# is single-host with routes: interest propagation and route forwarding are
 # exercised, WAN latency and network partitions are not. A real deployment can
 # still override CONNECTNATS_CLUSTER_URL with a secret. The soak job runs an
 # in-process NATS server and needs no deployment.
@@ -24,62 +24,48 @@ jobs:
   cluster:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # The cross-node tests need a real deployment. Instead of requiring
-    # repository secrets, the job starts a three-node NATS cluster as service
-    # containers; the tests connect through the published client ports. This is
-    # single-host with routes, not cross-machine: it exercises interest
-    # propagation and route forwarding, but not WAN latency or network
-    # partitions. A real deployment can still override CONNECTNATS_CLUSTER_URL
-    # with a secret.
-    #
-    # `services` has no `command` key, so the server flags go through `options`,
-    # which is appended as the container's arguments. Each server advertises the
-    # name Docker's network resolves, because the peer that dials a route uses
-    # the advertised URL, not the dialled one.
-    services:
-      nats-a:
-        image: nats:2
-        ports:
-          - 4225:4222
-          - 18225:8222
-        options: >-
-          --name nats-a
-          --cluster nats://0.0.0.0:6222
-          --cluster_advertise nats://nats-a:6222
-          --cluster_name nightly
-          --routes nats://nats-b:6222,nats://nats-c:6222
-      nats-b:
-        image: nats:2
-        ports:
-          - 4226:4222
-          - 18226:8222
-        options: >-
-          --name nats-b
-          --cluster nats://0.0.0.0:6222
-          --cluster_advertise nats://nats-b:6222
-          --cluster_name nightly
-          --routes nats://nats-a:6222,nats://nats-c:6222
-      nats-c:
-        image: nats:2
-        ports:
-          - 4227:4222
-          - 18227:8222
-        options: >-
-          --name nats-c
-          --cluster nats://0.0.0.0:6222
-          --cluster_advertise nats://nats-c:6222
-          --cluster_name nightly
-          --routes nats://nats-a:6222,nats://nats-b:6222
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
-      # Service containers have no usable health check in the scratch-based
-      # NATS image, so wait for the monitoring endpoints and assert that each
-      # server sees the other two as routes. Without this the tests could start
-      # before the cluster converges and fail for the wrong reason.
+      # `services` cannot run this image with flags: its `options` key becomes
+      # docker-create flags, not container arguments, and service containers
+      # start before checkout, so a config file cannot be mounted from the
+      # repository either. Start the nodes after checkout instead, where the
+      # arguments are ordinary docker-run arguments.
+      #
+      # Each server advertises the name the docker network resolves, because the
+      # peer that dials a route then uses that advertised URL. The image's
+      # entrypoint prepends `nats-server` when the first argument is a flag, so
+      # the flags below reach the server without naming it.
+      - name: Start a three-node cluster
+        run: |
+          set -euo pipefail
+          docker network create nats-nightly
+          start_node() {
+            local node="$1" client="$2" monitor="$3" peers="$4"
+            docker run -d --name "nats-$node" \
+              --network nats-nightly --network-alias "nats-$node" \
+              -p "127.0.0.1:${client}:4222" \
+              -p "127.0.0.1:${monitor}:8222" \
+              nats:2 \
+              --port 4222 \
+              --cluster nats://0.0.0.0:6222 \
+              --cluster_advertise "nats-$node:6222" \
+              --cluster_name nightly \
+              --routes "nats://${peers}" \
+              -m 8222
+          }
+          start_node a 4225 18225 "nats-b:6222,nats-c:6222"
+          start_node b 4226 18226 "nats-a:6222,nats-c:6222"
+          start_node c 4227 18227 "nats-a:6222,nats-b:6222"
+
+      # The image has no health check, so wait for the monitoring endpoints and
+      # assert that each server sees the other two as routes. Without this the
+      # tests could start before the cluster converges and fail for the wrong
+      # reason.
       - name: Verify the cluster formed
         run: |
           for addr in 127.0.0.1:18225 127.0.0.1:18226 127.0.0.1:18227; do
@@ -102,7 +88,7 @@ jobs:
 
       # CONNECTNATS_REQUIRE_CLUSTER makes the skip paths fail, so a broken or
       # unreachable deployment cannot be mistaken for a run that executed no
-      # cross-node test. Forks run the same service containers.
+      # cross-node test. Forks run the same cluster.
       - name: Cross-node acceptance
         run: go test -count=1 -timeout=60m ./...
         env:
@@ -118,6 +104,17 @@ jobs:
           CONNECTNATS_CLUSTER_USER: ${{ secrets.CONNECTNATS_CLUSTER_USER }}
           CONNECTNATS_CLUSTER_PASS: ${{ secrets.CONNECTNATS_CLUSTER_PASS }}
           CONNECTNATS_REQUIRE_CLUSTER: '1'
+
+      # A failed route check says nothing about why, and the runner discards the
+      # containers with the VM.
+      - name: Dump the server logs
+        if: failure()
+        run: |
+          docker ps -a
+          for node in a b c; do
+            echo "=== nats-$node ==="
+            docker logs "nats-$node" || true
+          done
 
   soak:
     runs-on: ubuntu-latest
@@ -140,4 +137,3 @@ jobs:
         run: go test -race -count=1 -run '^TestSoak$' -timeout=75m .
         env:
           CONNECTNATS_SOAK_DURATION: ${{ inputs.soak_duration || '1h' }}
-
