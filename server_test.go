@@ -443,8 +443,8 @@ func TestServerUnaryRoundTrip(t *testing.T) {
 	if got.spec.Procedure != testPingProcedure {
 		t.Errorf("Spec.Procedure = %q", got.spec.Procedure)
 	}
-	if got.protocol != protocolName {
-		t.Errorf("Protocol = %q, want %q", got.protocol, protocolName)
+	if got.protocol != ProtocolName {
+		t.Errorf("Protocol = %q, want %q", got.protocol, ProtocolName)
 	}
 	if got.codec != "proto" || got.requestEncoding != encodingIdentity || got.responseEncoding != encodingIdentity {
 		t.Errorf("codec/encodings = %q/%q/%q", got.codec, got.requestEncoding, got.responseEncoding)

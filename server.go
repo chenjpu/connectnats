@@ -28,8 +28,11 @@ import (
 	"github.com/nats-io/nuid"
 )
 
-// protocolName is the value reported in CallInfo.Protocol.
-const protocolName = "nats"
+// ProtocolName is the value this transport reports in
+// [connect.CallInfo.Protocol]. It is distinct from the HTTP transport protocol
+// names (connect, grpc, grpcweb), so interceptors and metrics that branch on
+// the protocol need a case for it.
+const ProtocolName = "nats"
 
 // mountFlushTimeout bounds the round trip Mount performs so that a freshly
 // created subscription is known to the NATS server before Mount returns.

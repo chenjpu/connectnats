@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"unicode/utf8"
 
 	"connectrpc.com/connect/v2"
 )
@@ -90,4 +91,21 @@ func contextError(err error) *connect.Error {
 	default:
 		return connectErrorOf(err)
 	}
+}
+
+// errorFieldMaxBytes bounds the short copy of a handler error carried in a
+// header or micro STATS field. The full message travels in the end-stream body,
+// so this limit only keeps the copy from exhausting the header budget.
+const errorFieldMaxBytes = 1 << 10
+
+// truncateUTF8 cuts message to errorFieldMaxBytes without splitting a rune.
+func truncateUTF8(message string) string {
+	if len(message) <= errorFieldMaxBytes {
+		return message
+	}
+	cut := errorFieldMaxBytes
+	for cut > 0 && !utf8.RuneStart(message[cut]) {
+		cut--
+	}
+	return message[:cut]
 }

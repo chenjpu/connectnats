@@ -50,9 +50,10 @@ type wireDetail struct {
 // encoded as an empty payload, the cheapest way to say "success".
 //
 // If limit is positive and the payload exceeds it, the error degrades in two
-// steps (protocol.md §7.2): drop details, then replace the whole payload with a
-// bare resource_exhausted error. The trailer is lost in the second step, which
-// is the only case where a trailer can be dropped.
+// steps (protocol.md §7.2): drop details, then drop the trailer and the message
+// while keeping the original code. The code is what callers branch on, so it
+// survives every step; only the trailer and message are sacrificed. Dropping
+// the trailer is the one case where a trailer can be lost.
 func encodeEndStream(err *connect.Error, trailer *connect.Header, limit int) ([]byte, error) {
 	message := wireEndStream{}
 	if err != nil {
@@ -81,7 +82,21 @@ func encodeEndStream(err *connect.Error, trailer *connect.Header, limit int) ([]
 			return payload, nil
 		}
 	}
-	return []byte(`{"error":{"code":"resource_exhausted"}}`), nil
+	// Step two: keep the code, drop every optional field. A success payload has
+	// nothing left to send, so an oversized trailer simply disappears. A code
+	// token is small enough for any usable max_payload; if the configured limit
+	// is smaller still, the caller's publish fails and reports the limit.
+	message.Metadata = nil
+	if message.Error == nil {
+		return nil, nil
+	}
+	message.Error.Details = nil
+	message.Error.Message = ""
+	payload, marshalErr = json.Marshal(message)
+	if marshalErr != nil {
+		return nil, errorf(connect.CodeInternal, "marshal end stream: %v", marshalErr)
+	}
+	return payload, nil
 }
 
 // decodeEndStream parses an end payload. An empty payload means a clean

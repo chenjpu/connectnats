@@ -673,6 +673,8 @@ func TestUnaryEnforcesStreamBudget(t *testing.T) {
 // TestUnaryHandlerWithoutResponse checks that a handler which returns without
 // sending is reported instead of looking like an empty success: a single-message
 // response cannot distinguish "no message" from a message with an empty body.
+// The server reports the same Unimplemented verdict connecthttp's client
+// produces for a unary stream with zero messages.
 func TestUnaryHandlerWithoutResponse(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
@@ -688,7 +690,7 @@ func TestUnaryHandlerWithoutResponse(t *testing.T) {
 	err := connect.NewClient(transport).CallUnary(
 		context.Background(), testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res,
 	)
-	natstest.RequireCode(t, err, connect.CodeInternal)
+	natstest.RequireCode(t, err, connect.CodeUnimplemented)
 }
 
 // TestUnaryRejectsInvalidRequests pins the request validation the frame path

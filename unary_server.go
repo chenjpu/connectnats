@@ -180,7 +180,7 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 	}
 	call.info = &connect.CallInfo{
 		Spec:             spec,
-		Protocol:         protocolName,
+		Protocol:         ProtocolName,
 		Codec:            codecName,
 		RequestEncoding:  requestCoding,
 		ResponseEncoding: responseCoding,
@@ -265,8 +265,9 @@ func (c *serverUnaryCall) finish(handlerErr error) {
 	if final == nil {
 		// A unary handler must send exactly one message. The frame path reports
 		// the missing response on the client side; a single-message response has
-		// no room for that signal, so the server reports it.
-		final = errorf(connect.CodeInternal, "unary handler returned no response message")
+		// no room for that signal, so the server reports the same Unimplemented
+		// verdict connecthttp's client would produce.
+		final = errorf(connect.CodeUnimplemented, "unary stream has zero messages")
 	}
 	if err := c.writeStatus(final); err != nil {
 		return
@@ -283,7 +284,7 @@ func (c *serverUnaryCall) writeStatus(err *connect.Error) error {
 	header := map[string][]string{}
 	setHeader(header, headerErrorCode, err.Code().String())
 	if message := err.Message(); message != "" {
-		setHeader(header, headerErrorMessage, message)
+		setHeader(header, headerErrorMessage, truncateUTF8(message))
 	}
 	payload, encodeErr := encodeEndStream(err, nil, int(c.conn.MaxPayload()))
 	if encodeErr != nil {
@@ -619,7 +620,7 @@ func (s *Service) rejectUnary(reply string, err error) {
 	header := map[string][]string{}
 	setHeader(header, headerErrorCode, final.Code().String())
 	if message := final.Message(); message != "" {
-		setHeader(header, headerErrorMessage, message)
+		setHeader(header, headerErrorMessage, truncateUTF8(message))
 	}
 	payload, encodeErr := encodeEndStream(final, nil, int(s.conn.MaxPayload()))
 	if encodeErr != nil {

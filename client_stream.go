@@ -208,7 +208,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 	}
 	if info, ok := connect.CallInfoForClientContext(ctx); ok && info != nil {
 		info.Spec = spec
-		info.Protocol = protocolName
+		info.Protocol = ProtocolName
 		info.Codec = t.opts.sendCodec
 		info.RequestEncoding = t.opts.sendCompression
 		info.ResponseEncoding = encodingIdentity

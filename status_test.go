@@ -145,7 +145,7 @@ func TestEndStreamMalformed(t *testing.T) {
 
 func TestEncodeEndStreamLimit(t *testing.T) {
 	t.Parallel()
-	original := connect.NewError(connect.CodeResourceExhausted, strings.Repeat("m", 200))
+	original := connect.NewError(connect.CodeNotFound, strings.Repeat("m", 200))
 	original = original.WithDetail(&connect.ErrorDetail{
 		Type:  "google.rpc.RetryInfo",
 		Value: make([]byte, 64),
@@ -174,23 +174,38 @@ func TestEncodeEndStreamLimit(t *testing.T) {
 		t.Fatal("metadata was dropped too early")
 	}
 
-	// Step two: everything is replaced by a bare resource_exhausted error.
-	stepTwo, err := encodeEndStream(original, trailer, 8)
+	// Step two: keep the original code, drop the message and the trailer. The
+	// caller branches on the code, so it must never become resource_exhausted
+	// merely because the message was long.
+	stepTwo, err := encodeEndStream(original, trailer, 40)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if string(stepTwo) != `{"error":{"code":"resource_exhausted"}}` {
-		t.Fatalf("second degradation = %s", stepTwo)
 	}
 	decoded, gotTrailer, err = decodeEndStream(stepTwo)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if decoded.Code() != connect.CodeResourceExhausted {
-		t.Fatalf("code = %v, want resource_exhausted", decoded.Code())
+	if decoded.Code() != connect.CodeNotFound {
+		t.Fatalf("code = %v, want not_found", decoded.Code())
+	}
+	if decoded.Message() != "" {
+		t.Fatalf("message = %q, want empty", decoded.Message())
 	}
 	if gotTrailer.Len() != 0 {
 		t.Fatalf("trailer = %v, want empty", gotTrailer.All())
+	}
+}
+
+func TestEncodeEndStreamDegradesOversizedTrailerToSuccess(t *testing.T) {
+	t.Parallel()
+	trailer := &connect.Header{}
+	trailer.Set("X-Fat", strings.Repeat("t", 200))
+	payload, err := encodeEndStream(nil, trailer, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(payload) != 0 {
+		t.Fatalf("payload = %s, want empty success", payload)
 	}
 }
 

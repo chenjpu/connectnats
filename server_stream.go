@@ -177,7 +177,7 @@ func newServerStream(
 	}
 	stream.info = &connect.CallInfo{
 		Spec:             spec,
-		Protocol:         protocolName,
+		Protocol:         ProtocolName,
 		Codec:            req.codec,
 		RequestEncoding:  requestCoding,
 		ResponseEncoding: responseCoding,

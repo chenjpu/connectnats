@@ -19,7 +19,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"connectrpc.com/connect/v2"
 	"github.com/nats-io/nats.go"
@@ -37,7 +36,7 @@ const (
 	// microLastErrorMax bounds the last_error field at 1 KiB, matching the
 	// documented STATS contract rather than letting one long handler error
 	// inflate every response.
-	microLastErrorMax = 1 << 10
+	microLastErrorMax = errorFieldMaxBytes
 )
 
 // microServer answers discovery requests for one Mount. Every instance owns a
@@ -260,12 +259,5 @@ func microCountsAsError(err *connect.Error) bool {
 // truncateMicroError cuts message to microLastErrorMax bytes on a UTF-8
 // boundary, so the JSON encoder never has to replace a partial rune.
 func truncateMicroError(message string) string {
-	if len(message) <= microLastErrorMax {
-		return message
-	}
-	cut := microLastErrorMax
-	for cut > 0 && !utf8.RuneStart(message[cut]) {
-		cut--
-	}
-	return message[:cut]
+	return truncateUTF8(message)
 }

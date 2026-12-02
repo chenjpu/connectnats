@@ -108,8 +108,8 @@ func TestClientUnaryRoundTrip(t *testing.T) {
 	if got := info.ResponseTrailer().Get("x-trailer"); got != "done" {
 		t.Errorf("response trailer = %q, want done", got)
 	}
-	if info.Protocol != protocolName {
-		t.Errorf("protocol = %q, want %q", info.Protocol, protocolName)
+	if info.Protocol != ProtocolName {
+		t.Errorf("protocol = %q, want %q", info.Protocol, ProtocolName)
 	}
 	if info.Codec != connect.CodecNameProto {
 		t.Errorf("codec = %q, want %q", info.Codec, connect.CodecNameProto)
