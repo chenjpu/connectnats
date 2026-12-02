@@ -1104,6 +1104,7 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
   2. streaming 的 `num_requests` 与 `processing_time` 口径；
   3. `$SRV.>` 的订阅权限如何写进部署前提（只影响 subscribe 白名单）。
 - **影响**：`docs/design.md` §1.3 保持非目标、§13.4 作为后续扩展；1.0 的 README / CHANGELOG 不宣称 micro 支持；本轮不新增任何 `$SRV` 订阅、选项或测试。实现前的设计草案见 [`micro-adapter.md`](micro-adapter.md)。
+- **实现（2026-12-02）**：`WithMicroDiscovery` 已按 `micro-adapter.md` §10 的裁决落地，默认关闭；关闭时订阅足迹不变，启用时每个 `Service` 恰好 +1 条 `$SRV.>` 订阅（`SubscriptionCount` 同步）。统计复用 `Metrics.StreamEnded` 并与用户回调组合；服务端只需 `subscribe: $SRV.>`。提交为 V2-P13-A..D（`0344c50`、`07ad26c`、`66f7955` 与本条所在提交）。
 
 ### Q4 补充（2026-12-02）：版本号收回为唯一的 1，1.0.0 冻结
 

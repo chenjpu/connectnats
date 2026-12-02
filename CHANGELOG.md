@@ -2,6 +2,14 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+本节只记录 1.0.0 线协议冻结之后的增量；`[1.0.0]` 的条目与其兼容承诺不包含下列内容。
+
+### 新增
+
+- **NATS micro（`$SRV`）发现适配器（opt-in，1.0.0 之后）**：`WithMicroDiscovery` 让 `nats micro ls|info|stats` 等工具看到 `Mount` 挂载的服务，按 `nats.go/micro` 的 `io.nats.micro.v1.*_response` JSON 协议应答 `$SRV.PING`、`$SRV.INFO`、`$SRV.STATS`。默认关闭；启用时每个 `Service` 增加一条 `$SRV.>` 订阅（足迹 `2S+1 → 2S+2`），不改变 v1 线协议，`Transport` 忽略该选项。统计复用 `Metrics.StreamEnded`（一条流 = 一次请求，只统计服务端），与用户 `WithMetrics` 组合而不是替换；服务端需要 `subscribe: $SRV.>`，`version` 必须显式配置。`num_errors` 只排除 `Canceled`、`DeadlineExceeded`、`Unavailable`、`DataLoss`，`Internal` 按业务错误计。见 [`docs/micro-adapter.md`](docs/micro-adapter.md)。
+
 ## [1.0.0] - 未发布
 
 ### 变更

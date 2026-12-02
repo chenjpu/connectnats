@@ -485,6 +485,6 @@ go test -run Example ./...        # 文档示例可编译
 | 任务 ID | 内容 | 状态 |
 |---|---|---|
 | V2-P13-A | 冻结适配器取舍：发布全部 Mount 服务、一条流 = 一次请求、`$SRV.>` 只需 subscribe、version 必填、`Internal` 计入错误；`micro-adapter.md` §2.2 补 `nats.go v1.56.0` 实测 JSON（本节） | 已完成 |
-| V2-P13-B | `WithMicroDiscovery` / `MicroConfig` / `MicroServiceInfo`、`$SRV.>` 单订阅、PING/INFO 应答、服务名与 version 校验、Mount 回滚 | 待开始 |
-| V2-P13-C | STATS 应答、按 procedure 的内部计数器、与用户 `Metrics` 组合（不重复回调） | 待开始 |
-| V2-P13-D | 端到端测试、README 与 doc comment、`SubscriptionCount` 期望同步 | 待开始 |
+| V2-P13-B | `WithMicroDiscovery` / `MicroConfig` / `MicroServiceInfo`、`$SRV.>` 单订阅、PING/INFO 应答、服务名与 version 校验、Mount 回滚（`07ad26c`） | 已完成 |
+| V2-P13-C | STATS 应答、按 procedure 的内部计数器、与用户 `Metrics` 组合（不重复回调）（`66f7955`） | 已完成 |
+| V2-P13-D | 端到端测试（`micro_test.go`）、README 与 doc comment、`CHANGELOG` 的 `[Unreleased]` 小节、发布清单的 micro 范围注（本节） | 已完成 |

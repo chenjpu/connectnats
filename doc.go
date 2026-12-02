@@ -49,6 +49,13 @@
 // Logging is opt-in: the transport is silent unless WithLogger supplies a
 // logger, and then it records only protocol violations and handler panics.
 //
+// Discovery for NATS micro tooling is also opt-in: WithMicroDiscovery publishes
+// every mounted service on $SRV.PING, $SRV.INFO, and $SRV.STATS with the
+// io.nats.micro.v1 schema. It adds one $SRV.> subscription per Service, derives
+// its request, error, and timing counters from the same Metrics stream
+// lifecycle, and leaves the wire protocol unchanged. It is a server-side
+// capability; a Transport ignores the option.
+//
 // Delivery is at-most-once: core NATS does not retransmit, so a gap in the
 // per-direction sequence is reported as connect.CodeDataLoss, and a lost end
 // frame leaves the caller unable to tell whether the handler ran. The transport

@@ -103,7 +103,10 @@ WithMaxConcurrentCalls(1024) // 服务端与客户端通用；0 = 不限
 WithSendStallTimeout(0) // 0 = 关闭
 WithLogger(nil)         // nil = 不输出日志
 WithMetrics(Metrics{})  // 零值 = 不回调
+WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，默认关闭
 ```
+
+`WithMicroDiscovery` 让 `nats micro ls|info|stats` 等工具看到 `Mount` 挂载的服务：每个 `Service` 新增一条 `$SRV.>` 订阅，按 `nats.go/micro` 的 JSON 协议应答 `PING`、`INFO`、`STATS`。它不改变 v1 线协议；统计复用 `WithMetrics` 的 `StreamEnded`（一条流 = 一次请求，只统计服务端），与用户回调组合而不是替换。服务端需要 `subscribe: $SRV.>`，`version` 必须显式配置。详见 [`docs/micro-adapter.md`](docs/micro-adapter.md)。
 
 [`example_test.go`](example_test.go) 中的 `ExampleNewTransport`、`ExampleMount` 与 `ExampleWithMetrics` 展示客户端、服务端与指标接线，`go test` 会编译它们（示例假定 `nats.DefaultURL` 上有可用的 NATS）。
 
@@ -134,6 +137,8 @@ connectnats-go/
 ├── stall.go            # WithSendStallTimeout：等待 credit 的超时状态
 ├── log.go              # WithLogger：协议异常/panic 的日志记录
 ├── metrics.go          # WithMetrics：成对起止、终止码与 credit 阻塞回调
+├── micro.go            # WithMicroDiscovery：$SRV 发现选项、身份与 endpoint 计划
+├── micro_server.go     # $SRV.> 订阅、PING/INFO/STATS 应答与内部计数
 ├── errors.go           # 错误映射与 scrub
 ├── observability.go    # CallInfo 辅助：ServerInfo / ClientInfo
 ├── doc.go
@@ -155,6 +160,7 @@ connectnats-go/
 ├── observability_test.go # ServerInfo/ClientInfo 字段、脱敏与查找语义
 ├── log_test.go         # WithLogger 的协议异常、丢帧与 panic 记录
 ├── metrics_test.go     # WithMetrics 的起止配对、终止码与 credit 阻塞
+├── micro_test.go       # $SRV 应答、计数、错误口径与订阅足迹
 ├── conformance_test.go # 与 connectinprocess 对跑的行为一致性用例
 ├── example_test.go     # NewTransport / Mount / WithMetrics 的可编译示例
 ├── example/            # 可运行示例：.proto + server/client 两个命令（见 example/README.md）
