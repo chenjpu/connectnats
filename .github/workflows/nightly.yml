@@ -1,9 +1,9 @@
 name: nightly
 
-# Not running yet: the repository has no remote and no workflow has ever
-# executed. The file is kept as the intended configuration after the
-# 2026-12-02 ruling that shelved CI/nightly; enabling it requires a remote and
-# the CONNECTNATS_CLUSTER_* secrets.
+# The cluster job requires a real deployment on the main repository: a missing
+# or renamed secret fails the run instead of skipping every cluster test. Forks
+# still skip, so their scheduled runs stay informative. The soak job runs an
+# in-process NATS server and needs no secrets.
 
 on:
   schedule:
@@ -28,15 +28,30 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # The cluster tests skip themselves when the secrets are absent, so a
-      # fork or an unconfigured deployment still produces a green, informative
-      # run instead of a failure.
+      # The cluster tests skip themselves when the secrets are absent, which is
+      # right for forks but wrong for the main repository: a deleted secret
+      # would keep the job green while no cross-node test ran. Fail first with a
+      # clear message, and set CONNECTNATS_REQUIRE_CLUSTER so the tests
+      # themselves refuse to skip if the deployment is unreachable. Keying on
+      # the fork flag instead of the repository name keeps the guard active if
+      # the repository is renamed or transferred.
+      - name: Require cluster deployment
+        if: github.event.repository.fork == false
+        env:
+          CONNECTNATS_CLUSTER_URL: ${{ secrets.CONNECTNATS_CLUSTER_URL }}
+        run: |
+          if [ -z "${CONNECTNATS_CLUSTER_URL}" ]; then
+            echo "::error::CONNECTNATS_CLUSTER_URL is empty; the nightly cluster run must not report success without a deployment."
+            exit 1
+          fi
+
       - name: Cross-node acceptance
         run: go test -count=1 -timeout=60m ./...
         env:
           CONNECTNATS_CLUSTER_URL: ${{ secrets.CONNECTNATS_CLUSTER_URL }}
           CONNECTNATS_CLUSTER_USER: ${{ secrets.CONNECTNATS_CLUSTER_USER }}
           CONNECTNATS_CLUSTER_PASS: ${{ secrets.CONNECTNATS_CLUSTER_PASS }}
+          CONNECTNATS_REQUIRE_CLUSTER: ${{ github.event.repository.fork && '0' || '1' }}
 
       - name: Cluster benchmarks
         run: go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
@@ -44,6 +59,7 @@ jobs:
           CONNECTNATS_CLUSTER_URL: ${{ secrets.CONNECTNATS_CLUSTER_URL }}
           CONNECTNATS_CLUSTER_USER: ${{ secrets.CONNECTNATS_CLUSTER_USER }}
           CONNECTNATS_CLUSTER_PASS: ${{ secrets.CONNECTNATS_CLUSTER_PASS }}
+          CONNECTNATS_REQUIRE_CLUSTER: ${{ github.event.repository.fork && '0' || '1' }}
 
   soak:
     runs-on: ubuntu-latest

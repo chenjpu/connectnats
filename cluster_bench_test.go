@@ -48,13 +48,33 @@ const (
 	clusterURLEnv  = "CONNECTNATS_CLUSTER_URL"
 	clusterUserEnv = "CONNECTNATS_CLUSTER_USER"
 	clusterPassEnv = "CONNECTNATS_CLUSTER_PASS"
+
+	// requireClusterEnv forces the skip paths to fail instead. The nightly
+	// workflow sets it on the main repository, so a missing or renamed secret
+	// cannot produce a green run that executed no cross-node test. Forks leave
+	// it unset and keep the skip.
+	requireClusterEnv = "CONNECTNATS_REQUIRE_CLUSTER"
 )
+
+// clusterRequired reports whether an absent cluster deployment must fail the
+// run rather than skip it.
+func clusterRequired() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(requireClusterEnv))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
 
 // clusterURLs returns the seed URLs from the environment, or skips.
 func clusterURLs(tb testing.TB) []string {
 	tb.Helper()
 	raw := strings.TrimSpace(os.Getenv(clusterURLEnv))
 	if raw == "" {
+		if clusterRequired() {
+			tb.Fatalf("%s is set but %s is empty; refusing to skip a required cluster run", requireClusterEnv, clusterURLEnv)
+		}
 		tb.Skipf("%s is not set; skipping real-cluster benchmark", clusterURLEnv)
 	}
 	var urls []string

@@ -33,6 +33,9 @@ func clusterURLs2(t *testing.T) (string, string) {
 	t.Helper()
 	urls := clusterURLs(t)
 	if len(urls) < 2 {
+		if clusterRequired() {
+			t.Fatalf("%s is set but %s lists %d URL; a cross-node test needs at least two", requireClusterEnv, clusterURLEnv, len(urls))
+		}
 		t.Skipf("%s needs at least two URLs for a cross-node test", clusterURLEnv)
 	}
 	return urls[0], urls[1]
