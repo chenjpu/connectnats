@@ -14,9 +14,9 @@
 
 // Package connectnats provides a NATS transport for connect-go v2.
 //
-// The package is being built milestone by milestone. The architecture is
-// described in docs/design.md, the normative wire protocol in
-// docs/protocol.md, and the implementation plan in
+// The package implements version 1 of the Connect-over-NATS wire protocol, the
+// only version 1.x speaks. The architecture is described in docs/design.md, the
+// normative wire protocol in docs/protocol.md, and the implementation plan in
 // docs/development-plan.md. The wire layer (frame parsing, header handling,
 // subject mapping, end-stream messages, flow-control arithmetic), the server
 // transport, and the client transport support unary, server-streaming,
@@ -61,4 +61,13 @@
 // frame leaves the caller unable to tell whether the handler ran. The transport
 // never retries on its own and exposes no "safe to retry" signal; callers that
 // need at-least-once delivery must use JetStream or their own idempotency keys.
+// A unary call is one request and one response on the wire, so it has no
+// keepalive frame to prove the server is still there: always pass a context
+// with a deadline. Without one, a response lost after the request was published
+// blocks Receive until the connection dies.
+//
+// The default receive limit is 4 MiB, but the effective limit is
+// min(WithReadMaxBytes, the server's max_payload), and NATS defaults max_payload
+// to 1 MiB. NewTransport and Mount log one warning when the configured limit
+// cannot be reached.
 package connectnats

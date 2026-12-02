@@ -1001,7 +1001,7 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 | 事实 | 证据 |
 |---|---|
 | v2 服务端对 `Connect-Protocol-Version != 2` 的 `open` 回 `Unimplemented`，该检查早于其他所有 header；v2 已忽略 `Connect-Request-Subject` | `wire.go:216-235`；`TestServerRejectsVersionOneOpen`（`server_pool_test.go:266`）刻意从 v1 `open` 中删掉 request subject，以证明版本检查在前 |
-| v0.1.0 服务端对 `version != 1` 的 `open` 同样回 `Unimplemented`，也早于它对 `Connect-Request-Subject` 的必需检查（step 7） | `git show v0.1.0:wire.go` 的 `openPolicy.validateOpen`：版本在 step 3（`:171`），request subject 在 step 7（`:214-219`） |
+| v0.1.0 服务端对 `version != 1` 的 `open` 同样回 `Unimplemented`，也早于它对 `Connect-Request-Subject` 的必需检查（step 7） | `git show 611766f:wire.go` 的 `openPolicy.validateOpen`：版本在 step 3（`:171`），request subject 在 step 7（`:214-219`）。该 tag 已于 2026-12-02 删除，提交仍在 `main` 历史里 |
 | 未知 `Connect-Frame` → `Internal`；`end` 的未知 JSON 字段忽略 | `protocol.md` §13 第 3、5 条；`TestEndStreamUnknownFields`（`status_test.go:119`） |
 | 不做能力协商、双版本并行或 per-call 订阅兼容路径 | 上方「v0.2 范围裁决（2026-12-01）」；ADR-029 |
 

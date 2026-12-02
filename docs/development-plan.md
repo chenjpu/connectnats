@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 状态 | v1.0.0 待发布（唯一 v1 线协议；语义基准为 connect） |
-| 目标版本 | `v1.0.0`（`v0.1.0` 已发布；0.x 线协议与 1.0.0 不互通） |
+| 目标版本 | `v1.0.0`（`v0.1.0` 的 tag 已删除，从未发布；0.x 线协议与 1.0.0 不互通） |
 | 依据 | [design.md](design.md)、[protocol.md](protocol.md)、[decisions.md](decisions.md) |
 | 用法 | 每个任务都有唯一 ID 与验收标准；PR 标题引用任务 ID（如 `M3-T2: client unary send/receive`） |
 
@@ -11,7 +11,7 @@
 
 ## 1. 交付目标
 
-`v0.1.0` 完成时，下面这些必须同时成立：
+`v1.0.0` 发布时，下面这些必须同时成立：
 
 1. `connectnats.NewTransport` + `connectnats.Mount` 可用，且不修改 connect-go 核心。
 2. 一元、服务端流、客户端流、双向流全部通过集成测试（进程内 nats-server）。
@@ -21,7 +21,7 @@
 6. `go vet`、`golangci-lint`、`go test -race`、`goleak` 全绿；核心 wire 包覆盖率 ≥ 85%。
 7. 文档：README、design、protocol、development-plan、decisions 与最终 API 一致（`go doc` 示例可编译）。
 
-明确不做（见 design.md §1.3）：JetStream、chunk、micro 发现、at-least-once。
+明确不做（见 design.md §1.3）：JetStream、chunk、at-least-once、NATS micro 的服务注册与端点模型。1.0 只提供默认关闭的 `$SRV` 发现与统计适配器（`WithMicroDiscovery`），它不是 `micro.AddService` 的替代品，也不接管鉴权。`v1.0.0` 冻结线协议 v1，不兼容的改动留到 v2.x。
 
 ---
 
@@ -357,7 +357,7 @@ go test -run Example ./...        # 文档示例可编译
 
 ---
 
-## 15. 发布清单（v0.1.0）
+## 15. 发布清单（v0.1.0，历史记录；1.0.0 见 [v1.0-release-checklist.md](v1.0-release-checklist.md)）
 
 - [x] 全部里程碑任务勾选。
 - [x] 测试矩阵 U/SS/CS/B/F/I 全绿。
@@ -370,7 +370,7 @@ go test -run Example ./...        # 文档示例可编译
   - bidi experimental；
   - 不支持断点续传；
   - `allow_responses` 默认 1 条，流式需调整权限。
-- [x] 打 tag `v0.1.0`。
+- [ ] ~~打 tag `v0.1.0`~~。2026-12-02 裁决：本地 tag 已删除（从未推送），该版本不发布；指向的 commit `611766f` 仍保留在 `main` 历史中，1.0.0 是第一个发布版本。
 
 ---
 
@@ -526,7 +526,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P16-D | P1 | 受限账号 ACL e2e：用 nats-server `Accounts`/`Users` 覆盖一元、流式、`_cancel`、响应 inbox；`WithMicroDiscovery` 的 `$SRV.>` 权限单独验证 | 正路径通过；错误权限的失败模式有断言或记录；`design.md` §12.2 与实际一致 | 已完成（`acl_test.go` 四流型 + 取消正路径；客户端响应池/服务端方法 subject/`$SRV.>` 拒绝 → `Mount`/`NewTransport` 返回 `PermissionDenied`；发布拒绝 → `DeadlineExceeded`；`Mount` 增加 flush 后拒绝检查；`micro.go` 与 §12.2 权限说明已修正） |
 | V2-P16-E | P1 | 重连恢复：服务端允许重连，NATS 重启后新一元/流式调用成功、旧流 `Unavailable`；覆盖池化订阅的自动重订阅 | `TestCallsResumeAfterNATSRestart` 等 `-count=3` 通过；`design.md` §8.4 更新 | 已完成（`960ccd7`；同端口重启，重连后新一元与服务端流均成功，旧流仍以 `Unavailable` 结束） |
 | V2-P16-F | P1 | 尺寸与默认值：有效读上限 = `min(WithReadMaxBytes, conn.MaxPayload())`；在 `NewTransport`/`Mount` 校验或告警；裁决 `WithMaxConcurrentCalls`/`WithStreamMaxBytes` 默认值；统一 README 的 1 MB/4 MiB 口径 | 裁决记录在 `decisions.md` 或 ADR；配置校验测试；文档给出内存公式 | 已完成（默认值不动，见 `decisions.md`「尺寸默认值裁决」；`warnReadLimitAboveMaxPayload` + `TestReadLimitAboveMaxPayloadWarns`；README「尺寸与内存预算」与 `design.md` §12.3 给出有效上限与 `WithWindow × readMax` / `maxConcurrent × 每流` 公式） |
-| V2-P16-G | P2 | 文档漂移与冻结边界：修正 README 的 `-race` 表述、`development-plan` §1 的 micro 非目标、`doc.go` 的里程碑措辞；`protocol.md` 增加「什么会触发 v2」 | 旧描述 grep 为空；文档互链一致 | 待办 |
+| V2-P16-G | P2 | 文档漂移与冻结边界：修正 README 的 `-race` 表述、`development-plan` §1 的 micro 非目标、`doc.go` 的里程碑措辞；`protocol.md` 增加「什么会触发 v2」 | 旧描述 grep 为空；文档互链一致 | 已完成（`doc.go` 去掉「milestone by milestone」并补一元必须带 deadline、有效接收上限；README 补 `-race` 需 cgo/WSL 与提交前门禁；§1 非目标改为「micro 服务注册与端点模型」；`protocol.md` 新增 §13.6「什么会触发 v2」；`v0.1.0` 七处失效引用全部改为「未发布 / 提交 `611766f`」，`CHANGELOG` 的 0.1.0 条目标注未发布） |
 | V2-P16-H | P2 | 真实流量：至少一个内部服务 dogfood 一周，或 24 小时 soak；记录 p99、`DataLoss`/`Unavailable`/`ResourceExhausted`、内存与 goroutine | 报告落到 `docs/` 或发布清单证据列 | 待办（需部署环境） |
 
 **建议顺序**：先 A/B 解除发布链路阻塞，再 C/D/E/F 补生产语义，最后 G/H。A 的模块路径与 F 的默认值需要用户裁决；C 的看门狗是否新增 API 也需要裁决。V2-P14-A 已按「备份裁决」取消，不在此表重复。

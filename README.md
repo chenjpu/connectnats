@@ -191,7 +191,7 @@ connectnats-go/
 ├── cluster_test.go     # 双实例 queue group：unary 分摊、bidi 粘性
 ├── compression_test.go # 编码协商、控制帧明文与 compressMinBytes 两侧阈值
 ├── internal/natstest/  # 进程内 NATS 测试辅助
-├── CHANGELOG.md        # 版本变更与 v0.1.0 已知限制
+├── CHANGELOG.md        # 版本变更与已知限制
 └── docs/
     ├── design.md             # 总体设计（含双向流）
     ├── protocol.md           # 线协议规范（规范性）
@@ -199,7 +199,7 @@ connectnats-go/
     └── decisions.md          # 设计决策记录
 ```
 
-M0–M8 已落地。剩余或后续工作见 [docs/development-plan.md](docs/development-plan.md)。
+M0–M8 已落地，1.0.0 的发版收尾项见 [docs/development-plan.md](docs/development-plan.md) §19。
 
 ## 已知限制与非目标（1.0）
 
@@ -261,7 +261,18 @@ require (
 replace connectrpc.com/connect/v2 => ../connect-go
 ```
 
-提交前移除 `replace`（M8-T6）。
+提交前移除 `replace`。
+
+提交前门禁（顺序与 Windows 细节见 [docs/dev-environment.md](docs/dev-environment.md)）：
+
+```
+gofmt -l .
+go vet ./...
+golangci-lint run ./...
+go test ./...
+```
+
+CI 另外跑 `go test -race -count=1 -timeout=20m ./...`。`-race` 需要 cgo：Windows 本机没有可用的 gcc 时跑不了，用 WSL 执行（命令见 `dev-environment.md` §5），不要在提交信息里把「本机 `go test` 通过」当作 `-race` 证据。
 
 ## 文档
 
