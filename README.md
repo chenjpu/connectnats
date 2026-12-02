@@ -64,7 +64,7 @@ connect-go v2 已经把 handler 与传输分离：
 ```go
 import (
     "connectrpc.com/connect/v2"
-    "connectrpc.com/connectnats"
+    "github.com/chenjpu/connectnats"
     "github.com/nats-io/nats.go"
 )
 

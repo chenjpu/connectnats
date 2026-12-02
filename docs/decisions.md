@@ -151,7 +151,9 @@
 
 ---
 
-## ADR-009 独立模块 `connectrpc.com/connectnats`
+## ADR-009 独立模块（现为 `github.com/chenjpu/connectnats`）
+
+> **2026-12-02 迁移**：模块路径从 `connectrpc.com/connectnats` 改为 `github.com/chenjpu/connectnats`。原路径没有 `go-import`，`https://connectrpc.com/connectnats?go-get=1` 返回 404，无法 `go get`；ADR 的「独立模块」决策不变。
 
 **背景**：也可以把 NATS 传输放进 connect-go 作为 `connectnats` 子包。
 

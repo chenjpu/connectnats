@@ -24,7 +24,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connectproto"
-	"connectrpc.com/connectnats/internal/natstest"
+	"github.com/chenjpu/connectnats/internal/natstest"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 

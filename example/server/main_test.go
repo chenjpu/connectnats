@@ -21,10 +21,10 @@ import (
 	"testing"
 
 	"connectrpc.com/connect/v2"
-	"connectrpc.com/connectnats"
-	v1 "connectrpc.com/connectnats/example/ping/v1"
-	"connectrpc.com/connectnats/example/ping/v1/pingv1connect"
-	"connectrpc.com/connectnats/internal/natstest"
+	"github.com/chenjpu/connectnats"
+	v1 "github.com/chenjpu/connectnats/example/ping/v1"
+	"github.com/chenjpu/connectnats/example/ping/v1/pingv1connect"
+	"github.com/chenjpu/connectnats/internal/natstest"
 )
 
 // TestPingServiceOverNATS runs the example's server handler and client against

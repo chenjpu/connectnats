@@ -19,7 +19,7 @@ syntax = "proto3";
 // server-streaming, and one bidirectional RPC.
 package connectnats.example.ping.v1;
 
-option go_package = "connectrpc.com/connectnats/example/ping/v1;pingv1";
+option go_package = "github.com/chenjpu/connectnats/example/ping/v1;pingv1";
 
 message PingRequest {
   int64 number = 1;

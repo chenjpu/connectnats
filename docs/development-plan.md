@@ -30,7 +30,7 @@
 | 项 | 约定 |
 |---|---|
 | Go 版本 | `go 1.27`（与 connect-go、otelconnect-go 一致） |
-| 模块路径 | `connectrpc.com/connectnats` |
+| 模块路径 | `github.com/chenjpu/connectnats` |
 | 依赖 | `connectrpc.com/connect/v2`、`github.com/nats-io/nats.go`；测试加 `github.com/nats-io/nats-server/v2`、`go.uber.org/goleak` |
 | 本地开发 | `go.mod` 里 `replace connectrpc.com/connect/v2 => ../connect-go`；发布前移除 |
 | 包布局 | 单包 `connectnats`，测试辅助放 `internal/natstest` |
@@ -520,7 +520,7 @@ go test -run Example ./...        # 文档示例可编译
 
 | 任务 ID | 优先级 | 内容 | 验收标准 | 状态 |
 |---|---|---|---|---|
-| V2-P16-A | P0 | 裁决模块路径（`connectrpc.com/connectnats` 的 vanity import，或改用实际托管路径）；配置 remote；在干净模块缓存上验证 `go get`；跑首次 `ci` | `go get` 成功；`ci` 全绿；发布清单 §2 的 remote/CI 行有证据 | 待办（需裁决模块路径与 remote） |
+| V2-P16-A | P0 | 模块路径已迁移到 `github.com/chenjpu/connectnats`；剩余：配置 remote、在干净模块缓存上验证 `go get`、跑首次 `ci` | `go get` 成功；`ci` 全绿；发布清单 §2 的 remote/CI 行有证据 | 进行中（remote/CI 待办） |
 | V2-P16-B | P0 | nightly 主仓库守卫：secrets 缺失时主仓库 job 失败，fork 仍可绿；集群用例在 `CONNECTNATS_REQUIRE_CLUSTER=1` 时不得 skip | 删除 secret 的演练失败；正常 secrets 下 `TestCluster*` 实际执行 | 待办 |
 | V2-P16-C | P1 | 一元丢响应：文档写明「一元必须带 deadline」；裁决是否增加看门狗或超时选项；补测试覆盖有 deadline 的丢响应，并记录无 deadline 的行为边界 | README/protocol 规则；测试在 `-count=3` 稳定；若新增 API，doc/CHANGELOG 同步 | 待办（看门狗需裁决） |
 | V2-P16-D | P1 | 受限账号 ACL e2e：用 nats-server `Accounts`/`Users` 覆盖一元、流式、`_cancel`、响应 inbox；`WithMicroDiscovery` 的 `$SRV.>` 权限单独验证 | 正路径通过；错误权限的失败模式有断言或记录；`design.md` §12.2 与实际一致 | 待办 |

@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"connectrpc.com/connectnats/internal/natstest"
+	"github.com/chenjpu/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
 )
 

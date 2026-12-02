@@ -435,7 +435,7 @@ const file_ping_v1_ping_proto_rawDesc = "" +
 	"\x04Ping\x12(.connectnats.example.ping.v1.PingRequest\x1a).connectnats.example.ping.v1.PingResponse\"\x00\x12\\\n" +
 	"\x03Sum\x12'.connectnats.example.ping.v1.SumRequest\x1a(.connectnats.example.ping.v1.SumResponse\"\x00(\x01\x12h\n" +
 	"\aCountUp\x12+.connectnats.example.ping.v1.CountUpRequest\x1a,.connectnats.example.ping.v1.CountUpResponse\"\x000\x01\x12g\n" +
-	"\x06CumSum\x12*.connectnats.example.ping.v1.CumSumRequest\x1a+.connectnats.example.ping.v1.CumSumResponse\"\x00(\x010\x01B3Z1connectrpc.com/connectnats/example/ping/v1;pingv1b\x06proto3"
+	"\x06CumSum\x12*.connectnats.example.ping.v1.CumSumRequest\x1a+.connectnats.example.ping.v1.CumSumResponse\"\x00(\x010\x01B7Z5github.com/chenjpu/connectnats/example/ping/v1;pingv1b\x06proto3"
 
 var (
 	file_ping_v1_ping_proto_rawDescOnce sync.Once

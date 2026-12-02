@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
-	"connectrpc.com/connectnats"
+	"github.com/chenjpu/connectnats"
 	"github.com/nats-io/nats.go"
 )
 

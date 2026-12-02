@@ -23,8 +23,8 @@ package pingv1connect
 
 import (
 	connect "connectrpc.com/connect/v2"
-	v1 "connectrpc.com/connectnats/example/ping/v1"
 	context "context"
+	v1 "github.com/chenjpu/connectnats/example/ping/v1"
 	sync "sync"
 )
 

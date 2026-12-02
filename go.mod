@@ -1,4 +1,4 @@
-module connectrpc.com/connectnats
+module github.com/chenjpu/connectnats
 
 go 1.27.4
 
