@@ -1152,6 +1152,8 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 - `nightly.yml` 不再依赖 `CONNECTNATS_CLUSTER_*` 才能产生正向证据；secrets 降级为覆盖项。
 - 发布清单 §2 的跨节点行改为「单机 3 节点」口径，跨机器仍标记未验证。
+- 首次真实运行（run `46804079478`）暴露两处只能靠运行发现的问题：`services.options` 是 `docker create` 的 flag 而非容器参数；varz 的 JSON 是带空格的，正则 `"routes":` 匹配不到。前者改为 `docker run`，后者改用 `python3` 解析。
+- 该文件本身被 push 修改时也触发一次完整运行：`workflow_dispatch` 需要 token，而当日 03:17 UTC 的计划运行没有产生，没有这条路径就无法验证 workflow 改动。代价是每次改这个文件多一次 1 小时运行。
 
 ### 备份裁决（2026-12-02）：依赖 GitHub remote，不做异地 bundle
 
