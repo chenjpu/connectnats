@@ -10,6 +10,12 @@ name: nightly
 on:
   schedule:
     - cron: '17 3 * * *'
+  # Workflow edits are rare, so run the whole thing once when the file changes:
+  # a dispatch needs a token, and actionlint passing proves nothing about
+  # whether the containers actually form a cluster.
+  push:
+    paths:
+      - '.github/workflows/nightly.yml'
   workflow_dispatch:
     inputs:
       soak_duration:
