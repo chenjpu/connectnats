@@ -514,3 +514,22 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P15-D | `README` 新增「与 connect-http 的差异」；`design.md` §7.8 补齐互操作、`Protocol`/`PeerAddr`/`TransportInfo`、metadata 形状、一元基数与并发闸门；说明 `Register` 必须在 `Mount` 前 | 已完成 |
 | V2-P15-E | 同步 `protocol.md` §7.2/§10.1、`decisions.md` ADR-017、`CHANGELOG.md` 与发布清单证据 | 已完成 |
 
+### 19.6 发版前待处理（V2-P16，2026-12-02）
+
+来源：1.0.0 复盘。结论是代码层面已达到 1.0，发布层面还缺三样东西：可安装的模块路径、非空洞的 CI/nightly 证据，以及几条生产语义的端到端证明。下列任务只覆盖 1.0.0 发版前必须裁决或补证的事项，不包含 v2.x 方向（JetStream、chunk、byte credit、拓扑）。
+
+| 任务 ID | 优先级 | 内容 | 验收标准 | 状态 |
+|---|---|---|---|---|
+| V2-P16-A | P0 | 裁决模块路径（`connectrpc.com/connectnats` 的 vanity import，或改用实际托管路径）；配置 remote；在干净模块缓存上验证 `go get`；跑首次 `ci` | `go get` 成功；`ci` 全绿；发布清单 §2 的 remote/CI 行有证据 | 待办（需裁决模块路径与 remote） |
+| V2-P16-B | P0 | nightly 主仓库守卫：secrets 缺失时主仓库 job 失败，fork 仍可绿；集群用例在 `CONNECTNATS_REQUIRE_CLUSTER=1` 时不得 skip | 删除 secret 的演练失败；正常 secrets 下 `TestCluster*` 实际执行 | 待办 |
+| V2-P16-C | P1 | 一元丢响应：文档写明「一元必须带 deadline」；裁决是否增加看门狗或超时选项；补测试覆盖有 deadline 的丢响应，并记录无 deadline 的行为边界 | README/protocol 规则；测试在 `-count=3` 稳定；若新增 API，doc/CHANGELOG 同步 | 待办（看门狗需裁决） |
+| V2-P16-D | P1 | 受限账号 ACL e2e：用 nats-server `Accounts`/`Users` 覆盖一元、流式、`_cancel`、响应 inbox；`WithMicroDiscovery` 的 `$SRV.>` 权限单独验证 | 正路径通过；错误权限的失败模式有断言或记录；`design.md` §12.2 与实际一致 | 待办 |
+| V2-P16-E | P1 | 重连恢复：服务端允许重连，NATS 重启后新一元/流式调用成功、旧流 `Unavailable`；覆盖池化订阅的自动重订阅 | `TestUnarySurvivesNATSRestart` 等 `-count=3` 通过；`design.md` §8.3 更新 | 待办 |
+| V2-P16-F | P1 | 尺寸与默认值：有效读上限 = `min(WithReadMaxBytes, conn.MaxPayload())`；在 `NewTransport`/`Mount` 校验或告警；裁决 `WithMaxConcurrentCalls`/`WithStreamMaxBytes` 默认值；统一 README 的 1 MB/4 MiB 口径 | 裁决记录在 `decisions.md` 或 ADR；配置校验测试；文档给出内存公式 | 待办（默认值需裁决） |
+| V2-P16-G | P2 | 文档漂移与冻结边界：修正 README 的 `-race` 表述、`development-plan` §1 的 micro 非目标、`doc.go` 的里程碑措辞；`protocol.md` 增加「什么会触发 v2」 | 旧描述 grep 为空；文档互链一致 | 待办 |
+| V2-P16-H | P2 | 真实流量：至少一个内部服务 dogfood 一周，或 24 小时 soak；记录 p99、`DataLoss`/`Unavailable`/`ResourceExhausted`、内存与 goroutine | 报告落到 `docs/` 或发布清单证据列 | 待办（需部署环境） |
+
+**建议顺序**：先 A/B 解除发布链路阻塞，再 C/D/E/F 补生产语义，最后 G/H。A 的模块路径与 F 的默认值需要用户裁决；C 的看门狗是否新增 API 也需要裁决。异地备份仍由 V2-P14-A 跟踪，不在此表重复。
+
+**与发布清单的关系**：A/B 是 `v1.0-release-checklist.md` §2 解除搁置的前置条件；A 的 proxy 核对对应 §3；C/D/E/F 的结论要回填 §1 的证据列；G 完成前不认为「文档与实现一致」这一项真正通过。
+
