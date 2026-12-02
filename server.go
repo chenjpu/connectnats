@@ -212,7 +212,14 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 	// answer with its own id, and a monitor that asks for one service expects one
 	// reply per instance. The callback only reads the immutable plan.
 	if plan != nil {
-		control := &microServer{opts: opts, instanceID: instanceID, plan: plan}
+		recorder := newMicroRecorder(plan, service.started)
+		service.opts.metrics = composeMicroMetrics(service.opts.metrics, recorder)
+		control := &microServer{
+			opts:       opts,
+			instanceID: instanceID,
+			plan:       plan,
+			recorder:   recorder,
+		}
 		microSub, microErr := conn.Subscribe(microControlPrefix+".>", control.dispatch)
 		if microErr != nil {
 			service.unsubscribeAll()

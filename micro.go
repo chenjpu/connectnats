@@ -81,7 +81,10 @@ type MicroServiceInfo struct {
 // Statistics follow the Metrics contract: one stream is one request, whether
 // it is unary or streaming, and only server-side streams are counted. The
 // reported processing time is StreamMetrics.Duration, which includes queueing
-// and transport time rather than handler CPU time alone. See
+// and transport time rather than handler CPU time alone. num_errors counts ends
+// whose code is not Canceled, DeadlineExceeded, Unavailable, or DataLoss;
+// Internal is counted as a business error because the transport cannot tell a
+// handler-authored Internal from a local protocol violation. See
 // docs/micro-adapter.md for the full mapping.
 func WithMicroDiscovery(config MicroConfig) Option {
 	return optionFunc(func(settings *options) {
