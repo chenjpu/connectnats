@@ -18,7 +18,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connectinprocess"
@@ -96,7 +98,11 @@ func TestConformance(t *testing.T) {
 			register: func(server *connect.Server) {
 				server.Register(connect.Method{
 					Spec: testSpec(),
-					Handler: func(context.Context, connect.Spec, connect.ServerStream) error {
+					Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+						var req wrapperspb.StringValue
+						if err := stream.Receive(&req); err != nil {
+							return err
+						}
 						payload, err := proto.Marshal(&wrapperspb.StringValue{Value: "why"})
 						if err != nil {
 							return err
@@ -336,6 +342,435 @@ func TestConformance(t *testing.T) {
 				var end wrapperspb.Int32Value
 				if err := stream.Receive(&end); !errors.Is(err, io.EOF) {
 					t.Errorf("Receive after the responses = %v, want io.EOF", err)
+				}
+			},
+		},
+		{
+			name: "unary_plain_error_scrubbed",
+			register: func(server *connect.Server) {
+				server.Register(connect.Method{
+					Spec: testSpec(),
+					Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+						var req wrapperspb.StringValue
+						if err := stream.Receive(&req); err != nil {
+							return err
+						}
+						return errors.New("boom: secret detail")
+					},
+				})
+			},
+			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
+				var res wrapperspb.StringValue
+				err := client.CallUnary(
+					context.Background(),
+					testSpec(),
+					&wrapperspb.StringValue{Value: "hi"},
+					&res,
+				)
+				if connect.CodeOf(err) != connect.CodeUnknown {
+					t.Fatalf("error = %v, want unknown", err)
+				}
+				connectErr, ok := errors.AsType[*connect.Error](err)
+				if !ok {
+					t.Fatalf("error %v is not a *connect.Error", err)
+				}
+				if connectErr.Message() != "" {
+					t.Errorf("message = %q, want empty", connectErr.Message())
+				}
+			},
+		},
+		{
+			name: "unary_remote_error_scrubbed",
+			register: func(server *connect.Server) {
+				server.Register(connect.Method{
+					Spec: testSpec(),
+					Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+						var req wrapperspb.StringValue
+						if err := stream.Receive(&req); err != nil {
+							return err
+						}
+						return connect.NewError(connect.CodePermissionDenied, "upstream").WithRemote()
+					},
+				})
+			},
+			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
+				var res wrapperspb.StringValue
+				err := client.CallUnary(
+					context.Background(),
+					testSpec(),
+					&wrapperspb.StringValue{Value: "hi"},
+					&res,
+				)
+				if connect.CodeOf(err) != connect.CodeInternal {
+					t.Fatalf("error = %v, want internal", err)
+				}
+				connectErr, ok := errors.AsType[*connect.Error](err)
+				if !ok {
+					t.Fatalf("error %v is not a *connect.Error", err)
+				}
+				if connectErr.Message() != "" {
+					t.Errorf("message = %q, want empty", connectErr.Message())
+				}
+			},
+		},
+		{
+			name: "unary_context_error_scrubbed",
+			register: func(server *connect.Server) {
+				server.Register(connect.Method{
+					Spec: testSpec(),
+					Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+						var req wrapperspb.StringValue
+						if err := stream.Receive(&req); err != nil {
+							return err
+						}
+						return context.DeadlineExceeded
+					},
+				})
+			},
+			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
+				var res wrapperspb.StringValue
+				err := client.CallUnary(
+					context.Background(),
+					testSpec(),
+					&wrapperspb.StringValue{Value: "hi"},
+					&res,
+				)
+				if connect.CodeOf(err) != connect.CodeDeadlineExceeded {
+					t.Fatalf("error = %v, want deadline_exceeded", err)
+				}
+				connectErr, ok := errors.AsType[*connect.Error](err)
+				if !ok {
+					t.Fatalf("error %v is not a *connect.Error", err)
+				}
+				if connectErr.Message() != "" {
+					t.Errorf("message = %q, want empty", connectErr.Message())
+				}
+			},
+		},
+		{
+			name: "unary_zero_response",
+			register: func(server *connect.Server) {
+				server.Register(connect.Method{
+					Spec: testSpec(),
+					Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+						var req wrapperspb.StringValue
+						if err := stream.Receive(&req); err != nil {
+							return err
+						}
+						return nil
+					},
+				})
+			},
+			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
+				var res wrapperspb.StringValue
+				err := client.CallUnary(
+					context.Background(),
+					testSpec(),
+					&wrapperspb.StringValue{Value: "hi"},
+					&res,
+				)
+				if connect.CodeOf(err) != connect.CodeUnimplemented {
+					t.Fatalf("error = %v, want unimplemented", err)
+				}
+			},
+		},
+		{
+			name:     "unary_empty_message",
+			register: func(server *connect.Server) { server.Register(echoMethod(testPingProcedure, "pong:")) },
+			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
+				var res wrapperspb.StringValue
+				if err := client.CallUnary(
+					context.Background(),
+					testSpec(),
+					&wrapperspb.StringValue{},
+					&res,
+				); err != nil {
+					t.Fatalf("CallUnary: %v", err)
+				}
+				if res.Value != "pong:" {
+					t.Errorf("response = %q, want pong:", res.Value)
+				}
+			},
+		},
+		{
+			name:     "unary_large_message",
+			register: func(server *connect.Server) { server.Register(echoMethod(testPingProcedure, "pong:")) },
+			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
+				payload := strings.Repeat("x", 128<<10)
+				var res wrapperspb.StringValue
+				if err := client.CallUnary(
+					context.Background(),
+					testSpec(),
+					&wrapperspb.StringValue{Value: payload},
+					&res,
+				); err != nil {
+					t.Fatalf("CallUnary: %v", err)
+				}
+				if res.Value != "pong:"+payload {
+					t.Errorf("response length = %d, want %d", len(res.Value), len(payload)+5)
+				}
+			},
+		},
+		{
+			name: "unary_long_error_message",
+			register: func(server *connect.Server) {
+				server.Register(connect.Method{
+					Spec: testSpec(),
+					Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+						var req wrapperspb.StringValue
+						if err := stream.Receive(&req); err != nil {
+							return err
+						}
+						return connect.NewError(connect.CodeInvalidArgument, strings.Repeat("m", 4096))
+					},
+				})
+			},
+			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
+				var res wrapperspb.StringValue
+				err := client.CallUnary(
+					context.Background(),
+					testSpec(),
+					&wrapperspb.StringValue{Value: "hi"},
+					&res,
+				)
+				if connect.CodeOf(err) != connect.CodeInvalidArgument {
+					t.Fatalf("error = %v, want invalid_argument", err)
+				}
+				connectErr, ok := errors.AsType[*connect.Error](err)
+				if !ok {
+					t.Fatalf("error %v is not a *connect.Error", err)
+				}
+				if got := len(connectErr.Message()); got != 4096 {
+					t.Errorf("message length = %d, want 4096", got)
+				}
+			},
+		},
+		{
+			name: "unary_deadline",
+			register: func(server *connect.Server) {
+				server.Register(connect.Method{
+					Spec: testSpec(),
+					Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+						var req wrapperspb.StringValue
+						if err := stream.Receive(&req); err != nil {
+							return err
+						}
+						<-ctx.Done()
+						return ctx.Err()
+					},
+				})
+			},
+			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
+				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				defer cancel()
+				var res wrapperspb.StringValue
+				err := client.CallUnary(ctx, testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res)
+				if connect.CodeOf(err) != connect.CodeDeadlineExceeded {
+					t.Fatalf("error = %v, want deadline_exceeded", err)
+				}
+			},
+		},
+		{
+			name: "unary_cancel",
+			register: func(server *connect.Server) {
+				server.Register(connect.Method{
+					Spec: testSpec(),
+					Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+						var req wrapperspb.StringValue
+						if err := stream.Receive(&req); err != nil {
+							return err
+						}
+						<-ctx.Done()
+						return ctx.Err()
+					},
+				})
+			},
+			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				go func() {
+					time.Sleep(50 * time.Millisecond)
+					cancel()
+				}()
+				var res wrapperspb.StringValue
+				err := client.CallUnary(ctx, testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res)
+				if connect.CodeOf(err) != connect.CodeCanceled {
+					t.Fatalf("error = %v, want canceled", err)
+				}
+			},
+		},
+		{
+			name: "server_stream_zero_messages",
+			register: func(server *connect.Server) {
+				server.Register(connect.Method{
+					Spec: serverStreamSpec(),
+					Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+						var req wrapperspb.StringValue
+						if err := stream.Receive(&req); err != nil {
+							return err
+						}
+						return nil
+					},
+				})
+			},
+			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
+				stream, err := client.CallServerStream(
+					context.Background(),
+					serverStreamSpec(),
+					&wrapperspb.StringValue{Value: "hi"},
+				)
+				if err != nil {
+					t.Fatalf("CallServerStream: %v", err)
+				}
+				var res wrapperspb.StringValue
+				if err := stream.Receive(&res); !errors.Is(err, io.EOF) {
+					t.Fatalf("Receive = %v, want io.EOF", err)
+				}
+			},
+		},
+		{
+			name: "server_stream_error_after_messages",
+			register: func(server *connect.Server) {
+				server.Register(connect.Method{
+					Spec: serverStreamSpec(),
+					Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+						var req wrapperspb.StringValue
+						if err := stream.Receive(&req); err != nil {
+							return err
+						}
+						for i := 0; i < 2; i++ {
+							if err := stream.Send(&wrapperspb.StringValue{Value: "tick"}); err != nil {
+								return err
+							}
+						}
+						return connect.NewError(connect.CodeNotFound, "gone")
+					},
+				})
+			},
+			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
+				stream, err := client.CallServerStream(
+					context.Background(),
+					serverStreamSpec(),
+					&wrapperspb.StringValue{Value: "hi"},
+				)
+				if err != nil {
+					t.Fatalf("CallServerStream: %v", err)
+				}
+				for i := 0; i < 2; i++ {
+					var res wrapperspb.StringValue
+					if err := stream.Receive(&res); err != nil {
+						t.Fatalf("Receive %d: %v", i, err)
+					}
+				}
+				var res wrapperspb.StringValue
+				err = stream.Receive(&res)
+				if connect.CodeOf(err) != connect.CodeNotFound {
+					t.Fatalf("error = %v, want not_found", err)
+				}
+				if connectErr, ok := errors.AsType[*connect.Error](err); ok && connectErr.Message() != "gone" {
+					t.Errorf("message = %q, want gone", connectErr.Message())
+				}
+			},
+		},
+		{
+			name: "bidi_send_after_close_send",
+			register: func(server *connect.Server) {
+				server.Register(connect.Method{
+					Spec: bidiSpec(),
+					Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+						for {
+							var req wrapperspb.Int32Value
+							err := stream.Receive(&req)
+							if errors.Is(err, io.EOF) {
+								return nil
+							}
+							if err != nil {
+								return err
+							}
+						}
+					},
+				})
+			},
+			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
+				stream, err := client.CallClientStream(context.Background(), bidiSpec())
+				if err != nil {
+					t.Fatalf("CallClientStream: %v", err)
+				}
+				if err := stream.Send(&wrapperspb.Int32Value{Value: 1}); err != nil {
+					t.Fatalf("Send: %v", err)
+				}
+				if err := stream.CloseSend(); err != nil {
+					t.Fatalf("CloseSend: %v", err)
+				}
+				if err := stream.Send(&wrapperspb.Int32Value{Value: 2}); !errors.Is(err, io.EOF) {
+					t.Fatalf("Send after CloseSend = %v, want io.EOF", err)
+				}
+				var res wrapperspb.Int32Value
+				if err := stream.Receive(&res); !errors.Is(err, io.EOF) {
+					t.Errorf("Receive = %v, want io.EOF", err)
+				}
+			},
+		},
+		{
+			name: "client_stream_many_messages",
+			register: func(server *connect.Server) {
+				server.Register(connect.Method{
+					Spec: clientStreamSpec(),
+					Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+						var sum int32
+						for {
+							var req wrapperspb.Int32Value
+							err := stream.Receive(&req)
+							if errors.Is(err, io.EOF) {
+								break
+							}
+							if err != nil {
+								return err
+							}
+							sum += req.Value
+						}
+						return stream.Send(&wrapperspb.Int32Value{Value: sum})
+					},
+				})
+			},
+			run: func(t *testing.T, client *connect.Client) {
+				t.Helper()
+				stream, err := client.CallClientStream(context.Background(), clientStreamSpec())
+				if err != nil {
+					t.Fatalf("CallClientStream: %v", err)
+				}
+				var want int32
+				for i := int32(1); i <= 200; i++ {
+					if err := stream.Send(&wrapperspb.Int32Value{Value: i}); err != nil {
+						t.Fatalf("Send(%d): %v", i, err)
+					}
+					want += i
+				}
+				if err := stream.CloseSend(); err != nil {
+					t.Fatalf("CloseSend: %v", err)
+				}
+				var res wrapperspb.Int32Value
+				if err := stream.Receive(&res); err != nil {
+					t.Fatalf("Receive: %v", err)
+				}
+				if res.Value != want {
+					t.Errorf("sum = %d, want %d", res.Value, want)
+				}
+				var end wrapperspb.Int32Value
+				if err := stream.Receive(&end); !errors.Is(err, io.EOF) {
+					t.Errorf("Receive after the response = %v, want io.EOF", err)
 				}
 			},
 		},
