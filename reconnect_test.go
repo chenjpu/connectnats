@@ -16,6 +16,8 @@ package connectnats
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -149,4 +151,135 @@ func TestStreamFailsAfterNATSRestart(t *testing.T) {
 	}
 	sendErr := stream.Send(&wrapperspb.Int32Value{Value: 1})
 	natstest.RequireCode(t, sendErr, connect.CodeUnavailable)
+}
+
+// TestCallsResumeAfterNATSRestart is the recovery half of M6-T9. A service that
+// allows reconnects must restore its pooled subscription after the NATS server
+// restarts, so fresh unary and server-stream calls succeed. Streams that were
+// already in flight stay unrecoverable, which TestStreamFailsAfterNATSRestart
+// covers.
+func TestCallsResumeAfterNATSRestart(t *testing.T) {
+	t.Parallel()
+	srv, port := runNATSOnPort(t, -1)
+
+	serviceReconnected := make(chan struct{}, 1)
+	clientReconnected := make(chan struct{}, 1)
+	signal := func(ch chan struct{}) func(*nats.Conn) {
+		return func(*nats.Conn) {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	serviceConn, err := nats.Connect(
+		srv.ClientURL(),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(20*time.Millisecond),
+		nats.Timeout(2*time.Second),
+		nats.ReconnectHandler(signal(serviceReconnected)),
+	)
+	if err != nil {
+		t.Fatalf("connect service connection: %v", err)
+	}
+	t.Cleanup(serviceConn.Close)
+
+	clientConn, err := nats.Connect(
+		srv.ClientURL(),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(20*time.Millisecond),
+		nats.Timeout(2*time.Second),
+		nats.ReconnectHandler(signal(clientReconnected)),
+	)
+	if err != nil {
+		t.Fatalf("connect client connection: %v", err)
+	}
+	t.Cleanup(clientConn.Close)
+
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	server.Register(connect.Method{
+		Spec: serverStreamSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			for i := 0; i < 2; i++ {
+				if err := stream.Send(&wrapperspb.StringValue{Value: req.Value}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+	service, err := Mount(serviceConn, server)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	transport, err := NewTransport(clientConn)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	client := connect.NewClient(transport)
+	ctx := context.Background()
+	callUnary := func() error {
+		var res wrapperspb.StringValue
+		return client.CallUnary(ctx, testSpec(), wrapperspb.String("hi"), &res)
+	}
+	if err := callUnary(); err != nil {
+		t.Fatalf("unary call before the restart: %v", err)
+	}
+
+	srv.Shutdown()
+	srv.WaitForShutdown()
+	restarted, _ := runNATSOnPort(t, port)
+	t.Cleanup(func() {
+		restarted.Shutdown()
+		restarted.WaitForShutdown()
+	})
+	// Cleanups run last-in-first-out, so stopping the restarted server first
+	// would leave Shutdown flushing into a reconnecting connection and burning
+	// its full 10s timeout. Shut the service down while the server is still up.
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	for name, ch := range map[string]chan struct{}{
+		"service": serviceReconnected,
+		"client":  clientReconnected,
+	} {
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s did not reconnect to the restarted server", name)
+		}
+	}
+
+	// Re-subscription is asynchronous relative to the reconnect callback, so the
+	// first fresh call can race the restored interest; retrying a new call is
+	// the documented recovery path, not a protocol retry.
+	eventually(t, 10*time.Second, "a unary call to succeed after the restart", func() bool {
+		return callUnary() == nil
+	})
+	eventually(t, 10*time.Second, "a server-stream call to succeed after the restart", func() bool {
+		stream, err := client.CallServerStream(ctx, serverStreamSpec(), wrapperspb.String("hi"))
+		if err != nil {
+			return false
+		}
+		defer func() { _ = stream.Close() }()
+		messages := 0
+		for {
+			var msg wrapperspb.StringValue
+			err := stream.Receive(&msg)
+			if errors.Is(err, io.EOF) {
+				return messages == 2
+			}
+			if err != nil {
+				return false
+			}
+			messages++
+		}
+	})
 }
