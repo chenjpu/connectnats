@@ -1082,7 +1082,8 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 **结论**：CI 与 nightly 的配置/运行任务搁置；`v0.2.0` 的 tag、Release 与「CI 全绿」类门禁一并暂停，直到明确解除。
 
-- **现状**：仓库没有 remote，`ci` 与 `nightly` 从未运行；本机 `-race` 因 zig 链接缺少 `synchronization` 动态库不可用，竞态证据只能由 CI 提供。
+- **当时现状（2026-12-02 早）**：仓库没有 remote，`ci` 与 `nightly` 从未运行；本机 `-race` 因 zig 链接缺少 `synchronization` 动态库不可用，竞态证据只能由 CI 提供。
+- **更新（2026-12-02 晚）**：remote 已配置为 `github.com/chenjpu/connectnats`，首次 `ci` 全绿（run `46794608389`，含 `-race`）。`nightly`、跨节点自动化与发布动作仍搁置，本条裁决其余部分不变。
 - **保留**：本地门禁（`gofmt`、`go vet`、`go test`、`golangci-lint`）仍是每次提交的准入条件。真实 3 节点集群的 Q5b 验收已手工跑过（2026-12-02：5000 次跨节点 unary、512 并发时订阅足迹为常数），但未纳入自动化。
 - **未覆盖**：`-race`、nightly soak（1 小时）、nightly 集群任务、发布动作。
 - **影响**：`docs/v1.0-release-checklist.md` 第 2、3 节标记搁置；不创建 `v0.2.0` tag，不写发布日期。

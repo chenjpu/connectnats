@@ -8,7 +8,7 @@
 >
 > 已完成 M0–M8 与 1.0 收敛：wire 层（帧、header/元数据、subject、end-stream、压缩协商、序号/窗口/credit）、单消息一元、服务端与客户端传输、四种流型、流控与保活、运维与安全（`Shutdown`、`Close`、并发上限、size 与 header 预算、subject 防注入、`ServerInfo`/`ClientInfo`、日志与指标）、客户端响应池与服务端请求池（订阅足迹与并发无关）、与 `connectinprocess` 的契约测试，以及发布基准。发布门禁见 [`docs/v1.0-release-checklist.md`](docs/v1.0-release-checklist.md)。
 >
-> **2026-12-02 裁决**：CI/nightly 与发版动作搁置（仓库无 remote，`-race` 本地不可用）。当前门禁以本地 `gofmt`/`go vet`/`go test`/`golangci-lint` 为准；`v1.0.0` 尚未打 tag。route/leaf 拓扑与网络分区未验证。
+> **2026-12-02 状态**：仓库已迁到 `github.com/chenjpu/connectnats`，`ci` 首次运行全绿（build / `-race` test / lint / vuln，run 46794608389）。`nightly` 跨节点验收、异地备份与打 tag 仍未完成，`v1.0.0` 尚未发布。route/leaf 拓扑与网络分区未验证。
 
 ## 为什么
 

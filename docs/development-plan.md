@@ -330,7 +330,7 @@
 
 ## 14. CI 门禁
 
-> 2026-12-02 裁决：仓库目前没有 remote，CI 与 nightly 从未运行；下列命令以本地执行形式生效。CI/nightly 的配置与运行整体搁置，解除时间未定。
+> 2026-12-02 裁决：仓库没有 remote 期间，CI 与 nightly 未运行，下列命令以本地执行形式生效。**同日已配置 remote `github.com/chenjpu/connectnats`，`ci` 首次运行全绿（含 `-race`）；nightly 仍待运行与守卫（V2-P16-B）。** 本地命令保留为 push 前的自检。
 
 ```yaml
 # 必需
@@ -520,7 +520,7 @@ go test -run Example ./...        # 文档示例可编译
 
 | 任务 ID | 优先级 | 内容 | 验收标准 | 状态 |
 |---|---|---|---|---|
-| V2-P16-A | P0 | 模块路径已迁移到 `github.com/chenjpu/connectnats`；剩余：配置 remote、在干净模块缓存上验证 `go get`、跑首次 `ci` | `go get` 成功；`ci` 全绿；发布清单 §2 的 remote/CI 行有证据 | 进行中（remote/CI 待办） |
+| V2-P16-A | P0 | 模块路径迁移到 `github.com/chenjpu/connectnats`；配置 `origin`；干净模块缓存验证 `go get`；首次 `ci` | `go get` 成功；`ci` 全绿；发布清单 §2 的 remote/CI 行有证据 | 已完成（`f62362f`；`go get` 解析到 `v0.0.0-20261202022231-f62362f064c4`；run `46794608389` 四 job 全绿） |
 | V2-P16-B | P0 | nightly 主仓库守卫：secrets 缺失时主仓库 job 失败，fork 仍可绿；集群用例在 `CONNECTNATS_REQUIRE_CLUSTER=1` 时不得 skip | 删除 secret 的演练失败；正常 secrets 下 `TestCluster*` 实际执行 | 待办 |
 | V2-P16-C | P1 | 一元丢响应：文档写明「一元必须带 deadline」；裁决是否增加看门狗或超时选项；补测试覆盖有 deadline 的丢响应，并记录无 deadline 的行为边界 | README/protocol 规则；测试在 `-count=3` 稳定；若新增 API，doc/CHANGELOG 同步 | 待办（看门狗需裁决） |
 | V2-P16-D | P1 | 受限账号 ACL e2e：用 nats-server `Accounts`/`Users` 覆盖一元、流式、`_cancel`、响应 inbox；`WithMicroDiscovery` 的 `$SRV.>` 权限单独验证 | 正路径通过；错误权限的失败模式有断言或记录；`design.md` §12.2 与实际一致 | 待办 |

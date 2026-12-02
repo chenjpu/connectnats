@@ -1,8 +1,8 @@
 name: ci
 
-# Configured but never executed: the repository has no remote. Under the
-# 2026-12-02 ruling, local gofmt/vet/test/lint are the active gates; this
-# workflow is the intended gate once a remote exists.
+# First executed 2026-12-02 against github.com/chenjpu/connectnats; all four
+# jobs passed (build, test with -race, lint, vuln). This workflow is the
+# authoritative gate for main; local gates stay as a pre-push check.
 
 on:
   push:

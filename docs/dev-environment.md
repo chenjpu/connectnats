@@ -101,7 +101,7 @@ D:\go-tpl\bin\nats-server.exe -m 8222 -js -sd C:\tmp\js
 
 ## 8. 备份
 
-仓库目前没有 remote，所有提交只在本机。异地备份用 bundle：
+仓库已推送到 `origin`（`github.com/chenjpu/connectnats`），完整历史同时保留在本地。remote 不是备份：误 force-push 或账号丢失都会带走历史，异地备份仍用 bundle：
 
 ```powershell
 git bundle create E:\backup\connectnats-go-$(Get-Date -Format yyyyMMdd).bundle --all
