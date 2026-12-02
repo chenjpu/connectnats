@@ -1,9 +1,11 @@
 name: nightly
 
-# The cluster job requires a real deployment on the main repository: a missing
-# or renamed secret fails the run instead of skipping every cluster test. Forks
-# still skip, so their scheduled runs stay informative. The soak job runs an
-# in-process NATS server and needs no secrets.
+# The cluster job starts a three-node NATS cluster as service containers, so
+# the cross-node tests run on every scheduled build without repository secrets.
+# It is single-host with routes: interest propagation and route forwarding are
+# exercised, WAN latency and network partitions are not. A real deployment can
+# still override CONNECTNATS_CLUSTER_URL with a secret. The soak job runs an
+# in-process NATS server and needs no deployment.
 
 on:
   schedule:
@@ -22,44 +24,110 @@ jobs:
   cluster:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    # The cross-node tests need a real deployment. Instead of requiring
+    # repository secrets, the job starts a three-node NATS cluster as service
+    # containers; the tests connect through the published client ports. This is
+    # single-host with routes, not cross-machine: it exercises interest
+    # propagation and route forwarding, but not WAN latency or network
+    # partitions. A real deployment can still override CONNECTNATS_CLUSTER_URL
+    # with a secret.
+    services:
+      nats-a:
+        image: nats:2
+        ports:
+          - 4225:4222
+          - 18225:8222
+        command:
+          - --name
+          - nats-a
+          - --cluster
+          - nats://0.0.0.0:6222
+          - --cluster_advertise
+          - nats://nats-a:6222
+          - --cluster_name
+          - nightly
+          - --routes
+          - nats://nats-b:6222,nats://nats-c:6222
+      nats-b:
+        image: nats:2
+        ports:
+          - 4226:4222
+          - 18226:8222
+        command:
+          - --name
+          - nats-b
+          - --cluster
+          - nats://0.0.0.0:6222
+          - --cluster_advertise
+          - nats://nats-b:6222
+          - --cluster_name
+          - nightly
+          - --routes
+          - nats://nats-a:6222,nats://nats-c:6222
+      nats-c:
+        image: nats:2
+        ports:
+          - 4227:4222
+          - 18227:8222
+        command:
+          - --name
+          - nats-c
+          - --cluster
+          - nats://0.0.0.0:6222
+          - --cluster_advertise
+          - nats://nats-c:6222
+          - --cluster_name
+          - nightly
+          - --routes
+          - nats://nats-a:6222,nats://nats-b:6222
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
-      # The cluster tests skip themselves when the secrets are absent, which is
-      # right for forks but wrong for the main repository: a deleted secret
-      # would keep the job green while no cross-node test ran. Fail first with a
-      # clear message, and set CONNECTNATS_REQUIRE_CLUSTER so the tests
-      # themselves refuse to skip if the deployment is unreachable. Keying on
-      # the fork flag instead of the repository name keeps the guard active if
-      # the repository is renamed or transferred.
-      - name: Require cluster deployment
-        if: github.event.repository.fork == false
-        env:
-          CONNECTNATS_CLUSTER_URL: ${{ secrets.CONNECTNATS_CLUSTER_URL }}
+      # Service containers have no usable health check in the scratch-based
+      # NATS image, so wait for the monitoring endpoints and assert that each
+      # server sees the other two as routes. Without this the tests could start
+      # before the cluster converges and fail for the wrong reason.
+      - name: Verify the cluster formed
         run: |
-          if [ -z "${CONNECTNATS_CLUSTER_URL}" ]; then
-            echo "::error::CONNECTNATS_CLUSTER_URL is empty; the nightly cluster run must not report success without a deployment."
-            exit 1
-          fi
+          for addr in 127.0.0.1:18225 127.0.0.1:18226 127.0.0.1:18227; do
+            for i in $(seq 1 30); do
+              if curl -fsS "http://$addr/varz" -o /tmp/varz.json 2>/dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            routes=$(grep -o '"routes":[0-9]*' /tmp/varz.json | head -n1 | cut -d: -f2)
+            echo "$addr routes=$routes"
+            # Two peers must be reachable. The exact count can exceed two when
+            # both sides of a pair dial each other before duplicate-route
+            # pruning settles, so require at least two rather than exactly two.
+            if [ "${routes:-0}" -lt 2 ]; then
+              echo "::error::$addr sees ${routes:-no} routes, want at least 2"
+              exit 1
+            fi
+          done
 
+      # CONNECTNATS_REQUIRE_CLUSTER makes the skip paths fail, so a broken or
+      # unreachable deployment cannot be mistaken for a run that executed no
+      # cross-node test. Forks run the same service containers.
       - name: Cross-node acceptance
         run: go test -count=1 -timeout=60m ./...
         env:
-          CONNECTNATS_CLUSTER_URL: ${{ secrets.CONNECTNATS_CLUSTER_URL }}
+          CONNECTNATS_CLUSTER_URL: ${{ secrets.CONNECTNATS_CLUSTER_URL || 'nats://127.0.0.1:4225,nats://127.0.0.1:4226,nats://127.0.0.1:4227' }}
           CONNECTNATS_CLUSTER_USER: ${{ secrets.CONNECTNATS_CLUSTER_USER }}
           CONNECTNATS_CLUSTER_PASS: ${{ secrets.CONNECTNATS_CLUSTER_PASS }}
-          CONNECTNATS_REQUIRE_CLUSTER: ${{ github.event.repository.fork && '0' || '1' }}
+          CONNECTNATS_REQUIRE_CLUSTER: '1'
 
       - name: Cluster benchmarks
         run: go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
         env:
-          CONNECTNATS_CLUSTER_URL: ${{ secrets.CONNECTNATS_CLUSTER_URL }}
+          CONNECTNATS_CLUSTER_URL: ${{ secrets.CONNECTNATS_CLUSTER_URL || 'nats://127.0.0.1:4225,nats://127.0.0.1:4226,nats://127.0.0.1:4227' }}
           CONNECTNATS_CLUSTER_USER: ${{ secrets.CONNECTNATS_CLUSTER_USER }}
           CONNECTNATS_CLUSTER_PASS: ${{ secrets.CONNECTNATS_CLUSTER_PASS }}
-          CONNECTNATS_REQUIRE_CLUSTER: ${{ github.event.repository.fork && '0' || '1' }}
+          CONNECTNATS_REQUIRE_CLUSTER: '1'
 
   soak:
     runs-on: ubuntu-latest

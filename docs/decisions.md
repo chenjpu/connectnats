@@ -1134,6 +1134,23 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - 兼容性从 1.0.0 起才存在：1.x 只发布兼容变更；真正出现不兼容需求时再定义 v2 的内容与策略，不预埋双版本代码。
 - Q4 原文保留为历史记录，本节取代其「版本 3 与版本 2 并存」的部分；Q3 各节里的「版本 3」同样只是原型期编号。
 
+### nightly 集群证据裁决（2026-12-02）：自包含 3 节点，不依赖外部 secrets
+
+**结论**：nightly 的 `cluster` job 在 runner 内用 `nats:2` service containers 起 3 个 route 互联的节点，测试连接发布到宿主机的 4225/4226/4227。`CONNECTNATS_CLUSTER_URL` 仍可由 secret 覆盖，用于指向真实部署。
+
+**理由**：
+
+- 外部集群不可控：secret 缺失、过期或指向旧部署时，job 要么假绿，要么只能红着等环境，两种都不产生证据。
+- 自包含把「跨节点验收」变成每次运行都成立的事实；`CONNECTNATS_REQUIRE_CLUSTER=1` 让用例拒绝 skip，部署没起来就是失败。
+- 成本是三个轻量容器加一次镜像拉取，远低于维护一套常驻集群。
+
+**边界**：单机多进程，有 route，没有 WAN 延迟与网络分区。它能证明路由转发、queue group、兴趣传播与池化订阅，不证明跨机器性能与分区行为；文档与 Release notes 必须保持这一区分。
+
+**后果**：
+
+- `nightly.yml` 不再依赖 `CONNECTNATS_CLUSTER_*` 才能产生正向证据；secrets 降级为覆盖项。
+- 发布清单 §2 的跨节点行改为「单机 3 节点」口径，跨机器仍标记未验证。
+
 ### 备份裁决（2026-12-02）：依赖 GitHub remote，不做异地 bundle
 
 **结论**：取消 V2-P14-A 的异地备份任务。仓库以 GitHub 上的 `origin` 为唯一远端副本，另加本机完整历史；不再维护仓库外的 bundle。
