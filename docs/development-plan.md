@@ -529,6 +529,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P16-G | P2 | 文档漂移与冻结边界：修正 README 的 `-race` 表述、`development-plan` §1 的 micro 非目标、`doc.go` 的里程碑措辞；`protocol.md` 增加「什么会触发 v2」 | 旧描述 grep 为空；文档互链一致 | 已完成（`doc.go` 去掉「milestone by milestone」并补一元必须带 deadline、有效接收上限；README 补 `-race` 需 cgo/WSL 与提交前门禁；§1 非目标改为「micro 服务注册与端点模型」；`protocol.md` 新增 §13.6「什么会触发 v2」；`v0.1.0` 七处失效引用全部改为「未发布 / 提交 `611766f`」，`CHANGELOG` 的 0.1.0 条目标注未发布） |
 | V2-P16-H | P2 | 真实流量：至少一个内部服务 dogfood 一周，或 24 小时 soak；记录 p99、`DataLoss`/`Unavailable`/`ResourceExhausted`、内存与 goroutine | 报告落到 `docs/` 或发布清单证据列 | 待办（需部署环境） |
 | V2-P16-I | P1 | micro 发布名：初版要求 service 名是单 token，而生成代码的 token 恒含 `.`，标准 protobuf 服务启用适配器即被 `InvalidArgument` 拒绝；改为默认点换横线，`MicroServiceInfo.Name` 可覆写，归一化后重名 `Mount` 拒绝；示例开启发现并补命名建议与排查顺序 | 生成代码零配置可被 `nats micro ls` 看到；重名与非法覆写返回 `InvalidArgument`；文档与示例同步 | 已完成（`TestMicroDerivesDashedServiceName`、`TestMicroRejectsDuplicatePublishedName`、`TestMicroRenamesService`；`micro-adapter.md` §4.3/§4.3.1/§11、README、`example/`、CHANGELOG 与 decisions Q8 已同步；顺带修正 §7/§10 里「应答不需要发布权限」的错误表述） |
+| V2-P16-J | P2 | 本地并发压测证据：10/50/100 并发，四方法等分，每档 100s；记录总/分方法 rps 与 p50/p99，并注明 loopback、单机、非跨机器承诺 | 发布清单 §2 有可比对的数字与口径；不得把单接口与多方法数字横比 | 已完成（7,843,749 次调用 0 错误；数据与观测见 `v1.0-release-checklist.md` §2.1） |
 
 **建议顺序**：先 A/B 解除发布链路阻塞，再 C/D/E/F 补生产语义，最后 G/H。A 的模块路径与 F 的默认值需要用户裁决；C 的看门狗是否新增 API 也需要裁决。V2-P14-A 已按「备份裁决」取消，不在此表重复。
 
