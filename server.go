@@ -43,6 +43,9 @@ const mountFlushTimeout = 10 * time.Second
 // each open frame, so they split the call load; instances in different groups
 // each receive every frame and would answer it independently.
 //
+// With WithMicroDiscovery, Mount also creates one $SRV.> subscription that
+// answers the NATS micro control verbs for every mounted service.
+//
 // A Service never closes the NATS connection it was given: connections are
 // owned by the caller and may be shared with other users.
 type Service struct {
@@ -63,6 +66,11 @@ type Service struct {
 	// <inboxPrefix>.<instanceToken>. The client learns the full subject from
 	// ready. In the frame form the server owns the request inbox, so credit, cancel,
 	// and close-send can only reach the instance that accepted the open.
+	//
+	// instanceID is the same instanceToken; the micro discovery adapter reports
+	// it as the service id, and started is the Mount time it reports in STATS.
+	instanceID string
+	started    time.Time
 	poolPrefix string
 	poolSub    *nats.Subscription
 	// poolFrames is the connection buffer for the whole instance. Messages are
@@ -145,6 +153,15 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 	}
 	sort.Strings(services)
 
+	var plan *microPlan
+	if opts.micro != nil {
+		plan, err = newMicroPlan(opts, byService)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	instanceID := nuid.Next()
 	service := &Service{
 		conn:       conn,
 		server:     server,
@@ -153,7 +170,9 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		owners:     owners,
 		sem:        newCallLimiter(opts.maxConcurrent),
 		keepalive:  newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout),
-		poolPrefix: opts.inboxPrefix + "." + nuid.Next() + ".",
+		instanceID: instanceID,
+		started:    time.Now().UTC(),
+		poolPrefix: opts.inboxPrefix + "." + instanceID + ".",
 		poolFrames: make(chan *nats.Msg, poolQueueCapacity(opts)),
 		poolGone:   make(chan struct{}),
 		poolDone:   make(chan struct{}),
@@ -188,6 +207,18 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 			return nil, fmt.Errorf("connectnats: subscribe %q: %w", cancelSubject, cancelErr)
 		}
 		service.subs = append(service.subs, cancelSub)
+	}
+	// Discovery is a plain subscription, not a queue group: every instance must
+	// answer with its own id, and a monitor that asks for one service expects one
+	// reply per instance. The callback only reads the immutable plan.
+	if plan != nil {
+		control := &microServer{opts: opts, instanceID: instanceID, plan: plan}
+		microSub, microErr := conn.Subscribe(microControlPrefix+".>", control.dispatch)
+		if microErr != nil {
+			service.unsubscribeAll()
+			return nil, fmt.Errorf("connectnats: subscribe %q: %w", microControlPrefix+".>", microErr)
+		}
+		service.subs = append(service.subs, microSub)
 	}
 	// The pool flush covers the service subscriptions as well, so a client
 	// cannot open a call before both are visible to the NATS server.
@@ -330,9 +361,10 @@ func (s *Service) closePool(err *connect.Error) {
 
 // SubscriptionCount returns the number of NATS subscriptions this service
 // owns: one request-inbox pool, plus one method subscription and one
-// cancellation subscription per registered service. It is zero after Shutdown.
-// The connection may carry subscriptions created by other users; only the ones
-// Mount created are counted.
+// cancellation subscription per registered service. When micro discovery is
+// enabled it also includes the single $SRV.> subscription. It is zero after
+// Shutdown. The connection may carry subscriptions created by other users; only
+// the ones Mount created are counted.
 func (s *Service) SubscriptionCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

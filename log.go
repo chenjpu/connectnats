@@ -23,6 +23,7 @@ const (
 	msgHandlerPanic  = "connectnats: panic in handler"
 	msgDroppedEnd    = "connectnats: dropping end frame for an invalid reply inbox"
 	msgDroppedStatus = "connectnats: dropping status for an invalid reply inbox"
+	msgMicroError    = "connectnats: dropping micro discovery response"
 )
 
 // logProtocolError records a frame-level protocol violation. The record always
@@ -57,6 +58,16 @@ func (o *options) logPanic(streamID, procedure, subject string, recovered any, s
 		"panic", recovered,
 		"stack", string(stack),
 	)
+}
+
+// logMicroError records a discovery response that could not be encoded or
+// published. Discovery is best-effort: the data path and the service's call
+// bookkeeping are unaffected, so this is a warning rather than an error.
+func (o *options) logMicroError(subject string, err error) {
+	if o == nil || o.logger == nil {
+		return
+	}
+	o.logger.Warn(msgMicroError, "subject", subject, "error", err.Error())
 }
 
 // isProtocolFailure reports whether a local abort code indicates a broken peer

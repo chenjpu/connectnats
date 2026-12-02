@@ -78,6 +78,7 @@ type options struct {
 	sendStallTimeout  time.Duration
 	logger            *slog.Logger
 	metrics           Metrics
+	micro             *microConfig
 }
 
 // newOptions applies opts on top of the defaults and validates the result.
