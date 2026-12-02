@@ -1,6 +1,6 @@
 # NATS micro（`$SRV`）适配器设计草案
 
-> 状态：设计草案，未实现。属于 1.0.0 之后的可选能力，不属于 v1 线协议。
+> 状态：设计已确认（2026-12-02），按 §8 分三步实现。属于 1.0.0 之后的可选能力，不属于 v1 线协议。
 > 关联：[`decisions.md`](decisions.md) Q8、[`protocol.md`](protocol.md) §13、[`v1.0-release-checklist.md`](v1.0-release-checklist.md)。
 > 前提：1.0.0 冻结 v1 之后才开工；选项默认关闭，关闭时零订阅、零行为变化。
 
@@ -58,7 +58,21 @@
 
 `stats_response` 额外有 `started` 与 `endpoints[]`（`name`、`subject`、`queue_group`、`num_requests`、`num_errors`、`last_error`、`processing_time`、`average_processing_time`）。两个 duration 是 Go `time.Duration`，JSON 为整数纳秒；`started` 是 RFC 3339 UTC。
 
-字段不带 `omitempty`（`EndpointStats.Data` 除外），因此 `metadata` 无值时输出 `null`；`endpoints` 在 `nats.go/micro` 里用空切片初始化，无值时输出 `[]`。适配器必须逐字匹配，否则 `nats` CLI 的解析会失败。
+字段不带 `omitempty`（`EndpointStats.Data` 除外）。但「字段本身」不等于「线上字节」：`nats.go/micro` 在装配时做了两处归一化。对本地 `nats-server` 实测（`nats.go v1.56.0`，无 metadata、一个 endpoint）得到：
+
+```text
+$SRV.PING  {"name":"probe","id":"...","version":"1.2.3","metadata":{},"type":"io.nats.micro.v1.ping_response"}
+$SRV.INFO  {...,"metadata":{},"type":"io.nats.micro.v1.info_response","description":"","endpoints":[{"name":"default","subject":"probe.echo","queue_group":"q","metadata":null}]}
+$SRV.STATS {...,"metadata":{},"type":"io.nats.micro.v1.stats_response","started":"2026-12-02T00:35:30.1878521Z","endpoints":[{"name":"default","subject":"probe.echo","queue_group":"q","num_requests":0,"num_errors":0,"last_error":"","processing_time":0,"average_processing_time":0}]}
+```
+
+由此确认三条，适配器必须逐字复现：
+
+- 服务级 `metadata` 输出 `{}`：`micro.AddService` 把 nil 归一为空 map，`serviceIdentity` 再克隆。
+- endpoint 级 `metadata` 输出 `null`：endpoint 没有同样的归一化。
+- `endpoints` 输出 `[]` 而不是 `null`；`started` 是 RFC 3339 UTC，纳秒小数按 Go 规则裁剪。
+
+字段顺序由结构体内嵌决定（`ServiceIdentity` 先于 `type` 与各 verb 的额外字段），复用 `github.com/nats-io/nats.go/micro` 的响应类型即可保持一致，不要手写同形 struct。
 
 ## 3. 订阅模型
 
@@ -166,10 +180,16 @@ $SRV.<verb>.<name>.<id>        → 仅当 name 与 id 都匹配时应答
 | 8 | 服务名含 `.` 时 `Mount` 拒绝 | `TestMicroRejectsDottedServiceName` |
 | 9 | 适配器不改变 v1 线协议：`Connect-Protocol-Version` 仍为 `1` | 复用现有 wire 用例 |
 
-## 10. 待确认
+## 10. 已确认取舍（2026-12-02）
 
-1. **发布范围**：启用适配器时发布全部 `Mount` 服务，还是按服务逐个 opt-in？草案倾向前者，另提供按服务覆盖 version/metadata。
-2. **流式统计口径**：一条流算一次请求、`processing_time` 用 `StreamMetrics.Duration`，是否可接受？还是只统计一元、流式留空？
-3. **`$SRV.>` 权限写法**：写进部署前提时，是否要求部署方显式确认「同一账号只有 connectnats 应答 `$SRV`」？
-4. **服务名与 version 来源**：version 是否必须有默认值（如模块版本），还是强制显式配置？
-5. **错误口径的近似**：`Internal` 计入业务错误是否可接受；若不可接受，需要在 handler 出口单独打标记，代价是改动数据面。
+原草案的五个待确认项按下述结论冻结。依据是 `nats.go v1.56.0` 源码、§2.2 的实测 JSON，以及 1.0 已冻结的 `Metrics` 契约。
+
+1. **发布范围：默认发布全部 `Mount` 服务。** `WithMicroDiscovery` 作用于整个 `Mount`；`MicroConfig.Services` 只按服务名覆盖 `version` / `description` / `metadata`，不能挑选发布集合。理由：`Mount` 的注册表创建后固定，逐服务 opt-in 会让「哪些名字出现在 `$SRV`」依赖调用顺序。覆盖表里出现未注册的服务名时，`Mount` 返回 `InvalidArgument`，避免拼写错误被静默忽略。
+
+2. **流式统计：一条流 = 一次请求，`processing_time` 取 `StreamMetrics.Duration`。** 四类流型在 `Metrics` 上都是 `StreamStarted` → `StreamEnded` 一对，控制请求不经过数据面，因此口径一致。`Duration` 从服务端接受调用到 `StreamEnded`，包含排队与传输，不是纯 handler CPU 时间；该差异写进 `WithMicroDiscovery` 的 doc comment。不采用「只统计一元」：那会让 `INFO` 的 endpoint 集合与 `STATS` 的统计集合不一致。
+
+3. **`$SRV.>` 权限：服务端只需 `subscribe: $SRV.>`；应答走 `msg.Respond`，不额外要求 publish 权限。** 部署前提：同一账号只应有一个 connectnats 适配器应答给定服务名。若同账号另有 `nats.go/micro` 服务使用同名，请求方会收到多条应答；这是运维前提，协议层无法消除。
+
+4. **`version` 必填，无默认值。** 模块版本在编译期不可靠（测试、`go run`、裁剪构建下可能为空或 `(devel)`），默认值会把错误身份发布给发现工具。`MicroConfig.Version` 为空时 `Mount` 返回 `InvalidArgument`；按服务覆盖时留空表示继承全局值。不强制 SemVer 正则，但 doc comment 声明 `nats micro` 工具链期望 SemVer。
+
+5. **`Internal` 计入 `num_errors`，接受这一近似。** 传输层无法区分 handler 主动返回的 `Internal` 与本地协议违规；前者是业务错误，后者是传输故障。为避免侵入数据面（在 handler 出口打标记要改 `connect.Server` 路径），按业务错误统计，并在 doc comment 写明：`num_errors` 的准确定义是「终止码不属于 Canceled / DeadlineExceeded / Unavailable / DataLoss 的 `StreamEnded` 次数」，不是严格的 handler 错误数。

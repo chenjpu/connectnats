@@ -477,3 +477,14 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P12-C3 | 单消息形态的拒绝路径：`rejectUnaryRequest` 记 WARN、拒绝状态只发往通过 `validateInbox` 的地址；迁移 `size`/`observability`/`security`/`server_pool` 与 Mount 配置用例（`1636da9`、`38051ba`、`e73c667`） | 已完成 |
 | V2-P12-C4 | 删除 legacy 帧式一元：跨形态用例、`legacy_test.go` 与 `withLegacyUnaryFrames`；版本号固定为 `1`，删 `WithProtocolVersion3`、`2`/`3` 字面量与 `v3_*` 文件名；新增 `TestServerRejectsFrameUnaryOpen`（`047b75c`、`69e4c48`、`c74ebbd`、`10bd1e2`） | 已完成 |
 | V2-P12-C5 | 发布面统一为 1.0.0：README、CHANGELOG、`decisions.md` 的 Q3/Q4 补充、发布清单改为 `v1.0-release-checklist.md`；`protocol.md` 与实现一致（本节） | 已完成 |
+
+### 19.3 micro 适配器（V2-P13，2026-12-02）
+
+1.0.0 之后的可选能力。设计见 `docs/micro-adapter.md`；默认关闭，关闭时订阅足迹与行为不变。每步验收同 §19.2。
+
+| 任务 ID | 内容 | 状态 |
+|---|---|---|
+| V2-P13-A | 冻结适配器取舍：发布全部 Mount 服务、一条流 = 一次请求、`$SRV.>` 只需 subscribe、version 必填、`Internal` 计入错误；`micro-adapter.md` §2.2 补 `nats.go v1.56.0` 实测 JSON（本节） | 已完成 |
+| V2-P13-B | `WithMicroDiscovery` / `MicroConfig` / `MicroServiceInfo`、`$SRV.>` 单订阅、PING/INFO 应答、服务名与 version 校验、Mount 回滚 | 待开始 |
+| V2-P13-C | STATS 应答、按 procedure 的内部计数器、与用户 `Metrics` 组合（不重复回调） | 待开始 |
+| V2-P13-D | 端到端测试、README 与 doc comment、`SubscriptionCount` 期望同步 | 待开始 |
