@@ -927,10 +927,10 @@ micro 适配器除 `$SRV.>` 订阅外，还需要能发布到监控方的 reply 
 ### 12.3 资源边界
 
 - `WithMaxConcurrentCalls`：同时限制服务端并发处理数与客户端活跃流数，默认 1024，`0` = 不限；超限立即返回 `ResourceExhausted`，客户端在注册路由前失败；预算开启时最坏内存 ≈ `streamMaxBytes × maxConcurrent`；
-- `WithReadMaxBytes`/`WithSendMaxBytes`：单消息上限。接收上限默认 4 MiB，与 connect 的 HTTP 传输一致，按解压后大小判断；发送上限默认 0（交给 NATS 的 `max_payload`），按上线字节判断（压缩后）。超限返回 `ResourceExhausted`；
+- `WithReadMaxBytes`/`WithSendMaxBytes`：单消息上限。接收上限默认 4 MiB，与 connect 的 HTTP 传输一致，按解压后大小判断；发送上限默认 0（交给 NATS 的 `max_payload`），按上线字节判断（压缩后）。超限返回 `ResourceExhausted`。**有效接收上限 = `min(WithReadMaxBytes, conn.MaxPayload())`**：`max_payload` 更小时消息在对端发布前就被拒，本库的上限不会生效；此时 `NewTransport`/`Mount` 在配置了 logger 的情况下打一条 WARN，但不失败（服务端设置可能正要调整）；
 - `WithStreamMaxBytes`：每流**未消费**消息的 payload 字节上限（压缩后、不含 header），默认 0（关闭）；超限 `ResourceExhausted` 并停止读取。默认窗口 16 × 4 MiB 已给出约 64 MiB 上界，显式设置更小的值会在正常流控下失败；`WithWindow(0)` 时必须显式设置，否则配置校验失败；
 - `WithHeaderMaxBytes`：单帧 header 总字节（key 与 value 长度之和）上限，默认 64 KiB，`0` 关闭；服务端在 `open` 与后续请求帧上判定，客户端在响应帧上判定，超限 `ResourceExhausted`。trailer 在 `end` 的 payload 里，不受此预算限制；
-- 每流 pending 队列以消息窗口为上界；消息窗口关闭时以字节预算为上界；
+- 每流 pending 队列以消息窗口为上界：`WithWindow × 有效接收上限`；`WithWindow(0)` 时以 `WithStreamMaxBytes` 为唯一上界；服务端总量上界 ≈ `WithMaxConcurrentCalls × 每流上界`，默认 1024 × 16 MiB（服务端 `max_payload` 仍为 1 MiB 时）是**上界而非常态**，实际占用由发送与消费速率决定；
 - 大消息（> `max_payload`）在 v1 明确拒绝：nats.go 在写连接前按 `len(data)+len(headers)` 预检并返回 `ErrMaxPayload`，传输层映射为 `ResourceExhausted`（两侧 `Send` 相同）；`end` 帧超限时按「去 details → 去 metadata/message、保留原 code」降级。
 
 ### 12.4 语义声明

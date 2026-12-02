@@ -23,6 +23,7 @@ import (
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connectgzip"
 	"connectrpc.com/connect/v2/connectproto"
+	"github.com/nats-io/nats.go"
 )
 
 // Defaults. They mirror connect's HTTP transports wherever the concept is
@@ -169,6 +170,28 @@ func (o *options) validate() error {
 	return nil
 }
 
+// warnReadLimitAboveMaxPayload logs when the configured receive limit can never
+// be reached. nats.go rejects a message larger than the server's max_payload
+// before the peer publishes it, so the effective limit is
+// min(WithReadMaxBytes, max_payload); an option above max_payload only misleads
+// the operator. The library warns instead of failing because max_payload is a
+// server-side setting the caller may be about to raise, and because a silent
+// clamp would be a worse surprise than one log line.
+func warnReadLimitAboveMaxPayload(conn *nats.Conn, opts *options) {
+	if opts.logger == nil || opts.readMaxBytes <= 0 {
+		return
+	}
+	maxPayload := conn.MaxPayload()
+	if maxPayload <= 0 || int64(opts.readMaxBytes) <= maxPayload {
+		return
+	}
+	opts.logger.Warn(
+		"connectnats: WithReadMaxBytes exceeds the server max_payload, so max_payload is the effective receive limit",
+		"readMaxBytes", opts.readMaxBytes,
+		"maxPayload", maxPayload,
+	)
+}
+
 // codec returns the registered codec with the given name, or nil.
 func (o *options) codec(name string) connect.Codec {
 	for _, candidate := range o.codecs {
@@ -275,8 +298,13 @@ func WithCompressMinBytes(size int) Option {
 }
 
 // WithReadMaxBytes limits the decompressed size of a received message. Zero
-// means no limit. Default 4 MiB, matching connect's HTTP transports; NATS
-// max_payload still bounds the compressed size on the wire.
+// means no limit. Default 4 MiB, matching connect's HTTP transports.
+//
+// The effective receive limit is min(this, conn.MaxPayload()): nats.go rejects
+// a message larger than the server's max_payload before the peer publishes it,
+// so a larger value here cannot be reached. NewTransport and Mount log one
+// warning when that happens and a logger is configured; they do not fail,
+// because the server setting may be about to change.
 func WithReadMaxBytes(size int) Option {
 	return optionFunc(func(settings *options) { settings.readMaxBytes = size })
 }

@@ -116,6 +116,7 @@ func NewTransport(conn *nats.Conn, options ...Option) (*Transport, error) {
 	if err != nil {
 		return nil, err
 	}
+	warnReadLimitAboveMaxPayload(conn, opts)
 	transport := &Transport{
 		conn:       conn,
 		opts:       opts,

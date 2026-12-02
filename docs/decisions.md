@@ -1210,6 +1210,23 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - `acl_test.go` 覆盖：收窄矩阵全流型通过；客户端响应池拒绝 → `NewTransport` 失败；服务端方法 subject 拒绝 → `Mount` 失败；服务端发布拒绝 → `Mount` 成功但调用 `DeadlineExceeded`（服务端连接同时报权限错误）；micro 的 `$SRV.>` 订阅缺失 → `Mount` 失败，reply 发布缺失 → `$SRV.PING` 超时。
 - `micro.go` 与 `design.md` §12.2 的权限说明修正：micro 除 `$SRV.>` 订阅外还需要发布到监控方 reply inbox（`_INBOX.>` 或 `allow_responses`）。
 
+### 尺寸默认值裁决（V2-P16-F，2026-12-02）：不动默认值，只暴露有效上限
+
+**结论**：`WithReadMaxBytes`（4 MiB）、`WithMaxConcurrentCalls`（1024）、`WithStreamMaxBytes`（关闭）保持 1.0 前的取值。新增一条 WARN 与内存公式，不改行为。
+
+**理由**：
+
+- 4 MiB 与 connect 的 HTTP 传输对齐，是唯一有外部参照的默认值；NATS 服务端 `max_payload` 默认 1 MiB，两者并存不是矛盾，是两个不同旋钮。
+- 降低默认并发会静默降低吞吐，提高会静默增加内存；没有测量支撑的改动不比「让用户按部署条件配置」更安全。
+- `WithStreamMaxBytes` 默认关闭是刻意的：开启需要一个与消费速率匹配的值，库无法猜。
+- 真正的问题是「配了 4 MiB 却始终收不到那么大的消息」的错觉。一行 WARN 加公式就能解决，不需要动默认值。
+
+**后果**：
+
+- `NewTransport`/`Mount` 在 `WithReadMaxBytes > conn.MaxPayload()` 且配置了 logger 时打 WARN，不失败（服务端设置可能正要调整）。
+- README「尺寸与内存预算」与 `design.md` §12.3 统一口径：1 MiB 是服务端默认，4 MiB 是库默认，有效接收上限是两者较小值；每流上界 `WithWindow × 有效接收上限`，总量上界 `WithMaxConcurrentCalls × 每流上界`。
+- `TestReadLimitAboveMaxPayloadWarns` 覆盖「超过时告警」与「未超过时不打扰」两条路径。
+
 
 
 

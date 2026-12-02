@@ -17,7 +17,7 @@ connect-go v2 已经把 handler 与传输分离：
 - 客户端通过 `connect.Transport.NewClientStream` 获取 `connect.ClientStream`；
 - 服务端由传输层枚举 `connect.Server.Specs()` 安装路由，并在收到调用时执行 `connect.Server.Call`。
 
-这意味着第三方可以新增传输而不改生成代码。NATS 是云原生场景里常见的事件/消息总线，具备 subject 路由、queue group 负载均衡、请求/响应和集群能力，很适合用来承载 RPC。本项目要解决的是 NATS 与 connect 流语义之间的差距：没有请求方向结束信号、没有端到端流控、at-most-once、单条消息上限 1MB。
+这意味着第三方可以新增传输而不改生成代码。NATS 是云原生场景里常见的事件/消息总线，具备 subject 路由、queue group 负载均衡、请求/响应和集群能力，很适合用来承载 RPC。本项目要解决的是 NATS 与 connect 流语义之间的差距：没有请求方向结束信号、没有端到端流控、at-most-once、单条消息默认受 `max_payload` 限制（服务端默认 1 MiB，可调）。
 
 设计准则只有一条：**以 connect 自身的语义为基准**。协议里凡 connect 已经定义的（流生命周期、三组 header、错误模型、codec 与压缩协商、end-stream message），一律复用其语义与词汇；connect 没有的（`ready`、credit 窗口、序号、`cancel`、`ping`），才补充，并逐条说明「NATS 缺什么」。
 
@@ -209,6 +209,19 @@ M0–M8 已落地。剩余或后续工作见 [docs/development-plan.md](docs/dev
 - 不做传输层自动重试；是否重试由调用方按 `connect.Code` 与 `Spec.IdempotencyLevel` 决定。
 - 不实现 NATS micro 的服务注册与端点模型（`micro.AddService`）；只提供默认关闭的 `$SRV` 发现与统计适配器（`WithMicroDiscovery`），不替代 NATS 自身的鉴权、TLS、账号体系。
 - 若账号 ACL 使用 `allow_responses`，默认每个请求只允许 1 个响应；服务端流/双向流需放宽 `max`。流式调用的请求 inbox 由服务端分配，客户端还需要显式 `publish: <inboxPrefix>.>`（或收窄到 `*.req` 子树），因为后续帧不再是对 `open` 的响应。一元调用不需要这两项。
+
+### 尺寸与内存预算（1.0 默认值）
+
+两个上限不是同一个旋钮，默认部署里先撞到的是服务端那个：
+
+| 上限 | 默认值 | 由谁决定 | 超出时 |
+|---|---|---|---|
+| `max_payload` | 1 MiB | NATS 服务端配置 | 发送方在发布前被 nats.go 拒绝，`ResourceExhausted` |
+| `WithReadMaxBytes` | 4 MiB | 本库 | 解压后超过即 `ResourceExhausted` |
+
+因此**有效接收上限 = `min(WithReadMaxBytes, conn.MaxPayload())`**。默认组合（4 MiB / 1 MiB）的实际上限是 1 MiB；要收 4 MiB 的消息，必须先调大服务端的 `max_payload`。`NewTransport`/`Mount` 在 `WithReadMaxBytes` 大于 `conn.MaxPayload()` 且设置了 `WithLogger` 时打一条 WARN，但不失败——服务端设置可能正要调整，静默截断比一行日志更意外。
+
+每流未消费字节上界 = `min(WithWindow × 有效接收上限, WithStreamMaxBytes)`；`WithStreamMaxBytes` 默认 0，表示只受窗口约束。默认窗口 16，因此每流约 16 MiB（服务端仍是默认 `max_payload` 时）；把 `max_payload` 提到 4 MiB 后是 64 MiB。服务端总量上界 ≈ `WithMaxConcurrentCalls × 每流上界`，默认 1024 时这个数字很大，是**上界而不是常态**：实际占用由发送与消费速率决定。内存敏感部署应显式收窄 `WithMaxConcurrentCalls` 或设置 `WithStreamMaxBytes`，不要依赖默认值。
 
 ## 结果不确定性与重试
 

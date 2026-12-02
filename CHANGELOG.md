@@ -22,6 +22,7 @@
 - **一致性用例扩到 19 个**：`TestConformance` 继续与 `connectinprocess` 对跑，新增错误清洗、空消息/大消息/超长错误、deadline、取消、服务端流空响应与错误、`CloseSend` 后 `Send`、200 条客户端流等用例。
 - **`Mount` 在订阅被拒时返回 `PermissionDenied`**：此前方法 subject、`$SRV.>` 或请求池被 NATS 拒绝时，`Mount` 仍返回成功的 `Service`，只是永远收不到调用（客户端的响应池拒绝则由 `NewTransport` 同步报错）。现在两者都在 flush 后比对 `Conn.LastError()`。发布权限的拒绝仍无法同步发现，只能在 deadline 到期时表现为 `DeadlineExceeded`；部署后需要跑一次真实调用。
 - **`WithMicroDiscovery` 的权限要求写明**：除 `$SRV.>` 订阅外，还需要能发布到监控方 reply inbox（通常是 `_INBOX.>`，或用 `allow_responses`）；原文说「不需要额外发布权限」是错的。
+- **尺寸默认值不变，补有效上限告警**：`WithReadMaxBytes`（4 MiB）、`WithMaxConcurrentCalls`（1024）、`WithStreamMaxBytes`（关闭）保持原值——改默认只会静默改变吞吐或内存，没有测量支撑。新增：`NewTransport`/`Mount` 在 `WithReadMaxBytes` 大于服务端 `max_payload` 且配置了 logger 时打一条 WARN；文档写明有效接收上限是 `min(WithReadMaxBytes, max_payload)`，并给出每流与总量的内存公式。
 
 ### 新增
 

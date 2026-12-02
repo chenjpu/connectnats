@@ -132,6 +132,7 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 	// subject would otherwise leave a service that answers nothing while Mount
 	// reported success.
 	previousErr := conn.LastError()
+	warnReadLimitAboveMaxPayload(conn, opts)
 
 	routes := make(map[string]connect.Spec)
 	owners := make(map[string]string)

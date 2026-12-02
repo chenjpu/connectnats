@@ -16,6 +16,7 @@ package connectnats
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -24,6 +25,57 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
+
+// TestReadLimitAboveMaxPayloadWarns pins the effective receive limit: the
+// option may exceed the server's max_payload, but a message that large is
+// rejected before it arrives, so the transport logs once instead of letting the
+// operator believe the larger limit is in force. A limit that is reachable must
+// not log anything, or the warning turns into noise.
+func TestReadLimitAboveMaxPayloadWarns(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServerWithOptions(t, func(opts *server.Options) {
+		opts.MaxPayload = 1024
+	})
+
+	above := &syncBuffer{}
+	if _, err := NewTransport(
+		conn,
+		WithReadMaxBytes(1<<20),
+		WithLogger(slog.New(slog.NewTextHandler(above, nil))),
+	); err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	if !strings.Contains(above.String(), "max_payload") {
+		t.Fatalf("NewTransport log has no max_payload warning:\n%s", above.String())
+	}
+
+	mountLogs := &syncBuffer{}
+	service, err := Mount(
+		conn,
+		connect.NewServer(),
+		WithReadMaxBytes(1<<20),
+		WithLogger(slog.New(slog.NewTextHandler(mountLogs, nil))),
+	)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+	if !strings.Contains(mountLogs.String(), "max_payload") {
+		t.Fatalf("Mount log has no max_payload warning:\n%s", mountLogs.String())
+	}
+
+	reachable := &syncBuffer{}
+	if _, err := NewTransport(
+		conn,
+		WithReadMaxBytes(1024),
+		WithLogger(slog.New(slog.NewTextHandler(reachable, nil))),
+	); err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	if got := reachable.String(); got != "" {
+		t.Fatalf("unexpected log output for a reachable limit: %s", got)
+	}
+}
 
 // TestClientSendMaxBytes checks the client half of WithSendMaxBytes: a request
 // over the limit fails in Send before any frame is published, so the server
