@@ -126,6 +126,12 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 	if err != nil {
 		return nil, err
 	}
+	// Capture the connection's last asynchronous error before any subscription
+	// is requested. openPool's own check snapshots LastError after the method
+	// and micro subscriptions have already been requested, so a denied method
+	// subject would otherwise leave a service that answers nothing while Mount
+	// reported success.
+	previousErr := conn.LastError()
 
 	routes := make(map[string]connect.Spec)
 	owners := make(map[string]string)
@@ -235,6 +241,10 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 	if err := service.openPool(); err != nil {
 		service.unsubscribeAll()
 		return nil, err
+	}
+	if rejected := poolRejection(previousErr, conn.LastError(), "service subscriptions"); rejected != nil {
+		service.unsubscribeAll()
+		return nil, rejected
 	}
 	return service, nil
 }

@@ -74,9 +74,12 @@ type MicroServiceInfo struct {
 // to be a single NATS token (no '.', wildcards, or whitespace) and Version to
 // be non-empty; Mount otherwise returns CodeInvalidArgument.
 //
-// The adapter needs subscribe permission on "$SRV.>" and answers through
-// msg.Respond, so no extra publish permission is required. It is a server-side
-// capability: a Transport ignores this option.
+// The adapter needs subscribe permission on "$SRV.>" to receive the control
+// requests, plus publish permission for the reply subject it answers on: the
+// monitor's inbox (usually "_INBOX.>") unless the user configures
+// allow_responses. Answering is a plain msg.Respond publish, so subscribe
+// permission alone leaves $SRV.PING unanswered. It is a server-side capability:
+// a Transport ignores this option.
 //
 // Statistics follow the Metrics contract: one stream is one request, whether
 // it is unary or streaming, and only server-side streams are counted. The

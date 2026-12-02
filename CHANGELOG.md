@@ -20,6 +20,8 @@
 - **一元错误 message 的 header 副本截断到 1 KiB**：`Connect-Error-Message` 只是正文 message 的前 1 KiB（UTF-8 边界内），完整 message 在 end-stream JSON 正文里；长错误不再先撞 header 预算而变成 `ResourceExhausted`。
 - **一元零响应统一为 `Unimplemented`**：handler 正常返回但未 `Send` 时，服务端报 `unary stream has zero messages`，与 connecthttp 客户端的判定一致（原为 `Internal`）。
 - **一致性用例扩到 19 个**：`TestConformance` 继续与 `connectinprocess` 对跑，新增错误清洗、空消息/大消息/超长错误、deadline、取消、服务端流空响应与错误、`CloseSend` 后 `Send`、200 条客户端流等用例。
+- **`Mount` 在订阅被拒时返回 `PermissionDenied`**：此前方法 subject、`$SRV.>` 或请求池被 NATS 拒绝时，`Mount` 仍返回成功的 `Service`，只是永远收不到调用（客户端的响应池拒绝则由 `NewTransport` 同步报错）。现在两者都在 flush 后比对 `Conn.LastError()`。发布权限的拒绝仍无法同步发现，只能在 deadline 到期时表现为 `DeadlineExceeded`；部署后需要跑一次真实调用。
+- **`WithMicroDiscovery` 的权限要求写明**：除 `$SRV.>` 订阅外，还需要能发布到监控方 reply inbox（通常是 `_INBOX.>`，或用 `allow_responses`）；原文说「不需要额外发布权限」是错的。
 
 ### 新增
 

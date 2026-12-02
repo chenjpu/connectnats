@@ -918,6 +918,12 @@ func WithMetrics(Metrics) Option
 - 若使用 `allow_responses`，注意默认 **每个请求只允许 1 条响应**，服务端流/双向流会失败；需要把 `max` 调大。v2 还需要给客户端显式 `publish: <inboxPrefix>.>`（或收窄后的请求子树），因为后续帧不再是对 `open` 的响应；
 - TLS、账号、NKey/JWT 全部由 NATS 连接层负责；传输层不重复造鉴权。
 
+能同步发现的拒绝只有订阅：`Mount` 与 `NewTransport` 在 flush 后比对 `Conn.LastError()`，被拒绝的请求池、响应池、方法 subject 与 `$SRV.>` 都返回 `PermissionDenied`，不会返回一个收不到调用的服务（`acl_test.go` 的三类用例）。
+
+发布权限的拒绝无法同步发现：nats.go 的 `Publish` 不返回服务端的 `-ERR`，连接看起来正常，调用方只在 deadline 到期时看到 `DeadlineExceeded`。因此「`Mount` 成功」不等于权限配好；部署后必须跑一次真实调用。
+
+micro 适配器除 `$SRV.>` 订阅外，还需要能发布到监控方的 reply inbox（通常是 `_INBOX.>`，或在用户配置里用 `allow_responses`），否则 `$SRV.PING` 无响应。
+
 ### 12.3 资源边界
 
 - `WithMaxConcurrentCalls`：同时限制服务端并发处理数与客户端活跃流数，默认 1024，`0` = 不限；超限立即返回 `ResourceExhausted`，客户端在注册路由前失败；预算开启时最坏内存 ≈ `streamMaxBytes × maxConcurrent`；

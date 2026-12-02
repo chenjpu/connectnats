@@ -1194,5 +1194,22 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - `TestUnaryWithoutDeadlineBlocks` 钉住没有 deadline 时的行为（一直阻塞到调用方取消，只报 `Canceled`）；
 - 若将来要自动兜底，只能在 v2.x 引入协议层保活或 ack，不能在 1.x 里偷偷加定时器。
 
+### ACL 验证裁决（V2-P16-D，2026-12-02）：用真实账号权限跑，并把「无法同步发现」写进文档
+
+**结论**：ACL 用例在进程内起一个只含 `APP` account 的服务器，按 `design.md` §12.2 的收窄矩阵创建 client / service / probe 用户，覆盖一元、服务端流、客户端流、双向流与取消。同时钉住三类权限缺口的表现，并据此给 `Mount` 补一次 flush 后的拒绝检查。
+
+**理由**：
+
+- 权限矩阵是部署前提，且两条 inbox 方向极易写反；没有真实账号的用例等于没验证。
+- 原实现只检查两个 inbox 池。方法 subject 或 `$SRV.>` 被拒时 `Mount` 返回成功、服务永远收不到调用——“Mount 成功”是假绿，比直接报错更贵。
+- 发布权限的拒绝在 nats.go 里是异步 `-ERR`，`Publish` 不返回错误。这不是能修的缺陷，只能写清楚：`Mount` 成功不等于权限正确，部署后必须跑一次真实调用。
+
+**后果**：
+
+- `server.go` 在 `Mount` 开始时记下 `Conn.LastError()`，`openPool` 成功后再比对一次，任何新的订阅拒绝都返回 `PermissionDenied` 并回滚订阅。
+- `acl_test.go` 覆盖：收窄矩阵全流型通过；客户端响应池拒绝 → `NewTransport` 失败；服务端方法 subject 拒绝 → `Mount` 失败；服务端发布拒绝 → `Mount` 成功但调用 `DeadlineExceeded`（服务端连接同时报权限错误）；micro 的 `$SRV.>` 订阅缺失 → `Mount` 失败，reply 发布缺失 → `$SRV.PING` 超时。
+- `micro.go` 与 `design.md` §12.2 的权限说明修正：micro 除 `$SRV.>` 订阅外还需要发布到监控方 reply inbox（`_INBOX.>` 或 `allow_responses`）。
+
+
 
 
