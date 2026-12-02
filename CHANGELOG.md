@@ -2,14 +2,6 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
-
-本节只记录 1.0.0 线协议冻结之后的增量；`[1.0.0]` 的条目与其兼容承诺不包含下列内容。
-
-### 新增
-
-- **NATS micro（`$SRV`）发现适配器（opt-in，1.0.0 之后）**：`WithMicroDiscovery` 让 `nats micro ls|info|stats` 等工具看到 `Mount` 挂载的服务，按 `nats.go/micro` 的 `io.nats.micro.v1.*_response` JSON 协议应答 `$SRV.PING`、`$SRV.INFO`、`$SRV.STATS`。默认关闭；启用时每个 `Service` 增加一条 `$SRV.>` 订阅（足迹 `2S+1 → 2S+2`），不改变 v1 线协议，`Transport` 忽略该选项。统计复用 `Metrics.StreamEnded`（一条流 = 一次请求，只统计服务端），与用户 `WithMetrics` 组合而不是替换；服务端需要 `subscribe: $SRV.>`，`version` 必须显式配置。`num_errors` 只排除 `Canceled`、`DeadlineExceeded`、`Unavailable`、`DataLoss`，`Internal` 按业务错误计。见 [`docs/micro-adapter.md`](docs/micro-adapter.md)。
-
 ## [1.0.0] - 未发布
 
 ### 变更
@@ -30,6 +22,7 @@
 - `StreamMetrics.PendingMessages`/`PendingBytes`：流结束时仍未被应用消费的消息数与 payload 字节数，在 `StreamEnded` 回调中报告。
 - 指标补齐到十项（活跃流与流时长由 Started/Ended 推导）：新增 `StreamMetrics.StartedAt`/`Duration`/`OpenLatency`/`SendWait` 时序字段与 `Metrics.StreamReady` 回调；新增 `DroppedMessages`（本流队列溢出）、`ProtocolErrors`（本地帧/header/状态违规，`DataLoss` 与业务错误不计）、`ReconnectFailure`（结束时连接仍在重连的 `Unavailable` 调用）与 `Subscriptions`。
 - `Transport.SubscriptionCount()` 与 `Service.SubscriptionCount()`：报告本侧订阅足迹（Transport 恒为 1；Service 为服务数 + 1，另加每个服务一条 `_cancel.>` 取消订阅），与并发无关，`Close`/`Shutdown` 后为 0。
+- **NATS micro（`$SRV`）发现适配器（opt-in，默认关闭）**：`WithMicroDiscovery` 让 `nats micro ls|info|stats` 等工具看到 `Mount` 挂载的服务，按 `nats.go/micro` 的 `io.nats.micro.v1.*_response` JSON 协议应答 `$SRV.PING`、`$SRV.INFO`、`$SRV.STATS` 及其 `<name>`、`<name>.<id>` 变体。启用时每个 `Service` 增加一条 `$SRV.>` 订阅（足迹 `2S+1 → 2S+2`，不参与 queue group），关闭时零订阅、零行为变化；不改变 v1 线协议，`Transport` 忽略该选项。统计复用 `Metrics.StreamEnded`（一条流 = 一次请求，只统计服务端），与用户 `WithMetrics` 组合而不是替换；`MicroConfig.Version` 必填，`num_errors` 只排除 `Canceled`、`DeadlineExceeded`、`Unavailable`、`DataLoss`，`Internal` 按业务错误计，`last_error` 截断到 1 KiB。见 [`docs/micro-adapter.md`](docs/micro-adapter.md)。
 - **可运行示例 `example/`**：参考 connect-go 的 `internal/example`，提供 `PingService` 的 `.proto`、生成代码、`server` 与 `client` 两个命令，覆盖一元、客户端流、服务端流与双向流；`go test ./example/...` 用进程内 NATS 跑通全部四种 RPC，不依赖外部进程。示例与库在同一 module 内，因此常规构建与测试门禁会持续覆盖它。
 - **故障注入与夜间长稳**：`fault_test.go` 覆盖「服务端在 `ready` 前消失」与「业务提交后实例失联」，两者都只能以 `Unavailable` 结束；`soak_test.go` 由 `CONNECTNATS_SOAK_DURATION` 开启，`nightly.yml` 新增独立 soak job（默认 1 小时、带 `-race`）。长稳在截止前停止发新调用，因此任何错误都判失败，并在运行中比对堆与 goroutine 增长。route/leaf 拓扑测试暂缓（2026-12-02 裁决，环境不具备）。
 
@@ -46,6 +39,7 @@
 - 一元只能发单消息，流式只能发帧；用错形态以 `Unimplemented` 拒绝，不会落回另一种形态。
 - 流式 `open` 不再携带 `Connect-Request-Subject`；服务端在 `ready` 中返回分配的请求 subject。客户端在 `ready` 之前只能发送 `open`。
 - 服务端每个 `Service` 只保留一条 `<inboxPrefix>.<instanceToken>.*.req` 订阅；请按此调整 NATS ACL 与 `max_subscriptions` 预期，订阅足迹不再随并发增长。
+- micro 发现默认关闭，不启用时不需要任何新权限；启用后服务端还需 `subscribe: $SRV.>`，并在 `MicroConfig.Version` 中显式给出服务版本。它只应答 `$SRV.>` 控制 subject，不参与数据面。
 - 默认值：`WithReadMaxBytes` 为 4 MiB；`WithStreamMaxBytes` 默认关闭（`WithWindow(0)` 时必须显式设置）；`WithMaxConcurrentCalls(0)` 表示不限。
 - 新增 `Transport.Close` / `Transport.Shutdown`；不会关闭调用方持有的 `*nats.Conn`。
 - 一元取消需要调用方 `publish: <prefix>.<service>._cancel.>` 权限，且方法名不得以 `_cancel/` 开头；名字恰好是 `_cancel` 仍合法。

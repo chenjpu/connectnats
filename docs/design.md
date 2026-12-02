@@ -43,7 +43,7 @@ connect-go v2 把 handler 与传输解耦：
 
 - v1 不提供 at-least-once 与断点续传（JetStream 作为扩展，见 §13）。
 - v1 不支持超过 `max_payload` 的单条消息（chunk 作为扩展，见 §13）。
-- 不实现 NATS micro 服务发现协议（可作为后续可选能力）。
+- 不实现 NATS micro 的服务注册与端点模型（`micro.AddService`/`AddEndpoint`）；只提供默认关闭的 `$SRV` 发现与统计适配器（`WithMicroDiscovery`，见 [`micro-adapter.md`](micro-adapter.md)）。
 - 不替代 NATS 自身的鉴权、TLS、账号与权限模型。
 
 ---
@@ -127,7 +127,7 @@ connect-go v2 把 handler 与传输解耦：
 |---|---|---|---|---|
 | **A. 每 RPC 两 subject 会话** | open 到 procedure subject；两方向各一个 inbox，订阅由两侧池共享 | 流亲和、有序、可半关闭、天然支持 bidi；订阅足迹与并发无关 | 需要自建流控与 demux | **采用** |
 | B. JetStream 持久化 | 请求/响应落到 JetStream stream，consumer 拉取 | at-least-once、可恢复 | ack 开销、per-RPC consumer 很重、动态 inbox 难纳入 stream | v2 扩展 |
-| C. NATS micro services | `micro.AddService` + endpoint | 自带发现/统计 | endpoint 是单请求单响应模型，与多帧流不匹配 | 仅用于可选发现/监控 |
+| C. NATS micro services | `micro.AddService` + endpoint | 自带发现/统计 | endpoint 是单请求单响应模型，与多帧流不匹配 | 仅用于默认关闭的 `$SRV` 发现/统计适配器（1.0.0） |
 | D. 全部帧走 procedure subject + queue group | 每帧都发到同一 subject | 简单 | 同一流的不同帧可能被不同实例消费，流直接破裂 | 否决 |
 
 ### 3.3 会话模型
@@ -939,7 +939,7 @@ func WithMetrics(Metrics) Option
    - 增加 `Connect-Resume-From` 与 `ack` 帧（新增帧属于破坏性变更，需提升 `Connect-Protocol-Version`，见 protocol.md §13）；
    - 代价是每流 consumer、清理策略（max age）与吞吐下降，建议独立开关。
 3. **单连接多路复用**：客户端响应池与服务端请求池均已完成（ADR-028 / ADR-029）；进一步可按客户端前缀缓存服务端路由，但需要额外的“前缀注册”握手，收益仅是省去每实例一条通配订阅。
-4. **NATS micro 发现**：只发布 `$SRV` 元数据，供监控/发现，不参与数据面。
+4. **NATS micro 发现**：1.0.0 已提供 `WithMicroDiscovery`（默认关闭），只发布 `$SRV` 元数据与可映射统计，供监控/发现，不参与数据面。
 5. **字节窗口**：以字节计的 credit/背压尚未实现；当前的 `WithStreamMaxBytes` 只是接收缓冲的本地上界（design.md §12.3），不是端到端流控。
 
 ---

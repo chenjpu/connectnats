@@ -471,7 +471,7 @@ go test -run Example ./...        # 文档示例可编译
 
 | 任务 ID | 内容 | 状态 |
 |---|---|---|
-| V2-P12-C0 | micro（`$SRV`）兼容推迟到 1.0 之后，以 opt-in 适配器交付；1.0 不新增任何 `$SRV` 订阅、选项或测试（`2fd36fb`） | 已完成 |
+| V2-P12-C0 | micro（`$SRV`）兼容推迟到 1.0 之后，以 opt-in 适配器交付；1.0 不新增任何 `$SRV` 订阅、选项或测试（`2fd36fb`）；该项随后被 2026-12-02 追加裁决推翻，micro 计入 1.0.0，见 V2-P13-E | 已完成 |
 | V2-P12-C1 | 一元默认走单消息；保留仅测试可见的 `withLegacyUnaryFrames()` 作为过渡，供尚未迁移的帧式一元用例使用（`dffcf5b`） | 已完成 |
 | V2-P12-C2 | 单消息一元向帧路径看齐：未知过程走 unknown handler，版本/codec/encoding 的错误码与帧路径一致，响应编码走 `negotiateCompression`；新增 `singlemessage_test.go` 驱动，迁移 frame 一元用例（`9f5978a`、`f3fd99f`、`9477c42`） | 已完成 |
 | V2-P12-C3 | 单消息形态的拒绝路径：`rejectUnaryRequest` 记 WARN、拒绝状态只发往通过 `validateInbox` 的地址；迁移 `size`/`observability`/`security`/`server_pool` 与 Mount 配置用例（`1636da9`、`38051ba`、`e73c667`） | 已完成 |
@@ -480,11 +480,12 @@ go test -run Example ./...        # 文档示例可编译
 
 ### 19.3 micro 适配器（V2-P13，2026-12-02）
 
-1.0.0 之后的可选能力。设计见 `docs/micro-adapter.md`；默认关闭，关闭时订阅足迹与行为不变。每步验收同 §19.2。
+1.0.0 的 opt-in 能力（2026-12-02 追加裁决：计入 1.0.0）。设计见 `docs/micro-adapter.md`；默认关闭，关闭时订阅足迹与行为不变。每步验收同 §19.2。
 
 | 任务 ID | 内容 | 状态 |
 |---|---|---|
 | V2-P13-A | 冻结适配器取舍：发布全部 Mount 服务、一条流 = 一次请求、`$SRV.>` 只需 subscribe、version 必填、`Internal` 计入错误；`micro-adapter.md` §2.2 补 `nats.go v1.56.0` 实测 JSON（本节） | 已完成 |
 | V2-P13-B | `WithMicroDiscovery` / `MicroConfig` / `MicroServiceInfo`、`$SRV.>` 单订阅、PING/INFO 应答、服务名与 version 校验、Mount 回滚（`07ad26c`） | 已完成 |
 | V2-P13-C | STATS 应答、按 procedure 的内部计数器、与用户 `Metrics` 组合（不重复回调）（`66f7955`） | 已完成 |
-| V2-P13-D | 端到端测试（`micro_test.go`）、README 与 doc comment、`CHANGELOG` 的 `[Unreleased]` 小节、发布清单的 micro 范围注（本节） | 已完成 |
+| V2-P13-D | 端到端测试（`micro_test.go`）、README 与 doc comment、`CHANGELOG` 条目与发布清单证据（本节） | 已完成 |
+| V2-P13-E | 追加裁决：micro 计入 1.0.0——`CHANGELOG` 条目移入 `[1.0.0] / 新增`、README 与 `micro-adapter.md` 状态、`decisions.md` Q8 追加裁决、发布清单证据行（本节） | 已完成 |

@@ -183,7 +183,7 @@ M0–M8 已落地。剩余或后续工作见 [docs/development-plan.md](docs/dev
 - **at-most-once**：core NATS 不重传，序号缺口报 `DataLoss`；需要可靠投递时用 JetStream 或应用层确认，不做断点续传。
 - **单条消息 ≤ `max_payload`**：超出映射为 `ResourceExhausted`，v1 不做分块（chunk）。
 - 不做传输层自动重试；是否重试由调用方按 `connect.Code` 与 `Spec.IdempotencyLevel` 决定。
-- 不实现 NATS micro 服务发现协议；不替代 NATS 自身的鉴权、TLS、账号体系。
+- 不实现 NATS micro 的服务注册与端点模型（`micro.AddService`）；只提供默认关闭的 `$SRV` 发现与统计适配器（`WithMicroDiscovery`），不替代 NATS 自身的鉴权、TLS、账号体系。
 - 若账号 ACL 使用 `allow_responses`，默认每个请求只允许 1 个响应；服务端流/双向流需放宽 `max`。流式调用的请求 inbox 由服务端分配，客户端还需要显式 `publish: <inboxPrefix>.>`（或收窄到 `*.req` 子树），因为后续帧不再是对 `open` 的响应。一元调用不需要这两项。
 
 ## 结果不确定性与重试
@@ -235,7 +235,7 @@ replace connectrpc.com/connect/v2 => ../connect-go
 | [docs/decisions.md](docs/decisions.md) | 关键取舍与备选方案 |
 | [docs/v0.2-gap-analysis.md](docs/v0.2-gap-analysis.md) | v0.2 差异分析、协议状态表与 P0 实施计划 |
 | [docs/v1.0-release-checklist.md](docs/v1.0-release-checklist.md) | 1.0.0 发布门禁清单 |
-| [docs/micro-adapter.md](docs/micro-adapter.md) | 1.0 之后的 `$SRV` 发现适配器设计草案（未实现） |
+| [docs/micro-adapter.md](docs/micro-adapter.md) | `$SRV` 发现适配器（1.0.0，opt-in，默认关闭）的设计与取舍 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更与 1.0.0 发布说明 |
 
 ## 许可证
