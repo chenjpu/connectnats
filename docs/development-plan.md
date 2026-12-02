@@ -489,3 +489,15 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P13-C | STATS 应答、按 procedure 的内部计数器、与用户 `Metrics` 组合（不重复回调）（`66f7955`） | 已完成 |
 | V2-P13-D | 端到端测试（`micro_test.go`）、README 与 doc comment、`CHANGELOG` 条目与发布清单证据（本节） | 已完成 |
 | V2-P13-E | 追加裁决：micro 计入 1.0.0——`CHANGELOG` 条目移入 `[1.0.0] / 新增`、README 与 `micro-adapter.md` 状态、`decisions.md` Q8 追加裁决、发布清单证据行（本节） | 已完成 |
+
+### 19.4 复盘跟进（V2-P14，2026-12-02）
+
+来自 1.0 复盘的 A 档（不需要外部条件）。目标是把「只在某台机器上成立」的东西固化成仓库里的事实。
+
+| 任务 ID | 内容 | 状态 |
+|---|---|---|
+| V2-P14-A | 异地备份：`git bundle create` 到仓库外介质，命令写入 `dev-environment.md` | 待办（需用户确认介质） |
+| V2-P14-B | micro 线上形状回归：`micro_wire_test.go` 以字面量断言 PING/INFO 字节与 STATS 两级键序，防 `nats.go/micro` 漂移 | 已完成 |
+| V2-P14-C | `docs/dev-environment.md`：工具链路径、PowerShell 门禁命令、换行与编码、提交签名、`-race` 替代路径 | 已完成 |
+| V2-P14-D | 三份 RFC 输入文档移出仓库，归档到 `E:\Opensource\rpc-labs\_archive\v0.2-rfc-inputs\`，`decisions.md` 记录路径 | 已完成 |
+| V2-P14-E | 在 WSL 上跑通 `go test -race`，结果与命令写入 `dev-environment.md`，发布清单 §2 的 `-race` 行补本地证据；顺带修复 `TestCommittedButCanceled` 在 `opening` 宽限期内取消导致的不稳定 | 已完成 |

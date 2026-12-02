@@ -37,6 +37,12 @@ func TestCommittedButCanceled(t *testing.T) {
 	t.Parallel()
 	committed := make(chan struct{})
 	handlerErr := make(chan error, 1)
+	// Canceling before the client has processed the server's ready frame lands
+	// in the opening grace window (protocol.md §10.5): the cancel frame is
+	// deliberately delayed by up to five seconds, which is exactly this test's
+	// observation timeout. Wait for ready so the cancel is immediate and the
+	// test measures the post-commit path rather than the grace path.
+	ready := make(chan struct{}, 1)
 	server := connect.NewServer()
 	server.Register(connect.Method{
 		Spec: bidiSpec(),
@@ -54,7 +60,19 @@ func TestCommittedButCanceled(t *testing.T) {
 			return ctx.Err()
 		},
 	})
-	transport := startService(t, server)
+	transport := startService(t, server,
+		WithMetrics(Metrics{
+			StreamReady: func(info StreamMetrics, _ time.Duration) {
+				if info.Server {
+					return
+				}
+				select {
+				case ready <- struct{}{}:
+				default:
+				}
+			},
+		}),
+	)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -65,6 +83,12 @@ func TestCommittedButCanceled(t *testing.T) {
 	defer func() { _ = stream.Close() }()
 	if err := stream.Send(&wrapperspb.StringValue{Value: "commit"}); err != nil {
 		t.Fatalf("Send: %v", err)
+	}
+
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("client never observed the server's ready frame")
 	}
 
 	select {

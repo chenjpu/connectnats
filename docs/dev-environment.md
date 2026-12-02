@@ -1,0 +1,111 @@
+# 开发环境与本地门禁
+
+本文件记录本仓库在 Windows 上的可靠开发方式：工具链位置、逐次提交前的检查命令、以及几个会浪费时间的平台坑。目标是让「换一台机器」或「隔一周再来」时不必重新踩一遍。
+
+状态日期：2026-12-02。验证环境：Windows 11 + PowerShell 7，Go 1.27.4，golangci-lint v2.15.0，WSL2 Ubuntu（Go 1.27.4 linux/amd64）。
+
+## 1. 工具链与路径
+
+| 工具 | 位置 / 版本 | 用途 |
+|---|---|---|
+| Go | 1.27.4 windows/amd64；`GOPATH=D:\go-tpl` | 构建、测试 |
+| golangci-lint | v2.15.0 | 提交前 lint 门禁 |
+| protoc | `D:\protoc3\bin\protoc.exe`（33.5） | 生成示例代码 |
+| buf | 1.75.0 | proto 校验 |
+| `protoc-gen-go` | `D:\go-tpl\bin` | 生成消息 |
+| `protoc-gen-connect-go` | **未安装** | 示例的 connect 桩是手写/既有产物，重新生成前需先安装 |
+| nats-server | `D:\go-tpl\bin\nats-server.exe` | 手工探针；测试用进程内 server，不依赖它 |
+
+## 2. 提交前门禁
+
+四项都要跑，缺一不可：
+
+```powershell
+cd E:\Opensource\rpc-labs\connectnats-go
+
+# 1) gofmt：PowerShell 不展开通配符，必须显式循环
+Get-ChildItem -Filter *.go | ForEach-Object { gofmt -l $_.FullName }
+
+# 2) vet
+go vet ./...
+
+# 3) lint（要求 0 issue）
+golangci-lint run ./...
+
+# 4) 全量测试
+go test -count=1 -timeout 10m ./...
+```
+
+`gofmt -w *.go` 在 PowerShell 下不会展开 `*.go`，只会报文件不存在；写文件同样用上面的 `ForEach-Object` 形式。
+
+## 3. 换行与编码
+
+- 仓库没有 `.gitattributes`，`core.autocrlf=true`：检出为 CRLF，提交时归一化为 LF。`git add` 时看到 `LF will be replaced by CRLF` 的 warning 是正常现象，不需要处理。
+- 用 `git checkout` 还原文件会把它变回 CRLF；这不会改变仓库内容，但会让 `gofmt -l` 之外的工具（如 diff 阅读）看着别扭。
+- 控制台默认代码页会把中文显示成乱码。读写文档一律用编辑工具（read/write/edit），不要把中文文档内容经控制台往返；需要看控制台中文时先 `chcp 65001`。
+
+## 4. 提交规范
+
+- 只显式 `git add <具体文件>`，**不要** `git add -A` 或 `git add .`。历史上一次 `git add -A` 把三份未跟踪的 RFC 输入文档带进了提交。
+- 提交前看 `git diff --cached --stat`，确认文件清单与行数；单个提交 ≤600 行（生成代码单独说明）。
+- 标题以任务 ID 开头，例如 `V2-P14-B: pin the $SRV control payload bytes`。
+- **PowerShell 双引号会展开 `$SRV`、`$?` 等变量**，提交信息里含 `$` 时一律用单引号：`git commit -S -m 'V2-P13-C: report $SRV.STATS ...'`。
+- 全部提交使用 GPG 签名，密钥 `3307FBCB216AE5B3590DA64277C7D345C0554C60`（`chenjpu <chenjpu@gmail.com>`）。用 `git log --show-signature -1` 核对。
+- 失败过的 amend 要重新跑 `git show --stat` 确认签名与文件清单。
+
+## 5. 竞态检测（`-race`）
+
+本机 Windows 的 CGO 工具链是 zig，链接 `-race` 版本时报 `unable to find dynamic library "synchronization"`，因此 **Windows 上不能直接跑 `go test -race`**。替代路径是 WSL2：
+
+```powershell
+wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/e/Opensource/rpc-labs/connectnats-go && export CGO_ENABLED=1 GOMODCACHE=/mnt/d/go-tpl/pkg/mod && go test -race -count=1 -timeout 20m ./...'
+```
+
+前提与说明：
+
+- WSL 里需要 gcc（本机 Ubuntu 的 gcc 15.2 可用）与 `CGO_ENABLED=1`。
+- `GOMODCACHE` 指向 Windows 侧模块缓存（`/mnt/d/go-tpl/pkg/mod`）可以省掉重复下载；go.mod 要求 1.27.4 时，WSL 会自动下载 linux/amd64 工具链到同一缓存。
+- 测试用进程内 nats-server，不依赖 Windows 的 `nats-server.exe`，WSL 下无需额外二进制。
+- 首次带 `-race` 编译较慢；之后的增量编译走 WSL 内的构建缓存。
+
+### 5.1 取消落在 `opening` 宽限期
+
+`-race` 首次全量跑暴露出 `TestCommittedButCanceled` 的不稳定：客户端在 `ready` 到达之前取消时，协议 §10.5 要求客户端保留出路 `min(keepaliveInterval, 5s)`（默认正好 5s），`cancel` 帧要等宽限期结束才发出；而该用例的观察窗口也是 5s，于是偶发超时。
+
+这是协议规定的行为，不是传输层 bug。修法是让用例先等客户端的 `StreamReady` 回调（证明 `ready` 已处理），再取消，这样 `cancel` 立即发出。新增用例若要覆盖「取消早于 `ready`」，必须把观察窗口设得比宽限期长，并在注释里写明。
+
+验证（2026-12-02）：修复后在 WSL2 Ubuntu 上连续跑 3 次 `go test -race -count=1 -timeout 20m ./...`，全部通过（主包 2.954s / 2.674s / 2.628s），无 data race 报告。
+
+
+## 6. 本机 NATS 与手工探针
+
+```powershell
+D:\go-tpl\bin\nats-server.exe -m 8222 -js -sd C:\tmp\js
+```
+
+- 监听 `127.0.0.1:4222`，监控 `:8222`。
+- 临时探针目录（例如 `internal/microprobe`）用完即删，不要提交；`git status` 出现陌生目录时先确认来源。
+- 自动化测试不依赖这个进程：`internal/natstest` 在进程内启动 server 并让 OS 分配端口。
+
+## 7. 已知坑清单
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `gofmt -w *.go` 报文件不存在 | PowerShell 不展开通配 | 用 `Get-ChildItem -Filter *.go` 循环 |
+| `git add` 大量 CRLF 警告 | `core.autocrlf=true` 且无 `.gitattributes` | 忽略；git 会归一化为 LF |
+| 提交信息里的 `$SRV` 变成空/异常 | PowerShell 双引号展开变量 | 用单引号 `-m '...'` |
+| 控制台中文乱码 | 代码页非 UTF-8 | `chcp 65001`；文档读写用编辑工具 |
+| `go test -race` 链接失败 | zig CGO 缺 `synchronization` 库 | 用 WSL 跑（见 §5） |
+| 全量测试偶发 `TestCommittedButCanceled` 失败 | 高并发下 handler 未及时观察取消，重跑通过 | 单独重跑确认；持续出现再查 |
+| `git checkout` 后 diff 显示整文件变化 | 检出为 CRLF | 是换行差异，不是内容变化 |
+
+## 8. 备份
+
+仓库目前没有 remote，所有提交只在本机。异地备份用 bundle：
+
+```powershell
+git bundle create E:\backup\connectnats-go-$(Get-Date -Format yyyyMMdd).bundle --all
+git bundle verify E:\backup\connectnats-go-<date>.bundle
+```
+
+bundle 是完整历史（含分支与 tag）的单文件备份，可在任意机器用 `git clone <file>.bundle` 还原。
