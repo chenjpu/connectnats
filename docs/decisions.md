@@ -617,7 +617,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 - **版本号**：`v0.2.0`。当前没有生产使用，不先发 rc。
 - **Unary v3**：延后到 v0.3；v0.2 不新增协议版本，四种流型保持现状。
 - **客户端校验**：保持对 `ready` 中 `Connect-Request-Subject` 的强制结构校验（`validateRequestSubject`）：非空、无空白/通配符、以 `.req` 结尾、至少 3 个 token、无空 token；失败以 `Internal` 终止。证据见 `TestClientRejectsFramesBeforeReady` 的 `ready without request subject` 与 `ready with wildcard request subject` 子用例。
-- **输入文档**：`docs/v0.2-iteration-input.md`、`docs/v0.2-protocol-simplification-rfc.md`、`docs/v0.2-rfc-gap-analysis.md` 保持未跟踪，不入库。
+- **输入文档**：`docs/v0.2-iteration-input.md`、`docs/v0.2-protocol-simplification-rfc.md`、`docs/v0.2-rfc-gap-analysis.md` 保持未跟踪，不入库。2026-12-02（V2-P14-D）已移到仓库外归档：`E:\Opensource\rpc-labs\_archive\v0.2-rfc-inputs\`（含 README），仓库内对它们的路径引用按「外部输入」理解；归档不改变「不入库」的裁决。
 - **Q7**：搁置（2026-12-02 裁决），暂不引入 `Connect-Retryable`；不排进 v0.2 或 v0.3 计划，需要时重新评估。
 
 ### Q5 详情：收件箱多路复用
