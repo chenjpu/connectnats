@@ -291,7 +291,7 @@
 - trailer 不再受 header 字节预算限制，也不需要单独的帧或额外的前缀命名空间。
 - 状态与 trailer 在同一个原子帧里到达，因此「`Receive` 返回 `io.EOF` 时 trailer 一定可见」这条 connect 约定天然成立。
 - `debug` 是 `json.RawMessage` 语义（任意 JSON 值），不是 base64；`value` 是 raw-std base64。这与 connect 完全一致，也避免了我们自造编码。
-- 超限时只能整体降级（先丢 details，再退化为 `resource_exhausted`），因为 trailer 与状态在同一 payload 里；这是本协议唯一可能丢失 trailer 的路径，且对客户端可见。
+- 超限时只能整体降级（先丢 details，再去 metadata 与 message、保留原 code），因为 trailer 与状态在同一 payload 里；这是本协议唯一可能丢失 trailer 与 message 的路径，且对客户端可见。保留 code 是为了不让「错误消息太长」被误读成 `resource_exhausted`。
 
 **已否决**：保留 `Connect-Trailer-*` header（trailer 大时会撞上 `max_payload` 或 header 预算，且需要两套解析路径）；沿用顶层 `{code,message,details}`（与 connect 的 end-stream message 形状不一致，跨语言实现要写两份）。
 

@@ -411,8 +411,8 @@ payload 为空（零长度）等价于「成功、无 trailer」，用于省略�
 4. 服务端 MUST 先对 handler 错误做 scrub（见 design.md §6.4），再序列化；MUST NOT 把本地错误的 message 原样透出给非本进程的调用方。
 5. 若序列化结果超过 `max_payload`，服务端 MUST 按以下顺序降级，并在本地日志记录完整内容：
    1. 去掉 `error.details`；
-   2. 仍超限则整体替换为 `{"error":{"code":"resource_exhausted"}}`（**不带** `metadata`）。
-   这是本协议中唯一可能丢失 trailer 的情况，且对客户端可见（`code` 变成 `resource_exhausted`）。
+   2. 仍超限则去掉 `metadata` 与 `error.message`，**保留原 `error.code`**；只有 code 的载荷仍放不下时该响应无法发送（发布失败按 `max_payload` 处理）。
+   这是本协议中唯一可能丢失 trailer 与 message 的情况，且对客户端可见（`code` 保持原值，`message` 为空）。MUST NOT 把 code 改成 `resource_exhausted`，否则调用方会误判为资源问题而不是原始业务错误。
 6. 接收方 MUST NOT 因为 payload 中的未知 JSON 字段而失败（向前兼容）。
 7. `metadata` 的 key MUST 已 canonicalize；`-Bin` 后缀的值 MUST 是 base64（同 §6.3）。
 8. `end` 的 payload MUST NOT 经过消息 codec（不是 proto/json codec 的输出），也 MUST NOT 压缩。它是固定的 JSON 形状，这样即使 codec 协商失败（§11 第 8 步）也能把错误表达出来。
@@ -510,8 +510,8 @@ client: Receive → res ；Receive → io.EOF
 ```
 
 - 请求消息的 header 携带 `Connect-Protocol-Version`、`Connect-Procedure`、`Connect-Codec`、`Connect-Stream-Type`、超时与元数据；成功响应的 header 携带 `Connect-Res-*` 与 `Connect-Trailer-*`，正文是 codec 编码的消息。
-- 错误响应没有消息正文：`Connect-Error-Code` / `Connect-Error-Message` 在 header 上，正文是 §7 的 end-stream JSON，因此 `details` 与 `debug` 不丢失（§13.1）。
-- 服务端 MUST 恰好发布 1 条响应。handler 正常返回但未 `Send` 时，服务端发布 `Internal`（`"unary handler returned no response message"`）：单消息形态没有第二条消息可以承载这个信号，只能由服务端报告。
+- 错误响应没有消息正文：`Connect-Error-Code` / `Connect-Error-Message` 在 header 上，正文是 §7 的 end-stream JSON，因此 `details` 与 `debug` 不丢失（§13.1）。header 里的 message 只是正文 message 的前 1 KiB（UTF-8 边界内），完整 message MUST 以正文为准；这样长错误不会先撞上 header 预算而变成 `ResourceExhausted`。
+- 服务端 MUST 恰好发布 1 条响应。handler 正常返回但未 `Send` 时，服务端发布 `Unimplemented`（`"unary stream has zero messages"`），与 connecthttp 客户端对零条响应消息的判定一致；单消息形态没有第二条消息可以承载这个信号，只能由服务端报告。handler 第二次 `Send` 是编程错误，返回 `io.EOF` 且不再发布；首条响应已经上线，单消息形态无法再把它改写成错误。
 - 客户端 MUST 恰好 `Receive` 1 条消息；第二次 `Receive` 返回 `io.EOF`，与帧形态 `end` 之后的行为一致。
 - 服务端 MUST 恰好 `Receive` 1 条请求；第二次返回 `io.EOF`。请求已随该条消息完整到达，不需要 `close-send`。
 - 两侧都不是按调用的订阅：请求发布到方法 subject（queue group），响应发布到请求方给定的 `respInbox`（`<inboxPrefix>.<transportToken>.<streamToken>.resp`）。

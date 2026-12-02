@@ -246,7 +246,7 @@ respInbox:  _INBOX.<transportToken>.<streamToken>.resp
 - `error.details[].value` 是 raw-std base64；`debug` 是任意 JSON 值（**不是** base64）。
 - `metadata` 就是 `CallInfo.ResponseTrailer()`，因此 trailer 不受 header 预算限制，也不需要单独的帧。
 - `error.code` 未知时保留 `message`/`details`，code 落到 `Unknown`（与 connect 的宽松反序列化一致）。
-- 超限降级顺序：先去 `details`，仍超限则整体替换为 `{"error":{"code":"resource_exhausted"}}`。
+- 超限降级顺序：先去 `details`，仍超限则去 `metadata` 与 `message`、保留原 `code`。code 是调用方分支的依据，任何一步都不改它；只有 code 的载荷仍放不下时该响应无法发送。
 - 服务端可以在 `ready` 之前就发 `end`（提前终止，如版本不符、codec 不支持、并发超限）；客户端必须接受，此时没有 `ready`。
 - 没有订阅者时 nats-server 会回一条 `Status: 503` 状态消息（不是帧），映射为 `Unavailable`。
 
@@ -658,8 +658,16 @@ handler 返回 → 发 `end` → 从实例池移除该调用的路由。客户�
 | Connect GET | 幂等调用可用 GET | 不支持，全部经 `open` 建立 |
 | 取消传播 | 取消请求 context，传输层重置流 | `cancel` 帧 + 本地 context 取消 |
 | 重试语义 | HTTP 层可按状态/连接错误重试 | 无传输层重试；由调用方按 `connect.Code` 决定 |
+| 互操作 | Connect / gRPC / gRPC-Web 客户端可直接调用 | 只有 connectnats 客户端；HTTP 客户端不能直连，跨网关需翻译 metadata 与方法 subject |
+| `CallInfo.Protocol` | `connect` / `grpc` / `grpcweb` | `nats`（`connectnats.ProtocolName`） |
+| `CallInfo.PeerAddr` | 对端地址可用 | 空字符串：NATS 没有 HTTP 连接的对端概念 |
+| `CallInfo.TransportInfo` / 客户端类型 | `connecthttp.*` | `*connectnats.ClientInfo` / `*connectnats.ServerInfo` |
+| 用户 metadata 形状 | 裸 HTTP header | 请求侧 `Connect-Req-*`、响应侧 `Connect-Res-*`、trailer `Connect-Trailer-*` |
+| 一元响应基数 | 客户端发现 0/多条响应 → `Unimplemented` | 0 条由服务端报 `Unimplemented`；多条时首条已发布，第二条 `Send` 返回 `io.EOF` |
+| 并发闸门 | 无内置上限，由服务器/代理限流 | `WithMaxConcurrentCalls` 默认 1024，超限立即 `ResourceExhausted`，不排队 |
+| 无订阅者 | 连接被拒绝或 HTTP 5xx | nats-server 的 `503` 状态消息映射为 `Unavailable` |
 
-两者的共同契约是 connect 的 `ClientStream`/`ServerStream` 语义：`Send` 成功不代表对端已处理，`Receive` 读到 `io.EOF` 才释放资源，失败统一以 `*connect.Error` 暴露。差异集中在背压与可靠性边界：connecthttp 的背压来自 HTTP/2 字节窗口，connectnats 的背压来自消息条数 credit；core NATS 不重传，因此传输层只检测序号缺口并报 `DataLoss`，不保证重放。
+两者的共同契约是 connect 的 `ClientStream`/`ServerStream` 语义：`Send` 成功不代表对端已处理，`Receive` 读到 `io.EOF` 才释放资源，失败统一以 `*connect.Error` 暴露。差异集中在背压与可靠性边界：connecthttp 的背压来自 HTTP/2 字节窗口，connectnats 的背压来自消息条数 credit；core NATS 不重传，因此传输层只检测序号缺口并报 `DataLoss`，不保证重放。按 `CallInfo.Protocol`、`PeerAddr` 或 `TransportInfo` 分支的拦截器、指标和追踪必须显式处理上表的后三行，不能假设 HTTP 传输的字段形状。
 
 ---
 
@@ -749,14 +757,16 @@ handler 返回 → 发 `end` → 从实例池移除该调用的路由。客户�
 | 服务端 deadline（handler 看到） | `DeadlineExceeded` |
 | handler 普通 error | `Unknown`，空 message |
 | handler remote error | `Internal`，空 message |
+| handler 未 `Send` 任何响应（一元） | `Unimplemented`（`unary stream has zero messages`，与 connecthttp 的客户端判定一致） |
+| handler 发送多条响应（一元） | 首条已发布，第二条 `Send` 返回 `io.EOF`；单消息形态无法回写 cardinality 错误 |
 | handler `*connect.Error` | 原样 |
 | server 并发超限 | `ResourceExhausted` |
-| `end` 序列化超过 `max_payload` | `ResourceExhausted`（按 protocol.md §7.2 两步降级：先丢 details，仍超限则退化为不带 metadata 的 `resource_exhausted`） |
+| `end` 序列化超过 `max_payload` | 按 protocol.md §7.2 两步降级：先丢 details，仍超限则去 metadata 与 message 并保留原 code |
 | 客户端消失/keepalive 超时 | 服务端本地 `Canceled`，无需回帧 |
 
 ### 9.2 终止载荷
 
-`end` 的 payload 就是 connect 的 end-stream message：`{"error": {...}, "metadata": {...}}`。规范见 [protocol.md](protocol.md) §7。超限时的降级顺序（先丢 `details`，再整体降级为 `resource_exhausted`）也在那里定义，实现不得自行发挥。
+`end` 的 payload 就是 connect 的 end-stream message：`{"error": {...}, "metadata": {...}}`。规范见 [protocol.md](protocol.md) §7。超限时的降级顺序（先丢 `details`，再去 `metadata`/`message`、保留原 code）也在那里定义，实现不得自行发挥。
 
 ### 9.3 客户端错误标记
 
@@ -914,7 +924,7 @@ func WithMetrics(Metrics) Option
 - `WithStreamMaxBytes`：每流**未消费**消息的 payload 字节上限（压缩后、不含 header），默认 0（关闭）；超限 `ResourceExhausted` 并停止读取。默认窗口 16 × 4 MiB 已给出约 64 MiB 上界，显式设置更小的值会在正常流控下失败；`WithWindow(0)` 时必须显式设置，否则配置校验失败；
 - `WithHeaderMaxBytes`：单帧 header 总字节（key 与 value 长度之和）上限，默认 64 KiB，`0` 关闭；服务端在 `open` 与后续请求帧上判定，客户端在响应帧上判定，超限 `ResourceExhausted`。trailer 在 `end` 的 payload 里，不受此预算限制；
 - 每流 pending 队列以消息窗口为上界；消息窗口关闭时以字节预算为上界；
-- 大消息（> `max_payload`）在 v1 明确拒绝：nats.go 在写连接前按 `len(data)+len(headers)` 预检并返回 `ErrMaxPayload`，传输层映射为 `ResourceExhausted`（两侧 `Send` 相同）；`end` 帧超限时按「去 details → 去 metadata/message → 裸 `resource_exhausted`」降级。
+- 大消息（> `max_payload`）在 v1 明确拒绝：nats.go 在写连接前按 `len(data)+len(headers)` 预检并返回 `ErrMaxPayload`，传输层映射为 `ResourceExhausted`（两侧 `Send` 相同）；`end` 帧超限时按「去 details → 去 metadata/message、保留原 code」降级。
 
 ### 12.4 语义声明
 

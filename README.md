@@ -112,6 +112,29 @@ WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，
 
 需要一个可直接运行、覆盖四种 RPC 形状的端到端示例（含 `.proto`、生成代码与 `server`/`client` 两个命令）时，见 [`example/`](example/README.md)。
 
+`Mount` 在调用时快照 `connect.Server.Specs()` 并安装路由，因此 `Register` 必须发生在 `Mount` 之前；`Mount` 之后新增的方法不会被路由，调用会落到 unknown handler（`Unimplemented`）。这与 `connecthttp` 里「先注册后启动 mux」的顺序一致，但更容易被忽略，因为 NATS 没有显式的 `Serve`。
+
+## 与 connect-http 的差异
+
+`connectnats` 与 `connecthttp` 共用 connect 的流契约、拦截器和同一份 `protoc-gen-connect-go` 生成代码，但不是同一条线协议：HTTP 客户端不能直连 NATS 挂载的服务，反之亦然。
+
+| 维度 | connecthttp | connectnats |
+|---|---|---|
+| 互操作 | Connect / gRPC / gRPC-Web 客户端 | 只有 connectnats 客户端；跨网关需翻译 subject 与 `Connect-Req-*` / `Connect-Res-*` 前缀 |
+| 负载均衡 | 连接粘性，或在前面挂 per-request LB | 一元逐次经 queue group；流一旦 `open` 就粘在接单实例 |
+| 背压 | HTTP/2 字节窗口 | 自建 credit 窗口，v1 按消息条数（默认 16） |
+| 可靠性 | 连接错误可重试 | core NATS at-most-once；序号缺口报 `DataLoss`，传输层不重试 |
+| Connect GET | 支持幂等 GET | 不支持，全部经 `open` 建立 |
+| 并发闸门 | 无内置上限 | `WithMaxConcurrentCalls` 默认 1024，超限立即 `ResourceExhausted`，不排队 |
+| 无订阅者 | 连接拒绝 / HTTP 5xx | nats-server 的 `Status: 503` 映射为 `Unavailable` |
+| `CallInfo.Protocol` | `connect` / `grpc` / `grpcweb` | `nats`（`connectnats.ProtocolName`） |
+| `CallInfo.PeerAddr` | 对端地址 | 空字符串；NATS 没有 HTTP 连接的对端概念 |
+| `CallInfo.TransportInfo` | `connecthttp.*` | `*connectnats.ClientInfo` / `*connectnats.ServerInfo` |
+| metadata 形状 | 裸 HTTP header | 请求 `Connect-Req-*`、响应 `Connect-Res-*`、trailer `Connect-Trailer-*` |
+| 一元响应基数 | 客户端发现 0/多条 → `Unimplemented` | 0 条由服务端报 `Unimplemented`；多条时首条已发布，第二条 `Send` 返回 `io.EOF` |
+
+按 `CallInfo.Protocol`、`PeerAddr` 或 `TransportInfo` 分支的拦截器、指标和追踪必须显式处理上表的后三行，不能假设 HTTP 传输的字段形状。两端的共同契约仍然是：`Send` 成功不代表对端已处理；`Receive` 读到 `io.EOF` 才释放资源；失败统一以 `*connect.Error` 暴露。
+
 ## 仓库结构
 
 ```
@@ -181,7 +204,8 @@ M0–M8 已落地。剩余或后续工作见 [docs/development-plan.md](docs/dev
 ## 已知限制与非目标（1.0）
 
 - **at-most-once**：core NATS 不重传，序号缺口报 `DataLoss`；需要可靠投递时用 JetStream 或应用层确认，不做断点续传。
-- **单条消息 ≤ `max_payload`**：超出映射为 `ResourceExhausted`，v1 不做分块（chunk）。
+- **单条消息 ≤ `max_payload`**：超出映射为 `ResourceExhausted`，v1 不做分块（chunk）。`end` 超限时先丢 `details`，再去 `metadata` 与 `message`、保留原 `code`；完整错误只留在服务端日志。
+- **一元是单消息形态**：handler 不 `Send` 时服务端报 `Unimplemented`；`Send` 第二条会被丢弃并返回 `io.EOF`，客户端看到的是第一条成功响应。connecthttp 在客户端发现多条响应时才报 `Unimplemented`，单消息形态无法回写这个判定。
 - 不做传输层自动重试；是否重试由调用方按 `connect.Code` 与 `Spec.IdempotencyLevel` 决定。
 - 不实现 NATS micro 的服务注册与端点模型（`micro.AddService`）；只提供默认关闭的 `$SRV` 发现与统计适配器（`WithMicroDiscovery`），不替代 NATS 自身的鉴权、TLS、账号体系。
 - 若账号 ACL 使用 `allow_responses`，默认每个请求只允许 1 个响应；服务端流/双向流需放宽 `max`。流式调用的请求 inbox 由服务端分配，客户端还需要显式 `publish: <inboxPrefix>.>`（或收窄到 `*.req` 子树），因为后续帧不再是对 `open` 的响应。一元调用不需要这两项。

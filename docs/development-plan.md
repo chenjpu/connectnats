@@ -312,7 +312,7 @@
 | F18 | `Connect-Protocol-Version: 2` | `Unimplemented` |
 | F19 | `Connect-Compressed: 1` 但编码为 `identity` | `Internal` |
 | F20 | `reqInbox` 上出现 `Connect-Res-*` | `Internal` |
-| F21 | `end` 超限（错误 details 巨大） | 先丢 details；仍超限则 `resource_exhausted` 且无 metadata |
+| F21 | `end` 超限（错误 details 巨大） | 先丢 details；仍超限则去 metadata 与 message、保留原 code，且无 metadata |
 | F22 | 无服务实例（`Status: 503` 状态消息） | `Unavailable`，不判 `Internal` |
 | F23 | 版本不符时 `end` 先于 `ready` 到达 | `Receive` 返回 `Unimplemented`，reader 不卡在等 `ready` |
 | F24 | 非 503 的 `Status` 状态消息（如 `Status: 408`） | `Unavailable`，日志含 `Status`/`Description` |
@@ -501,3 +501,16 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P14-C | `docs/dev-environment.md`：工具链路径、PowerShell 门禁命令、换行与编码、提交签名、`-race` 替代路径 | 已完成 |
 | V2-P14-D | 三份 RFC 输入文档移出仓库，归档到 `E:\Opensource\rpc-labs\_archive\v0.2-rfc-inputs\`，`decisions.md` 记录路径 | 已完成 |
 | V2-P14-E | 在 WSL 上跑通 `go test -race`，结果与命令写入 `dev-environment.md`，发布清单 §2 的 `-race` 行补本地证据；顺带修复 `TestCommittedButCanceled` 在 `opening` 宽限期内取消导致的不稳定 | 已完成 |
+
+### 19.5 发版前复核跟进（V2-P15，2026-12-02）
+
+来自 1.0 发版前与 connect-http / connect 生成代码的逐项对照。结论是「无重大契约出入」；差异属于传输能力边界与可观测字段，用测试与文档钉住。
+
+| 任务 ID | 内容 | 状态 |
+|---|---|---|
+| V2-P15-A | 把 `TestConformance` 从 6 个用例扩到 19 个：错误清洗三类、零响应与空消息、大消息、超长错误、deadline、取消、服务端流空响应/先消息后错误、`CloseSend` 后 `Send`、200 条客户端流 | 已完成 |
+| V2-P15-B | 错误降级保留原 code（丢 metadata/message，不再改成 `resource_exhausted`）；一元错误 header 副本截断到 1 KiB（完整 message 在正文）；handler 零响应统一为 `Unimplemented`；补单元测试 | 已完成 |
+| V2-P15-C | 导出 `connectnats.ProtocolName`，替代未导出的 `protocolName`；文档说明按协议分支的拦截器/指标需要这一支 | 已完成 |
+| V2-P15-D | `README` 新增「与 connect-http 的差异」；`design.md` §7.8 补齐互操作、`Protocol`/`PeerAddr`/`TransportInfo`、metadata 形状、一元基数与并发闸门；说明 `Register` 必须在 `Mount` 前 | 已完成 |
+| V2-P15-E | 同步 `protocol.md` §7.2/§10.1、`decisions.md` ADR-017、`CHANGELOG.md` 与发布清单证据 | 已完成 |
+

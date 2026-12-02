@@ -15,8 +15,14 @@
 - **协议文档补齐状态机与迟到帧语义**：`protocol.md` §12 新增客户端/服务端状态表与「帧 × 状态」矩阵；明确 `end`/`cancel` 之后的迟到帧在移除池路由后不可见、不计数（D4），并记录 `credit`/`ping` 在 `ready` 之前到达时接收方当前的宽容行为。
 - **bidi 退出 experimental（ADR-030）**：双向流与其余三种流型共用同一套会话、credit、终止与保活机制，README、包文档与设计文档不再标记 experimental。无 API、无线协议、无默认值变化；v0.1.0 的历史条目保留当时的声明。
 - **结果不确定性与重试语义**：`README` 新增六阶段表与重试规则，`design.md` §12.4 与包文档声明「已提交但响应丢失」无法从传输层区分；`DataLoss` 只表示消息缺失，不表示业务未执行。无 API 或线协议变化。
+- **错误降级保留原 code**：`end` 超过 `max_payload` 时先丢 `details`，仍超限则去 `metadata` 与 `message`、保留原 `code`；不再整体替换为 `resource_exhausted`，避免「错误消息太长」被调用方误判为资源问题。完整错误仍写入本地日志。
+- **一元错误 message 的 header 副本截断到 1 KiB**：`Connect-Error-Message` 只是正文 message 的前 1 KiB（UTF-8 边界内），完整 message 在 end-stream JSON 正文里；长错误不再先撞 header 预算而变成 `ResourceExhausted`。
+- **一元零响应统一为 `Unimplemented`**：handler 正常返回但未 `Send` 时，服务端报 `unary stream has zero messages`，与 connecthttp 客户端的判定一致（原为 `Internal`）。
+- **一致性用例扩到 19 个**：`TestConformance` 继续与 `connectinprocess` 对跑，新增错误清洗、空消息/大消息/超长错误、deadline、取消、服务端流空响应与错误、`CloseSend` 后 `Send`、200 条客户端流等用例。
 
 ### 新增
+
+- `connectnats.ProtocolName`：`CallInfo.Protocol` 的公开常量（值 `nats`），按协议分支的拦截器与指标不再需要硬编码字符串。
 
 - `WithStreamMaxBytes`：接收缓冲的本地上界，客户端与服务端都生效；按压缩后的线上字节计数，不含 header。
 - `StreamMetrics.PendingMessages`/`PendingBytes`：流结束时仍未被应用消费的消息数与 payload 字节数，在 `StreamEnded` 回调中报告。
