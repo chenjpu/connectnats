@@ -81,7 +81,9 @@ jobs:
               fi
               sleep 1
             done
-            routes=$(grep -o '"routes":[0-9]*' /tmp/varz.json | head -n1 | cut -d: -f2)
+            # varz is pretty-printed with a space after the colon, so a regex
+            # over the raw bytes never matches "routes": 2. Parse it.
+            routes=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["routes"])' /tmp/varz.json 2>/dev/null || echo 0)
             echo "$addr routes=$routes"
             # Two peers must be reachable. The exact count can exceed two when
             # both sides of a pair dial each other before duplicate-route
