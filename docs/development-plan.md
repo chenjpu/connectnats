@@ -522,9 +522,9 @@ go test -run Example ./...        # 文档示例可编译
 |---|---|---|---|---|
 | V2-P16-A | P0 | 模块路径迁移到 `github.com/chenjpu/connectnats`；配置 `origin`；干净模块缓存验证 `go get`；首次 `ci` | `go get` 成功；`ci` 全绿；发布清单 §2 的 remote/CI 行有证据 | 已完成（`f62362f`；`go get` 解析到 `v0.0.0-20261202022231-f62362f064c4`；run `46794608389` 四 job 全绿） |
 | V2-P16-B | P0 | nightly 自包含 3 节点：`nats:2` service containers（route 互联）+ 就绪与 route 数校验；`CONNECTNATS_REQUIRE_CLUSTER=1` 禁止 skip；secrets 仅作真实部署覆盖 | nightly 的 `cluster` job 实际执行 `TestCluster*`；部署不可达时失败而非 skip | 已完成本地验证（3 节点 route 互联，`TestCluster*` 与 Cluster bench 全过）；首次 nightly 运行待 2026-12-02 03:17 UTC |
-| V2-P16-C | P1 | 一元丢响应：文档写明「一元必须带 deadline」；裁决是否增加看门狗或超时选项；补测试覆盖有 deadline 的丢响应，并记录无 deadline 的行为边界 | README/protocol 规则；测试在 `-count=3` 稳定；若新增 API，doc/CHANGELOG 同步 | 待办（看门狗需裁决） |
+| V2-P16-C | P1 | 一元丢响应：文档写明「一元必须带 deadline」；裁决是否增加看门狗或超时选项；补测试覆盖有 deadline 的丢响应，并记录无 deadline 的行为边界 | README/protocol 规则；测试在 `-count=3` 稳定；若新增 API，doc/CHANGELOG 同步 | 已完成（不加看门狗，见 `decisions.md`「一元丢响应裁决」；`TestUnaryLostResponseHonorsDeadline`、`TestUnaryWithoutDeadlineBlocks`，`-count=3` 通过；README §结果不确定性、`protocol.md` §10.1、`design.md` §8.4 已写规则） |
 | V2-P16-D | P1 | 受限账号 ACL e2e：用 nats-server `Accounts`/`Users` 覆盖一元、流式、`_cancel`、响应 inbox；`WithMicroDiscovery` 的 `$SRV.>` 权限单独验证 | 正路径通过；错误权限的失败模式有断言或记录；`design.md` §12.2 与实际一致 | 待办 |
-| V2-P16-E | P1 | 重连恢复：服务端允许重连，NATS 重启后新一元/流式调用成功、旧流 `Unavailable`；覆盖池化订阅的自动重订阅 | `TestUnarySurvivesNATSRestart` 等 `-count=3` 通过；`design.md` §8.3 更新 | 待办 |
+| V2-P16-E | P1 | 重连恢复：服务端允许重连，NATS 重启后新一元/流式调用成功、旧流 `Unavailable`；覆盖池化订阅的自动重订阅 | `TestCallsResumeAfterNATSRestart` 等 `-count=3` 通过；`design.md` §8.4 更新 | 已完成（`960ccd7`；同端口重启，重连后新一元与服务端流均成功，旧流仍以 `Unavailable` 结束） |
 | V2-P16-F | P1 | 尺寸与默认值：有效读上限 = `min(WithReadMaxBytes, conn.MaxPayload())`；在 `NewTransport`/`Mount` 校验或告警；裁决 `WithMaxConcurrentCalls`/`WithStreamMaxBytes` 默认值；统一 README 的 1 MB/4 MiB 口径 | 裁决记录在 `decisions.md` 或 ADR；配置校验测试；文档给出内存公式 | 待办（默认值需裁决） |
 | V2-P16-G | P2 | 文档漂移与冻结边界：修正 README 的 `-race` 表述、`development-plan` §1 的 micro 非目标、`doc.go` 的里程碑措辞；`protocol.md` 增加「什么会触发 v2」 | 旧描述 grep 为空；文档互链一致 | 待办 |
 | V2-P16-H | P2 | 真实流量：至少一个内部服务 dogfood 一周，或 24 小时 soak；记录 p99、`DataLoss`/`Unavailable`/`ResourceExhausted`、内存与 goroutine | 报告落到 `docs/` 或发布清单证据列 | 待办（需部署环境） |

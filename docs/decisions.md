@@ -1177,4 +1177,22 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 **待确认**：是否为 1.0 之后的性能叙述补这一组数据。不立任务时，README 与本文继续只引用已有的 loopback 数字，并明确说明未覆盖 sidecar/LB。
 
+### 一元丢响应裁决（V2-P16-C，2026-12-02）：不加看门狗，把「必须带 deadline」写成规则
+
+**结论**：一元调用响应丢失时，传输层不设额外定时器，唯一终止信号是调用方 ctx 的 deadline。规则写入 README §结果不确定性、`docs/protocol.md` §10.1 与 `docs/design.md` §8.4；代码与 API 不变。
+
+**理由**：
+
+- 看门狗必须挑一个超时值。它比业务 deadline 短会误杀正常慢调用，比 deadline 长则永远不会先触发，等于没有；任何固定值都无法同时适用于 10ms 与 10min 的调用。
+- 无法区分「慢」与「丢」。两者在客户端看到的现象完全一致，超时后只能报 `DeadlineExceeded`/`Unavailable`，调用方仍然不知道该不该重试。
+- 调用方已经拥有更准确的信号：deadline 是业务对「多久算失败」的声明，加一层库内超时只会把两套语义叠在一起。
+- 帧形态有保活（`Ping`）可以判定实例消失，单消息形态没有可往返的帧，这是形态差异，不是遗漏。
+
+**后果**：
+
+- `TestUnaryLostResponseHonorsDeadline` 钉住有 deadline 时的行为（`DeadlineExceeded`，不挂起）；
+- `TestUnaryWithoutDeadlineBlocks` 钉住没有 deadline 时的行为（一直阻塞到调用方取消，只报 `Canceled`）；
+- 若将来要自动兜底，只能在 v2.x 引入协议层保活或 ack，不能在 1.x 里偷偷加定时器。
+
+
 

@@ -516,6 +516,7 @@ client: Receive → res ；Receive → io.EOF
 - 服务端 MUST 恰好 `Receive` 1 条请求；第二次返回 `io.EOF`。请求已随该条消息完整到达，不需要 `close-send`。
 - 两侧都不是按调用的订阅：请求发布到方法 subject（queue group），响应发布到请求方给定的 `respInbox`（`<inboxPrefix>.<transportToken>.<streamToken>.resp`）。
 - 客户端放弃调用时发布一条取消到 `<prefix>.<service>._cancel.<streamToken>`，见 §13.3。
+- 一元没有保活：帧形态靠 `Ping`/保活判定服务端消失（§8.4），单消息形态没有可往返的帧，因此响应丢失时唯一的终止信号是调用方 ctx 的 deadline。客户端 MUST 为一元调用设置 deadline；没有 deadline 且响应丢失时，`Receive` 只等响应或 ctx，会一直阻塞到调用方主动取消。
 
 ### 10.2 服务端流
 

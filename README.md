@@ -229,6 +229,7 @@ core NATS 是 at-most-once，传输层无法判断业务是否已执行。调用
 2. 有副作用的调用必须携带业务幂等键（请求 ID / 去重键）。`StreamID` 只用于日志关联，跨重试不稳定。
 3. `DataLoss` 表示消息缺失，不能推断「服务端未执行」。
 4. 是否重试由调用方或拦截器根据 `connect.Code` 与 `Spec.IdempotencyLevel` 决定。
+5. 一元调用必须带 deadline。帧形态的流有保活可以判定服务端消失，单消息形态没有可往返的帧：响应一旦丢失，`Receive` 只会等响应或 ctx，没有 deadline 就永久阻塞（`TestUnaryWithoutDeadlineBlocks`）。这不是缺陷，是 at-most-once 传输的边界，`v1` 不加看门狗——它无法区分「慢」与「丢」，还会把隐藏超时强加给已经设置 deadline 的调用方。
 
 ## 本地开发
 
