@@ -47,16 +47,29 @@ type MicroConfig struct {
 	// Metadata annotates every service. The map is copied; nil is reported as
 	// the empty object, matching nats.go/micro.
 	Metadata map[string]string
-	// Services overrides Version, Description, and Metadata for individual
-	// services, keyed by the service token from the procedure. A zero field
-	// inherits the value above; a non-nil Metadata map replaces the global one.
-	// A key that does not name a registered service is rejected by Mount.
+	// Services overrides Version, Description, Metadata, and the published name
+	// for individual services, keyed by the service token from the procedure. A
+	// zero field inherits the value above; a non-nil Metadata map replaces the
+	// global one. A key that does not name a registered service is rejected by
+	// Mount.
 	Services map[string]MicroServiceInfo
 }
 
 // MicroServiceInfo overrides the discovery identity of one service. Zero
 // values inherit the corresponding MicroConfig field.
 type MicroServiceInfo struct {
+	// Name replaces the published service name. The default is the service
+	// token from the procedure with every "." replaced by "-", so
+	// "/acme.ping.v1.PingService/Ping" publishes as "acme-ping-v1-PingService"
+	// and needs no configuration. That derived name is a single NATS token and
+	// is usually what a monitor already shows for the equivalent nats.go/micro
+	// service.
+	//
+	// Set Name only to shorten the label or to disambiguate a collision, since
+	// control subjects are $SRV.<verb>.<name>: the published name must be a
+	// single token (no ".", wildcard, or whitespace) and must be unique within
+	// the Mount.
+	Name string
 	// Version overrides MicroConfig.Version when non-empty.
 	Version string
 	// Description overrides MicroConfig.Description when non-empty.
@@ -70,9 +83,14 @@ type MicroServiceInfo struct {
 // control subjects $SRV.PING, $SRV.INFO, and $SRV.STATS.
 //
 // The adapter is disabled by default: when it is not enabled, Mount creates no
-// $SRV subscription and no counters. Enabling it requires every service name
-// to be a single NATS token (no '.', wildcards, or whitespace) and Version to
-// be non-empty; Mount otherwise returns CodeInvalidArgument.
+// $SRV subscription and no counters. Enabling it requires Version to be
+// non-empty; Mount otherwise returns CodeInvalidArgument.
+//
+// Each service is published under its service token with "." replaced by "-",
+// so a generated "/acme.ping.v1.PingService/Ping" becomes
+// "acme-ping-v1-PingService". MicroServiceInfo.Name overrides the label, and
+// Mount rejects two services that would publish under one name because
+// $SRV.PING.<name> must have one answer.
 //
 // The adapter needs subscribe permission on "$SRV.>" to receive the control
 // requests, plus publish permission for the reply subject it answers on: the
@@ -124,6 +142,9 @@ type microPlan struct {
 
 // microService is one connect service as a $SRV monitor sees it.
 type microService struct {
+	// token is the connect service token from the procedure. It keys the
+	// override table and appears only in error messages.
+	token       string
 	name        string
 	version     string
 	description string
@@ -162,28 +183,46 @@ func newMicroPlan(opts *options, byService map[string][]connect.Spec) (*microPla
 	sort.Strings(names)
 	plan := &microPlan{byName: make(map[string]*microService, len(names))}
 	for _, name := range names {
-		if err := validateMicroServiceName(name); err != nil {
-			return nil, err
-		}
 		service, err := newMicroService(opts, name, byService[name], config.services[name])
 		if err != nil {
 			return nil, err
 		}
+		// Two services under one published name would make $SRV.PING.<name>
+		// return two answers for a name the monitor treats as one service. This
+		// is reachable even without overrides, because "a.b.Svc" and "a-b.Svc"
+		// both derive "a-b-Svc".
+		if existing, ok := plan.byName[service.name]; ok {
+			return nil, errorf(
+				connect.CodeInvalidArgument,
+				"connectnats: micro discovery publishes %q for both %q and %q; set MicroServiceInfo.Name to tell them apart",
+				service.name,
+				existing.token,
+				service.token,
+			)
+		}
 		plan.services = append(plan.services, service)
-		plan.byName[name] = service
+		plan.byName[service.name] = service
 	}
 	return plan, nil
 }
 
 // newMicroService resolves one service identity and its endpoint list. The
-// endpoint subjects and queue group come from the same helpers the data plane
-// uses, so INFO cannot drift from the actual routing.
+// published name defaults to the dash-joined service token and can be
+// overridden. The endpoint subjects and queue group come from the same helpers
+// the data plane uses, so INFO cannot drift from the actual routing.
 func newMicroService(opts *options, name string, specs []connect.Spec, override MicroServiceInfo) (*microService, error) {
 	service := &microService{
-		name:        name,
+		token:       name,
+		name:        microServiceName(name),
 		version:     opts.micro.version,
 		description: opts.micro.description,
 		metadata:    opts.micro.metadata,
+	}
+	if override.Name != "" {
+		service.name = override.Name
+	}
+	if err := validateMicroServiceName(service.name); err != nil {
+		return nil, err
 	}
 	if override.Version != "" {
 		service.version = override.Version
@@ -218,14 +257,22 @@ func newMicroService(opts *options, name string, specs []connect.Spec, override 
 	return service, nil
 }
 
-// validateMicroServiceName enforces the one-token rule that makes
-// $SRV.<verb>.<name> unambiguous. splitProcedure already rejects whitespace
-// and wildcards in a service token; the dot is the reason this check exists.
+// microServiceName derives the published name from a service token. A
+// protobuf service token is "package.Service", so replacing "." with "-"
+// yields one NATS token that keeps the package path visible: "common.v1" plus
+// "AttachmentService" publishes as "common-v1-AttachmentService".
+func microServiceName(token string) string {
+	return strings.ReplaceAll(token, ".", "-")
+}
+
+// validateMicroServiceName enforces the one-token rule for the *published*
+// name that makes $SRV.<verb>.<name> unambiguous. Service tokens may contain
+// dots; the derived or overridden name may not.
 func validateMicroServiceName(name string) error {
 	if name == "" || strings.ContainsAny(name, ". \t\r\n*>") {
 		return errorf(
 			connect.CodeInvalidArgument,
-			"connectnats: micro discovery requires a single-token service name, got %q",
+			"connectnats: micro discovery published name must be a single NATS token, got %q",
 			name,
 		)
 	}

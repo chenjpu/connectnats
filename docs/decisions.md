@@ -1109,13 +1109,14 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
   2. streaming 的 `num_requests` 与 `processing_time` 口径；
   3. `$SRV.>` 的订阅权限如何写进部署前提（只影响 subscribe 白名单）。
 - **影响**：`docs/design.md` §1.3 保持非目标、§13.4 作为后续扩展；本轮不新增任何 `$SRV` 订阅、选项或测试。实现前的设计草案见 [`micro-adapter.md`](micro-adapter.md)。（其中「1.0 的 README / CHANGELOG 不宣称 micro 支持」已由下文「计入 1.0.0」取代。）
-- **实现（2026-12-02）**：`WithMicroDiscovery` 已按 `micro-adapter.md` §10 的裁决落地，默认关闭；关闭时订阅足迹不变，启用时每个 `Service` 恰好 +1 条 `$SRV.>` 订阅（`SubscriptionCount` 同步）。统计复用 `Metrics.StreamEnded` 并与用户回调组合；服务端只需 `subscribe: $SRV.>`。提交为 V2-P13-A..D（`0344c50`、`07ad26c`、`66f7955` 与本条所在提交）。
+- **实现（2026-12-02）**：`WithMicroDiscovery` 已按 `micro-adapter.md` §10 的裁决落地，默认关闭；关闭时订阅足迹不变，启用时每个 `Service` 恰好 +1 条 `$SRV.>` 订阅（`SubscriptionCount` 同步）。统计复用 `Metrics.StreamEnded` 并与用户回调组合；服务端需要 `subscribe: $SRV.>` 与应答发布权限（`publish: _INBOX.>` 或 `allow_responses`），这一条在 ACL 用例落地时修正。提交为 V2-P13-A..D（`0344c50`、`07ad26c`、`66f7955` 与本条所在提交）。
 - **计入 1.0.0（2026-12-02 追加裁决）**：micro 适配器作为 1.0.0 的 opt-in 能力交付，`WithMicroDiscovery` 默认关闭。推翻初裁的理由：
   - `$SRV` 在独立命名空间，数据面仍是 `<prefix>.<service>.<method>`，v1 线协议、`Connect-Protocol-Version: 1` 与四种流型都不变；`protocol.md` 无需改动。
   - 统计复用 `Metrics.StreamEnded`，没有第二套计数器，也没有高基数标签；每条流只在 `StreamEnded` 上按 procedure 累加一次。
   - 订阅足迹增量固定为每 `Service` +1（`2S+1 → 2S+2`），与并发无关，已由 `TestMicro*` 与 `Service.SubscriptionCount()` 验收；`Shutdown` 归零。
-  - 四项冻结口径（发布全部 `Mount` 服务、一条流 = 一次请求、只需 `subscribe: $SRV.>`、`Version` 必填、`Internal` 计入错误）在实现前已经定死，没有把待定项带进 1.0.0。
+  - 四项冻结口径（发布全部 `Mount` 服务、一条流 = 一次请求、`subscribe: $SRV.>` 加应答发布权限、`Version` 必填、`Internal` 计入错误）在实现前已经定死，没有把待定项带进 1.0.0。
 - **因此**：`CHANGELOG.md` 的 `[1.0.0] / 新增` 与 README 明确记录 micro 能力，并写清默认关闭、`subscribe: $SRV.>` 前提与 `Version` 必填；发布清单 §1 增加对应证据行。若 1.0.0 之后要扩展口径（例如 client-stream / bidi 的独立计数语义、按服务开关发布），按 v2.x 兼容规则处理，不在 1.0.x 内改。
+- **发布名推导（2026-12-02 裁决）**：`$SRV` 发布名默认取 service token（proto 的 package + service）并把 `.` 换成 `-`，`/common.v1.AttachmentService/Put` 发布为 `common-v1-AttachmentService`；`MicroServiceInfo.Name` 可覆写，用于缩短或消歧。初版要求发布名本身是单 token，但生成代码的 service token 恒含 `.`，等于适配器对标准 protobuf 服务不可用——实测 `Mount` 直接返回 `InvalidArgument`，属于「发布了但用不了」。推导后仍强制单 token 与 Mount 内唯一：两个 token 归一化到同一个发布名（`a.b.Svc` 与 `a-b.Svc`）时 `Mount` 返回 `InvalidArgument`，因为 `$SRV.PING.<name>` 只能有一个应答，否则监控会把两个实现当成同一服务的两条记录。这是放宽输入校验，不改线协议、不改默认值；`TestMicroDerivesDashedServiceName`、`TestMicroRejectsDuplicatePublishedName`、`TestMicroRenamesService` 覆盖。
 
 ### Q4 补充（2026-12-02）：版本号收回为唯一的 1，1.0.0 冻结
 

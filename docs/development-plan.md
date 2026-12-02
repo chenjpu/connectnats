@@ -485,7 +485,7 @@ go test -run Example ./...        # 文档示例可编译
 | 任务 ID | 内容 | 状态 |
 |---|---|---|
 | V2-P13-A | 冻结适配器取舍：发布全部 Mount 服务、一条流 = 一次请求、`$SRV.>` 只需 subscribe、version 必填、`Internal` 计入错误；`micro-adapter.md` §2.2 补 `nats.go v1.56.0` 实测 JSON（本节） | 已完成 |
-| V2-P13-B | `WithMicroDiscovery` / `MicroConfig` / `MicroServiceInfo`、`$SRV.>` 单订阅、PING/INFO 应答、服务名与 version 校验、Mount 回滚（`07ad26c`） | 已完成 |
+| V2-P13-B | `WithMicroDiscovery` / `MicroConfig` / `MicroServiceInfo`、`$SRV.>` 单订阅、PING/INFO 应答、发布名与 version 校验（发布名规则后由 V2-P16-I 修正）、Mount 回滚（`07ad26c`） | 已完成 |
 | V2-P13-C | STATS 应答、按 procedure 的内部计数器、与用户 `Metrics` 组合（不重复回调）（`66f7955`） | 已完成 |
 | V2-P13-D | 端到端测试（`micro_test.go`）、README 与 doc comment、`CHANGELOG` 条目与发布清单证据（本节） | 已完成 |
 | V2-P13-E | 追加裁决：micro 计入 1.0.0——`CHANGELOG` 条目移入 `[1.0.0] / 新增`、README 与 `micro-adapter.md` 状态、`decisions.md` Q8 追加裁决、发布清单证据行（本节） | 已完成 |
@@ -528,6 +528,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P16-F | P1 | 尺寸与默认值：有效读上限 = `min(WithReadMaxBytes, conn.MaxPayload())`；在 `NewTransport`/`Mount` 校验或告警；裁决 `WithMaxConcurrentCalls`/`WithStreamMaxBytes` 默认值；统一 README 的 1 MB/4 MiB 口径 | 裁决记录在 `decisions.md` 或 ADR；配置校验测试；文档给出内存公式 | 已完成（默认值不动，见 `decisions.md`「尺寸默认值裁决」；`warnReadLimitAboveMaxPayload` + `TestReadLimitAboveMaxPayloadWarns`；README「尺寸与内存预算」与 `design.md` §12.3 给出有效上限与 `WithWindow × readMax` / `maxConcurrent × 每流` 公式） |
 | V2-P16-G | P2 | 文档漂移与冻结边界：修正 README 的 `-race` 表述、`development-plan` §1 的 micro 非目标、`doc.go` 的里程碑措辞；`protocol.md` 增加「什么会触发 v2」 | 旧描述 grep 为空；文档互链一致 | 已完成（`doc.go` 去掉「milestone by milestone」并补一元必须带 deadline、有效接收上限；README 补 `-race` 需 cgo/WSL 与提交前门禁；§1 非目标改为「micro 服务注册与端点模型」；`protocol.md` 新增 §13.6「什么会触发 v2」；`v0.1.0` 七处失效引用全部改为「未发布 / 提交 `611766f`」，`CHANGELOG` 的 0.1.0 条目标注未发布） |
 | V2-P16-H | P2 | 真实流量：至少一个内部服务 dogfood 一周，或 24 小时 soak；记录 p99、`DataLoss`/`Unavailable`/`ResourceExhausted`、内存与 goroutine | 报告落到 `docs/` 或发布清单证据列 | 待办（需部署环境） |
+| V2-P16-I | P1 | micro 发布名：初版要求 service 名是单 token，而生成代码的 token 恒含 `.`，标准 protobuf 服务启用适配器即被 `InvalidArgument` 拒绝；改为默认点换横线，`MicroServiceInfo.Name` 可覆写，归一化后重名 `Mount` 拒绝；示例开启发现并补命名建议与排查顺序 | 生成代码零配置可被 `nats micro ls` 看到；重名与非法覆写返回 `InvalidArgument`；文档与示例同步 | 已完成（`TestMicroDerivesDashedServiceName`、`TestMicroRejectsDuplicatePublishedName`、`TestMicroRenamesService`；`micro-adapter.md` §4.3/§4.3.1/§11、README、`example/`、CHANGELOG 与 decisions Q8 已同步；顺带修正 §7/§10 里「应答不需要发布权限」的错误表述） |
 
 **建议顺序**：先 A/B 解除发布链路阻塞，再 C/D/E/F 补生产语义，最后 G/H。A 的模块路径与 F 的默认值需要用户裁决；C 的看门狗是否新增 API 也需要裁决。V2-P14-A 已按「备份裁决」取消，不在此表重复。
 

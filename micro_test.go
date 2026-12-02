@@ -472,17 +472,7 @@ func TestMicroComposesMetrics(t *testing.T) {
 
 func TestMicroRejectsInvalidConfig(t *testing.T) {
 	t.Parallel()
-	dotted := connect.NewServer()
-	dotted.Register(connect.Method{
-		Spec: microSpec("/acme.ping.v1.PingService/Ping", connect.StreamTypeUnary),
-		Handler: func(_ context.Context, _ connect.Spec, _ connect.ServerStream) error {
-			return nil
-		},
-	})
 	conn, _ := natstest.RunServer(t)
-	if _, err := Mount(conn, dotted, WithMicroDiscovery(MicroConfig{Version: "1.2.3"})); connect.CodeOf(err) != connect.CodeInvalidArgument {
-		t.Errorf("dotted service name error = %v, want InvalidArgument", err)
-	}
 	if _, err := Mount(conn, microTestServer(""), WithMicroDiscovery(MicroConfig{})); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Errorf("empty version error = %v, want InvalidArgument", err)
 	}
@@ -491,5 +481,140 @@ func TestMicroRejectsInvalidConfig(t *testing.T) {
 		Services: map[string]MicroServiceInfo{"missing": {Version: "2.0.0"}},
 	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Errorf("unknown service error = %v, want InvalidArgument", err)
+	}
+	// An override is the only way to publish a name that is not one token.
+	if _, err := Mount(conn, microTestServer(""), WithMicroDiscovery(MicroConfig{
+		Version:  "1.2.3",
+		Services: map[string]MicroServiceInfo{microTestService: {Name: "still.dotted"}},
+	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("dotted override error = %v, want InvalidArgument", err)
+	}
+}
+
+// TestMicroDerivesDashedServiceName covers generated procedures. A protobuf
+// service token is "package.Service", so the adapter publishes the dash-joined
+// token instead of demanding a per-service override.
+func TestMicroDerivesDashedServiceName(t *testing.T) {
+	t.Parallel()
+	const (
+		token = "common.v1.AttachmentService"
+		want  = "common-v1-AttachmentService"
+	)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: microSpec("/"+token+"/Put", connect.StreamTypeUnary),
+		Handler: func(_ context.Context, _ connect.Spec, _ connect.ServerStream) error {
+			return nil
+		},
+	})
+	conn, service, _ := startMicro(t, server, WithMicroDiscovery(MicroConfig{Version: "1.0.0"}))
+
+	var ping micro.Ping
+	if err := json.Unmarshal(microRequest(t, conn, "$SRV.PING."+want), &ping); err != nil {
+		t.Fatalf("decode PING: %v", err)
+	}
+	if ping.Name != want {
+		t.Errorf("PING name = %q, want %q", ping.Name, want)
+	}
+	if ping.ID != service.instanceID {
+		t.Errorf("PING id = %q, want %q", ping.ID, service.instanceID)
+	}
+
+	var info micro.Info
+	if err := json.Unmarshal(microRequest(t, conn, "$SRV.INFO."+want), &info); err != nil {
+		t.Fatalf("decode INFO: %v", err)
+	}
+	if len(info.Endpoints) != 1 {
+		t.Fatalf("INFO endpoints = %d, want 1", len(info.Endpoints))
+	}
+	endpoint := info.Endpoints[0]
+	if endpoint.Name != "Put" {
+		t.Errorf("endpoint name = %q, want Put", endpoint.Name)
+	}
+	if endpoint.Subject != "connect.rpc."+token+".Put" {
+		t.Errorf("endpoint subject = %q, want the data-plane subject", endpoint.Subject)
+	}
+
+	// The procedure token itself is not a published name and has too many
+	// tokens to address; the adapter must stay silent rather than answer.
+	for _, subject := range []string{"$SRV.PING." + token, "$SRV.STATS." + token} {
+		if _, err := conn.Request(subject, nil, microMissTimeout); !errors.Is(err, nats.ErrTimeout) {
+			t.Errorf("%s = %v, want a timeout", subject, err)
+		}
+	}
+}
+
+// TestMicroRejectsDuplicatePublishedName keeps $SRV.PING.<name> unambiguous.
+// Dots become dashes, so two tokens can collide even with no overrides.
+func TestMicroRejectsDuplicatePublishedName(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	for _, procedure := range []string{"/a.b.Svc/Ping", "/a-b.Svc/Ping"} {
+		server.Register(connect.Method{
+			Spec: microSpec(procedure, connect.StreamTypeUnary),
+			Handler: func(_ context.Context, _ connect.Spec, _ connect.ServerStream) error {
+				return nil
+			},
+		})
+	}
+	conn, _ := natstest.RunServer(t)
+	_, err := Mount(conn, server, WithMicroDiscovery(MicroConfig{Version: "1.2.3"}))
+	if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("duplicate name error = %v, want InvalidArgument", err)
+	}
+	if !strings.Contains(err.Error(), "a-b-Svc") {
+		t.Errorf("error = %v, want it to name the collision", err)
+	}
+}
+
+// TestMicroRenamesService checks the override path: the published name changes
+// while the endpoint subject keeps pointing at the data plane.
+func TestMicroRenamesService(t *testing.T) {
+	t.Parallel()
+	conn, _, _ := startMicro(t, microTestServer(""), WithMicroDiscovery(MicroConfig{
+		Version: "1.2.3",
+		Services: map[string]MicroServiceInfo{
+			microTestService: {Name: "ping"},
+		},
+	}))
+	var ping micro.Ping
+	if err := json.Unmarshal(microRequest(t, conn, "$SRV.PING.ping"), &ping); err != nil {
+		t.Fatalf("decode PING: %v", err)
+	}
+	if ping.Name != "ping" {
+		t.Errorf("PING name = %q, want ping", ping.Name)
+	}
+	if _, err := conn.Request("$SRV.PING."+microTestService, nil, microMissTimeout); !errors.Is(err, nats.ErrTimeout) {
+		t.Errorf("old name = %v, want a timeout", err)
+	}
+}
+
+// TestMicroRenamesDottedService covers the real use of the override: shortening
+// a generated name while the token keeps its dots.
+func TestMicroRenamesDottedService(t *testing.T) {
+	t.Parallel()
+	const token = "acme.ping.v1.PingService"
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: microSpec("/"+token+"/Ping", connect.StreamTypeUnary),
+		Handler: func(_ context.Context, _ connect.Spec, _ connect.ServerStream) error {
+			return nil
+		},
+	})
+	conn, _, _ := startMicro(t, server, WithMicroDiscovery(MicroConfig{
+		Version:  "1.2.3",
+		Services: map[string]MicroServiceInfo{token: {Name: "ping"}},
+	}))
+	var ping micro.Ping
+	if err := json.Unmarshal(microRequest(t, conn, "$SRV.PING.ping"), &ping); err != nil {
+		t.Fatalf("decode PING: %v", err)
+	}
+	if ping.Name != "ping" {
+		t.Errorf("PING name = %q, want ping", ping.Name)
+	}
+	for _, subject := range []string{"$SRV.PING." + microServiceName(token), "$SRV.PING." + token} {
+		if _, err := conn.Request(subject, nil, microMissTimeout); !errors.Is(err, nats.ErrTimeout) {
+			t.Errorf("%s = %v, want a timeout", subject, err)
+		}
 	}
 }

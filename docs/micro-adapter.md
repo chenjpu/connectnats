@@ -125,7 +125,49 @@ $SRV.<verb>.<name>.<id>        → 仅当 name 与 id 都匹配时应答
 | `processing_time` | 该 procedure 的 `StreamMetrics.Duration` 累计 |
 | `average_processing_time` | `processing_time / num_requests`，整数纳秒 |
 
-约束：启用适配器时，服务名必须是一个 NATS token，不含 `.`、`*`、`>`、空白。否则 `$SRV.PING.<name>` 无法无歧义地拆分；`Mount` 直接返回 `InvalidArgument`，不做转义。
+约束：`$SRV.<verb>.<name>` 必须能无歧义拆分，所以 `<name>` 必须是一个 NATS token。protobuf 的 service token 是 `package.Service`（含 `.`），不能直接发布，因此默认按点换横线推导：
+
+```text
+publication name = service token, 每个 "." 换成 "-"
+```
+
+| procedure | 发布名 |
+|---|---|
+| `/common.v1.AttachmentService/Put` | `common-v1-AttachmentService` |
+| `/common.delay.v1.DelayQueueService/Enqueue` | `common-delay-v1-DelayQueueService` |
+| `/ping/Ping` | `ping` |
+
+- 生成的代码不需要任何配置即可被 `nats micro ls` 看到；名字保留 package 路径，去掉点只为满足单 token 约束。
+- 想缩短标签或去掉 package 前缀时，用 `MicroConfig.Services[token].Name` 覆写，例如 `Name: "attachment"`。
+- 覆写名同样必须是一个 token；含 `.`、`*`、`>` 或空白时 `Mount` 返回 `InvalidArgument`。
+- 推导或覆写后重名（例如 `a.b.Svc` 与 `a-b.Svc` 都得到 `a-b-Svc`）时 `Mount` 返回 `InvalidArgument`，错误信息给出碰撞的名字。一个 `$SRV.PING.<name>` 只能有一个应答，否则监控会把两个实现当成同一服务的两条记录。
+- 发布名只影响发现：endpoint subject 仍由原 procedure 计算，`endpoints[].name` 仍是方法名，数据面不受影响。
+
+### 4.3.1 命名建议
+
+**默认值就是推荐形式，不用配置**。推导规则等价于：
+
+```text
+name = strings.ReplaceAll(serviceToken, ".", "-")
+```
+
+理由：
+
+- **保留 package 路径**。重名很常见：`common.v1.UserService` 与 `admin.v1.UserService` 只留末段都是 `UserService`，`Mount` 会直接拒绝。既然迟早要加前缀，不如默认带上。
+- **分隔符用 `-`**。NATS token 除 `.` 外允许 `-`、`_`、字母数字；`-` 与 `nats micro` 生态、K8s 命名一致，在 URL、终端和监控页里都不需要转义。不要用 `/`、`:`、空格——它们不是单 token，`Mount` 会拒绝。
+- **大小写保持 proto 原样**。subject 大小写敏感，`PingService` 与 `pingservice` 是两个名字；改成全小写会让同一服务在不同实现、不同工具里对不上号。
+- **只在必要时缩短**。名字会出现在每一条 `$SRV.*.<name>` subject 与监控页每一行里；超过约 64 字符再考虑覆写。覆写后仍需账号内唯一，并且数据面继续用完整 procedure。
+
+反例：
+
+| 不要 | 原因 |
+|---|---|
+| `common.v1.AttachmentService` | 含 `.`，`$SRV.PING.<name>` 无法无歧义拆分 |
+| `common/v1/AttachmentService` | 含 `/`，不是单 token |
+| `attachment` | 多模块同名时撞名，且丢失来源信息 |
+| `Attachment Service` | 含空格 |
+
+验证方式：`Mount` 成功后跑 `nats micro ls`，名字应出现在列表里；`nats micro info <name>` 的 endpoint subject 应与数据面一致。页面空白时按 §11 的顺序排查，不要先改名字。
 
 ## 5. 计数口径
 
@@ -150,8 +192,9 @@ $SRV.<verb>.<name>.<id>        → 仅当 name 与 id 都匹配时应答
 ## 7. 权限与部署
 
 - 服务端需要 `subscribe: $SRV.>`。
-- 应答走 `msg.Respond`，目标是请求方给的 `Reply`，不需要额外的 publish 授权；若 ACL 使用 `allow_responses`，普通请求/应答模型已经覆盖。
+- 应答是 `msg.Respond`，即向请求方给的 `Reply` 收件箱发布一条消息，因此还需要 `publish: _INBOX.>`（或账号开启 `allow_responses`）。只给 `subscribe: $SRV.>` 时 `Mount` 会成功，但 `$SRV.PING` 永远收不到应答，监控页就是空的；这条失败路径由 `acl_test.go` 的 `TestACLMicroDiscoveryPermissions` 覆盖。
 - 调用方（`nats` CLI 或监控）需要 `publish: $SRV.PING|INFO|STATS[.>]` 与自己的收件箱权限，由使用方自行配置。
+- `$SRV` 是账号内 subject：监控连接与服务不在同一 account 时互相看不见，leaf/export-import 收窄也会造成同样现象。
 - 不建议把 `$SRV.>` 开放给数据面客户端；适配器是服务端能力。
 
 ## 8. 代码落点与提交拆分
@@ -177,19 +220,35 @@ $SRV.<verb>.<name>.<id>        → 仅当 name 与 id 都匹配时应答
 | 5 | 未启用时订阅数不变；启用时恰好 +1；`Shutdown` 后为 0 | `TestMicroDisabledAddsNoSubscriptions`、`TestMicroShutdownRemovesSubscriptions` |
 | 6 | 陌生 name/id 不应答，不向任意 `Reply` 发布 | `TestMicroIgnoresForeignNames` |
 | 7 | 用户 `Metrics` 与内部计数同时生效，`StreamStarted`/`StreamEnded` 不重复 | `TestMicroComposesMetrics` |
-| 8 | 服务名含 `.` 时 `Mount` 拒绝 | `TestMicroRejectsDottedServiceName` |
+| 8 | 服务名含 `.` 时按点换横线推导；推导或覆写后重名 `Mount` 拒绝 | `TestMicroDerivesDashedServiceName`、`TestMicroRejectsDuplicatePublishedName`、`TestMicroRejectsInvalidConfig` |
 | 9 | 适配器不改变 v1 线协议：`Connect-Protocol-Version` 仍为 `1` | 复用现有 wire 用例 |
 
 ## 10. 已确认取舍（2026-12-02）
 
 原草案的五个待确认项按下述结论冻结。依据是 `nats.go v1.56.0` 源码、§2.2 的实测 JSON，以及 1.0 已冻结的 `Metrics` 契约。
 
-1. **发布范围：默认发布全部 `Mount` 服务。** `WithMicroDiscovery` 作用于整个 `Mount`；`MicroConfig.Services` 只按服务名覆盖 `version` / `description` / `metadata`，不能挑选发布集合。理由：`Mount` 的注册表创建后固定，逐服务 opt-in 会让「哪些名字出现在 `$SRV`」依赖调用顺序。覆盖表里出现未注册的服务名时，`Mount` 返回 `InvalidArgument`，避免拼写错误被静默忽略。
+1. **发布范围：默认发布全部 `Mount` 服务。** `WithMicroDiscovery` 作用于整个 `Mount`；`MicroConfig.Services` 只按服务名覆盖 `name` / `version` / `description` / `metadata`，不能挑选发布集合。理由：`Mount` 的注册表创建后固定，逐服务 opt-in 会让「哪些名字出现在 `$SRV`」依赖调用顺序。覆盖表里出现未注册的服务名时，`Mount` 返回 `InvalidArgument`，避免拼写错误被静默忽略。`name` 的默认值是 service token 按点换横线（§4.3），覆写只是可选的缩短或消歧手段。
 
 2. **流式统计：一条流 = 一次请求，`processing_time` 取 `StreamMetrics.Duration`。** 四类流型在 `Metrics` 上都是 `StreamStarted` → `StreamEnded` 一对，控制请求不经过数据面，因此口径一致。`Duration` 从服务端接受调用到 `StreamEnded`，包含排队与传输，不是纯 handler CPU 时间；该差异写进 `WithMicroDiscovery` 的 doc comment。不采用「只统计一元」：那会让 `INFO` 的 endpoint 集合与 `STATS` 的统计集合不一致。
 
-3. **`$SRV.>` 权限：服务端只需 `subscribe: $SRV.>`；应答走 `msg.Respond`，不额外要求 publish 权限。** 部署前提：同一账号只应有一个 connectnats 适配器应答给定服务名。若同账号另有 `nats.go/micro` 服务使用同名，请求方会收到多条应答；这是运维前提，协议层无法消除。
+3. **`$SRV.>` 权限：服务端需要 `subscribe: $SRV.>` 与应答发布权限（`publish: _INBOX.>`，或 `allow_responses`）。** 应答是普通 publish，只给订阅权限时 `Mount` 成功但监控永远收不到应答；这一点 2026-12-02 的 ACL 用例已修正并覆盖（`TestACLMicroDiscoveryPermissions`）。部署前提：同一账号只应有一个 connectnats 适配器应答给定服务名。若同账号另有 `nats.go/micro` 服务使用同名，请求方会收到多条应答；这是运维前提，协议层无法消除。
 
 4. **`version` 必填，无默认值。** 模块版本在编译期不可靠（测试、`go run`、裁剪构建下可能为空或 `(devel)`），默认值会把错误身份发布给发现工具。`MicroConfig.Version` 为空时 `Mount` 返回 `InvalidArgument`；按服务覆盖时留空表示继承全局值。不强制 SemVer 正则，但 doc comment 声明 `nats micro` 工具链期望 SemVer。
 
 5. **`Internal` 计入 `num_errors`，接受这一近似。** 传输层无法区分 handler 主动返回的 `Internal` 与本地协议违规；前者是业务错误，后者是传输故障。为避免侵入数据面（在 handler 出口打标记要改 `connect.Server` 路径），按业务错误统计，并在 doc comment 写明：`num_errors` 的准确定义是「终止码不属于 Canceled / DeadlineExceeded / Unavailable / DataLoss 的 `StreamEnded` 次数」，不是严格的 handler 错误数。
+
+## 11. 监控页看不到服务时
+
+按下面的顺序排查，每一步都能独立排除一类原因。用**服务所在账号**的凭据执行。
+
+1. **`nats micro ls --server <url>` 有没有输出？**
+   - 没有输出，但服务日志显示 `Mount` 成功 → 检查是否传了 `WithMicroDiscovery`。适配器默认关闭，`NewTransport` 上的同名选项会被忽略。
+   - 有输出但名字不是预期的 → 看 §4.3 的推导规则；名字带点或与另一个服务撞名时 `Mount` 会直接失败，不会静默改名。
+2. **`nats req '$SRV.PING' '' --server <url>` 能不能收到 JSON？**
+   - 能 → NATS 侧正常，问题在监控页那条连接的账号或权限。
+   - 不能，且 `nats micro ls` 也没有输出 → 服务端应答发布被 ACL 拒绝，检查 `publish: _INBOX.>` 或 `allow_responses`（§7）。
+3. **监控连接与服务在同一 account 吗？** `$SRV` 不跨账号；leaf/export-import 收窄也会让两边互相看不见。
+4. **监控方有 `publish: $SRV.>` 吗？** 没有时请求发不出去，页面同样是空的。
+5. **服务名与同账号的 `nats.go/micro` 服务重名吗？** 重名时两边都会应答，页面可能显示两条 id 不同、endpoint 集合不同的记录。给其中一边设置 `MicroServiceInfo.Name` 区分。
+
+排查顺序的理由：`Mount` 对「版本为空、覆写名非法、发布名重名」都会返回 `InvalidArgument`，不会带着坏配置静默运行；因此页面空白时，配置是否开启、ACL、账号边界这三类的概率远高于名字本身。

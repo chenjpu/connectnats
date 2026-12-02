@@ -127,7 +127,16 @@ func run() error {
 	// Mount creates the service subscriptions. Every instance of this command
 	// joins the same queue group, so NATS spreads calls over them: open frames
 	// are load balanced, while each call stays on the instance that accepted it.
-	service, err := connectnats.Mount(conn, server, connectnats.WithQueueGroup("ping"))
+	//
+	// WithMicroDiscovery publishes the service on the NATS micro control
+	// subjects, so `nats micro ls` lists it as
+	// "connectnats-example-ping-v1-PingService" without any per-service naming
+	// configuration. The adapter is opt-in because it adds one $SRV.>
+	// subscription and requires publish permission for the reply inbox.
+	service, err := connectnats.Mount(conn, server,
+		connectnats.WithQueueGroup("ping"),
+		connectnats.WithMicroDiscovery(connectnats.MicroConfig{Version: "1.0.0"}),
+	)
 	if err != nil {
 		return fmt.Errorf("mount %s: %w", pingv1connect.PingServiceName, err)
 	}

@@ -49,8 +49,24 @@ go run ./example/server
 ```
 
 ```text
-2026/12/02 10:00:00 serving connectnats.example.ping.v1.PingService on nats://127.0.0.1:4222 with 2 NATS subscriptions
+2026/12/02 10:00:00 serving connectnats.example.ping.v1.PingService on nats://127.0.0.1:4222 with 4 NATS subscriptions
 ```
+
+服务端已开启 `WithMicroDiscovery`，因此同一个进程会出现在 NATS micro 的发现列表里：
+
+```bash
+nats micro ls --server nats://127.0.0.1:4222
+```
+
+```text
+╭──────────────────────────────────────────┬─────────┬────────────────────────┬─────────────╮
+│ Name                                     │ Version │ ID                     │ Description │
+├──────────────────────────────────────────┼─────────┼────────────────────────┼─────────────┤
+│ connectnats-example-ping-v1-PingService  │ 1.0.0   │ ...                    │             │
+╰──────────────────────────────────────────┴─────────┴────────────────────────┴─────────────╯
+```
+
+名字由 procedure 的 service token 按点换横线得到，不需要额外配置；想缩短时用 `MicroConfig.Services[token].Name` 覆写。`nats micro info <name>` 里的 endpoint subject 与数据面完全一致。监控页看不到时按 [`docs/micro-adapter.md`](../docs/micro-adapter.md) §11 排查（最常见的是 ACL 没放通应答发布或账号不同）。
 
 再跑客户端：
 
@@ -75,7 +91,7 @@ CumSum: sent 3, running total 6
 
 服务端收到 `Ctrl+C`（或 `SIGTERM`）后调用 `Service.Shutdown`：停止接收新调用、把在飞调用以 `Unavailable` 结束、移除订阅，但不关闭 `*nats.Conn`。客户端退出时 `Transport.Close` 结束在飞调用并释放响应订阅，同样不动连接本身。
 
-订阅足迹与并发无关：服务端固定为「每个服务一条 queue-group 订阅 + 一条请求 inbox 池」，这里就是 2；客户端固定为一条响应 inbox 池。可以用 `Service.SubscriptionCount()` 在运行时核对。
+订阅足迹与并发无关：服务端固定为「每个服务一条 queue-group 订阅 + 一条取消子树的普通订阅 + 一条请求 inbox 池」，这里就是 3；开启 micro 发现再多一条 `$SRV.>`，共 4。客户端固定为一条响应 inbox 池。可以用 `Service.SubscriptionCount()` 在运行时核对。
 
 ## 生成代码
 
