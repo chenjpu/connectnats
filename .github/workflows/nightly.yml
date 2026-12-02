@@ -31,55 +31,45 @@ jobs:
     # propagation and route forwarding, but not WAN latency or network
     # partitions. A real deployment can still override CONNECTNATS_CLUSTER_URL
     # with a secret.
+    #
+    # `services` has no `command` key, so the server flags go through `options`,
+    # which is appended as the container's arguments. Each server advertises the
+    # name Docker's network resolves, because the peer that dials a route uses
+    # the advertised URL, not the dialled one.
     services:
       nats-a:
         image: nats:2
         ports:
           - 4225:4222
           - 18225:8222
-        command:
-          - --name
-          - nats-a
-          - --cluster
-          - nats://0.0.0.0:6222
-          - --cluster_advertise
-          - nats://nats-a:6222
-          - --cluster_name
-          - nightly
-          - --routes
-          - nats://nats-b:6222,nats://nats-c:6222
+        options: >-
+          --name nats-a
+          --cluster nats://0.0.0.0:6222
+          --cluster_advertise nats://nats-a:6222
+          --cluster_name nightly
+          --routes nats://nats-b:6222,nats://nats-c:6222
       nats-b:
         image: nats:2
         ports:
           - 4226:4222
           - 18226:8222
-        command:
-          - --name
-          - nats-b
-          - --cluster
-          - nats://0.0.0.0:6222
-          - --cluster_advertise
-          - nats://nats-b:6222
-          - --cluster_name
-          - nightly
-          - --routes
-          - nats://nats-a:6222,nats://nats-c:6222
+        options: >-
+          --name nats-b
+          --cluster nats://0.0.0.0:6222
+          --cluster_advertise nats://nats-b:6222
+          --cluster_name nightly
+          --routes nats://nats-a:6222,nats://nats-c:6222
       nats-c:
         image: nats:2
         ports:
           - 4227:4222
           - 18227:8222
-        command:
-          - --name
-          - nats-c
-          - --cluster
-          - nats://0.0.0.0:6222
-          - --cluster_advertise
-          - nats://nats-c:6222
-          - --cluster_name
-          - nightly
-          - --routes
-          - nats://nats-a:6222,nats://nats-b:6222
+        options: >-
+          --name nats-c
+          --cluster nats://0.0.0.0:6222
+          --cluster_advertise nats://nats-c:6222
+          --cluster_name nightly
+          --routes nats://nats-a:6222,nats://nats-b:6222
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
