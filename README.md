@@ -192,6 +192,8 @@ connectnats-go/
 ├── example/            # 可运行示例：.proto + server/client 两个命令（见 example/README.md）
 ├── transport_bench_test.go # 发布基线：unary、bidi ping-pong、服务端流吞吐
 ├── cluster_test.go     # 双实例 queue group：unary 分摊、bidi 粘性
+├── cluster_pool_test.go # 跨节点池化验收：5000 一元、低订阅上限、订阅足迹
+├── cluster_bench_test.go # 集群端点探针与同节点/跨节点基准
 ├── compression_test.go # 编码协商、控制帧明文与 compressMinBytes 两侧阈值
 ├── internal/natstest/  # 进程内 NATS 测试辅助与监听泄漏检查
 ├── internal/testgate/  # 测试结束后的堆 / 文件描述符检查

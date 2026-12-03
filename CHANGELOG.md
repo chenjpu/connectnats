@@ -47,6 +47,7 @@
 - **生产部署清单**：新增 [`docs/production-deployment.md`](docs/production-deployment.md)，把账号/ACL 的宽松与收窄矩阵、`allow_responses` 的多响应限制、subject 前缀与队列组命名、`_INBOX` 与 `max_payload`/`max_subscriptions`、重连语义、deadline 与幂等、滚动升级、日志脱敏和上线验收收敛成可执行检查表，并明确 route/leaf、分区与跨机器 RTT 仍未验证。
 - **两个本地故障用例**：`reconnect_test.go` 的 `TestInflightStreamSurvivesBothSidesReconnect` 让客户端与服务端同时重连、保留在飞流，断言旧流继续、双端 `StreamEnded` 各一次、订阅足迹不变；`stall_test.go` 的 `TestSlowStreamDoesNotBlockAnotherStream` 在一个流的窗口持续占满时验证另一条服务端流正常完成，并断言取消后阻塞的 `Send` 被释放。两者不改变协议或默认值；同时澄清「broker 重启不等于对端消失」（`design.md` §8.4、`docs/stream-lifecycle.md`）。
 - **测试门禁增加资源泄漏检查**：`internal/natstest` 记录每个进程内 NATS server，包级 `TestMain` 在全部测试后仍有监听者就失败并打印地址；`internal/testgate` 在同一时点检查堆增长（上限 32 MiB）与 Linux fd 增长（允许 +16）；根包继续用 `goleak` 查 goroutine 泄漏。Windows 的进程句柄计数混入 runtime 线程句柄，噪声过大，因此只检查堆与监听。CI 的 `test` 与 nightly `soak` job 另查残留 `nats-server` 进程。无 API、线协议或默认值变化。
+- **跨节点低订阅上限验收**：`TestClusterPoolLowSubscriptionLimit` 在真实集群上以 200 个并发一元调用验证池化订阅——客户端与服务端各连一个节点，全部成功且服务端连接订阅数不随调用数增长。nightly `cluster` job 现在通过配置文件给三个节点设 `max_subscriptions: 64`（该值没有命令行 flag），并在 `/varz` 逐节点断言其生效，否则 job 直接失败。此前这一项只在单节点 `TestServicePoolSurvivesLowSubscriptionLimit` 覆盖。无 API、线协议或默认值变化。
 - **故障注入与夜间长稳**：`fault_test.go` 覆盖「服务端在 `ready` 前消失」与「业务提交后实例失联」，两者都只能以 `Unavailable` 结束；`soak_test.go` 由 `CONNECTNATS_SOAK_DURATION` 开启，`nightly.yml` 新增独立 soak job（默认 1 小时、带 `-race`）。长稳在截止前停止发新调用，因此任何错误都判失败，并在运行中比对堆与 goroutine 增长。route/leaf 拓扑测试暂缓（2026-12-02 裁决，环境不具备）。
 
 ### 删除

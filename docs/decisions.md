@@ -563,7 +563,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 **后果**：
 
 - 服务端连接订阅数 = 每个服务一条 endpoint + 实例一条池，与并发无关。`512` 路在飞 bidi 下仍为 2（`TestServicePoolFootprintAtHighConcurrency`），32 路一元调用前后不变（`TestServicePoolsRequestInbox`）。
-- `max_subscriptions=64` 的共享连接上 200 个并发一元调用全部成功，订阅数恒为 3（`TestServicePoolSurvivesLowSubscriptionLimit`）；池化前第 65 个起会挂到 deadline。
+- `max_subscriptions=64` 的共享连接上 200 个并发一元调用全部成功，订阅数恒为 3（`TestServicePoolSurvivesLowSubscriptionLimit`）；池化前第 65 个起会挂到 deadline。跨节点同样成立：nightly 的 64 上限集群上，`TestClusterPoolLowSubscriptionLimit` 以 200 个并发调用验证客户端与服务端订阅数不变。
 - 池关闭后，在飞调用立即 `Unavailable`，新调用不再静默等待（`TestServicePoolClosureEndsCalls`）。
 - 池瞬时丢帧只终止当时在飞的调用，后续调用仍成功（`TestServicePoolDropKeepsAcceptingCalls`、`TestNextPoolDrop`）；它与池消失后的 `Unavailable` 严格区分，不会让实例永久退出服务。
 - 每个调用少一次 SUB + flush；`ready` 不再等待订阅往返。

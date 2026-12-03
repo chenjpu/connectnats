@@ -16,6 +16,7 @@ package connectnats
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -60,6 +61,52 @@ func TestClusterPoolCrossNodeUnary(t *testing.T) {
 	}
 	if res.Value != "pong:hi" {
 		t.Fatalf("response = %q, want %q", res.Value, "pong:hi")
+	}
+}
+
+// TestClusterPoolLowSubscriptionLimit is the Q5b low-limit acceptance case on a
+// real cluster: the nightly cluster job caps every client connection at 64
+// subscriptions and checks that through /varz, so a green run here proves the
+// pooled server needs a constant number of subscriptions. An unpooled server
+// would need one request-inbox subscription per call and start failing at the
+// limit long before 200 concurrent calls finish.
+func TestClusterPoolLowSubscriptionLimit(t *testing.T) {
+	serverURL, clientURL := clusterURLs2(t)
+	const calls = 200
+
+	pair := newClusterPair(t, clientURL, serverURL, "pool-low-subs")
+	baseline := pair.serverConn.NumSubscriptions()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	var wg sync.WaitGroup
+	errs := make(chan error, calls)
+	for i := 0; i < calls; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var res wrapperspb.StringValue
+			if err := pair.client.CallUnary(ctx, pair.spec(),
+				&wrapperspb.StringValue{Value: "hi"}, &res); err != nil {
+				errs <- err
+				return
+			}
+			if res.Value != "pong:hi" {
+				errs <- fmt.Errorf("response = %q, want %q", res.Value, "pong:hi")
+				return
+			}
+			errs <- nil
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("CallUnary: %v", err)
+		}
+	}
+	if got := pair.serverConn.NumSubscriptions(); got != baseline {
+		t.Fatalf("subscriptions after %d calls = %d, want %d", calls, got, baseline)
 	}
 }
 

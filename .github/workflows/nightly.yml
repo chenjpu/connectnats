@@ -49,6 +49,9 @@ jobs:
       - name: Start a three-node cluster
         run: |
           set -euo pipefail
+          # max_subscriptions is a config-file setting, not a flag. Keep it in a
+          # one-line config mounted into every node; the rest stays on flags.
+          printf 'max_subscriptions: 64\n' > /tmp/nats-limit.conf
           docker network create nats-nightly
           start_node() {
             local node="$1" client="$2" monitor="$3" peers="$4"
@@ -56,7 +59,9 @@ jobs:
               --network nats-nightly --network-alias "nats-$node" \
               -p "127.0.0.1:${client}:4222" \
               -p "127.0.0.1:${monitor}:8222" \
+              -v /tmp/nats-limit.conf:/etc/nats/limit.conf:ro \
               nats:2 \
+              -c /etc/nats/limit.conf \
               --port 4222 \
               --cluster nats://0.0.0.0:6222 \
               --cluster_advertise "nats-$node:6222" \
@@ -71,7 +76,8 @@ jobs:
       # The image has no health check, so wait for the monitoring endpoints and
       # assert that each server sees the other two as routes. Without this the
       # tests could start before the cluster converges and fail for the wrong
-      # reason.
+      # reason. The subscription cap is asserted too: the low-limit test below
+      # only proves pooling if the deployment actually enforces 64.
       - name: Verify the cluster formed
         run: |
           for addr in 127.0.0.1:18225 127.0.0.1:18226 127.0.0.1:18227; do
@@ -84,12 +90,17 @@ jobs:
             # varz is pretty-printed with a space after the colon, so a regex
             # over the raw bytes never matches "routes": 2. Parse it.
             routes=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["routes"])' /tmp/varz.json 2>/dev/null || echo 0)
-            echo "$addr routes=$routes"
+            max_subs=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("max_subscriptions", 0))' /tmp/varz.json 2>/dev/null || echo 0)
+            echo "$addr routes=$routes max_subscriptions=$max_subs"
             # Two peers must be reachable. The exact count can exceed two when
             # both sides of a pair dial each other before duplicate-route
             # pruning settles, so require at least two rather than exactly two.
             if [ "${routes:-0}" -lt 2 ]; then
               echo "::error::$addr sees ${routes:-no} routes, want at least 2"
+              exit 1
+            fi
+            if [ "${max_subs:-0}" -ne 64 ]; then
+              echo "::error::$addr reports max_subscriptions=${max_subs:-no}, want 64"
               exit 1
             fi
           done

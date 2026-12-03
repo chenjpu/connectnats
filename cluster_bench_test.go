@@ -112,6 +112,9 @@ func clusterDial(tb testing.TB, url, role string) *nats.Conn {
 type clusterPair struct {
 	client    *connect.Client
 	procedure string
+	// serverConn is the connection the service is mounted on. Tests that count
+	// subscriptions on the service instance need it; the benchmarks ignore it.
+	serverConn *nats.Conn
 }
 
 // newClusterPair mounts an echo service on serverURL and returns a unary client
@@ -143,8 +146,9 @@ func newClusterPair(tb testing.TB, clientURL, serverURL, tag string) *clusterPai
 		tb.Fatalf("NewTransport: %v", err)
 	}
 	return &clusterPair{
-		client:    connect.NewClient(transport),
-		procedure: procedure,
+		client:     connect.NewClient(transport),
+		procedure:  procedure,
+		serverConn: serverConn,
 	}
 }
 
