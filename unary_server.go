@@ -53,14 +53,26 @@ func streamIDFromResponseInbox(inboxPrefix, subject string) (string, error) {
 	if !ok {
 		return "", errorf(connect.CodeInternal, "response inbox %q must start with %q", subject, inboxPrefix+".")
 	}
-	tokens := strings.Split(rest, ".")
-	if len(tokens) < 3 || tokens[len(tokens)-1] != inboxResponseSuffix {
-		return "", errorf(connect.CodeInternal, "response inbox %q must end with %q", subject, "."+inboxResponseSuffix)
+	// Parse <transport>.<streamID>[.<extra>...].resp with two scans instead of
+	// splitting the whole subject into a token slice, which allocated on every
+	// rejected unary request that carried a response inbox.
+	suffix := "." + inboxResponseSuffix
+	tail, trimmed := strings.CutSuffix(rest, suffix)
+	if !trimmed {
+		return "", errorf(connect.CodeInternal, "response inbox %q must end with %q", subject, suffix)
 	}
-	if tokens[1] == "" {
+	first := strings.IndexByte(tail, '.')
+	if first < 0 {
+		return "", errorf(connect.CodeInternal, "response inbox %q must end with %q", subject, suffix)
+	}
+	streamID := tail[first+1:]
+	if streamID == "" {
 		return "", errorf(connect.CodeInternal, "response inbox %q has an empty stream token", subject)
 	}
-	return tokens[1], nil
+	if dot := strings.IndexByte(streamID, '.'); dot >= 0 {
+		streamID = streamID[:dot]
+	}
+	return streamID, nil
 }
 
 // serverUnaryCall is the server side of a single-message unary RPC. It
