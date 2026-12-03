@@ -619,8 +619,8 @@ func (s *clientStream) publishOpenLocked(hasMessage bool, payload []byte, compre
 	setHeaderInt(frame.header, headerWindow, int64(s.recv.limit))
 	setHeaderBool(frame.header, headerHasMessage, hasMessage)
 	setHeaderBool(frame.header, headerCompressed, compressed)
-	if encodings := s.opts.compressionNames(); len(encodings) > 0 {
-		setHeaderList(frame.header, encodings)
+	if values := s.opts.acceptEncoding; values != nil {
+		frame.header[headerAcceptEncoding] = values
 	}
 	if deadline, ok := s.ctx.Deadline(); ok {
 		millis := int64(time.Until(deadline) / time.Millisecond)

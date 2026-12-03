@@ -85,6 +85,10 @@ type options struct {
 	// publish advertises it and every open validates against it, so rebuilding
 	// the slice per call was pure garbage. Callers must treat it as read-only.
 	compressionList []string
+	// acceptEncoding holds the pre-joined Connect-Accept-Encoding value, or nil
+	// when compression is disabled. nats.go serializes a header synchronously
+	// and only reads the values, so every publish can assign this one slice.
+	acceptEncoding []string
 }
 
 // newOptions applies opts on top of the defaults and validates the result.
@@ -115,6 +119,9 @@ func newOptions(opts []Option) (*options, error) {
 		return nil, err
 	}
 	settings.compressionList = settings.buildCompressionNames()
+	if joined, ok := headerListValue(settings.compressionList); ok {
+		settings.acceptEncoding = []string{joined}
+	}
 	return settings, nil
 }
 

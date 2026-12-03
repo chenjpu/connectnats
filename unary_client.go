@@ -260,8 +260,8 @@ func (c *unaryCall) Send(msg any) error {
 	if stats.CompressedSize > 0 {
 		setHeaderBool(header, headerCompressed, true)
 	}
-	if encodings := c.opts.compressionNames(); len(encodings) > 0 {
-		setHeaderList(header, encodings)
+	if values := c.opts.acceptEncoding; values != nil {
+		header[headerAcceptEncoding] = values
 	}
 	if deadline, ok := c.ctx.Deadline(); ok {
 		millis := int64(time.Until(deadline) / time.Millisecond)

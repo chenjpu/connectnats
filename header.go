@@ -304,6 +304,18 @@ func setHeaderBool(headers map[string][]string, key string, value bool) {
 
 // setHeaderList stores the Connect-Accept-Encoding token list, dropping empties.
 func setHeaderList(headers map[string][]string, values []string) {
+	joined, ok := headerListValue(values)
+	if !ok {
+		delete(headers, headerAcceptEncoding)
+		return
+	}
+	setHeader(headers, headerAcceptEncoding, joined)
+}
+
+// headerListValue trims values, drops empties, and joins what remains with a
+// comma. It reports false when nothing remains. Build-time callers use it to
+// produce the shared header value; setHeaderList is the per-call form.
+func headerListValue(values []string) (string, bool) {
 	cleaned := make([]string, 0, len(values))
 	for _, value := range values {
 		value = strings.TrimSpace(value)
@@ -313,8 +325,7 @@ func setHeaderList(headers map[string][]string, values []string) {
 		cleaned = append(cleaned, value)
 	}
 	if len(cleaned) == 0 {
-		delete(headers, headerAcceptEncoding)
-		return
+		return "", false
 	}
-	setHeader(headers, headerAcceptEncoding, strings.Join(cleaned, ","))
+	return strings.Join(cleaned, ","), true
 }
