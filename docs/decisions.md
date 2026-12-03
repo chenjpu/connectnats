@@ -1232,6 +1232,37 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - README「尺寸与内存预算」与 `design.md` §12.3 统一口径：1 MiB 是服务端默认，4 MiB 是库默认，有效接收上限是两者较小值；每流上界 `WithWindow × 有效接收上限`，总量上界 `WithMaxConcurrentCalls × 每流上界`。
 - `TestReadLimitAboveMaxPayloadWarns` 覆盖「超过时告警」与「未超过时不打扰」两条路径。
 
+### 外部评审分诊（2026-12-03）：采纳 6 条，驳回或降级 4 条
+
+**性质**：一次外部评审（基于 `25d0b33` 之前的仓库快照，评审方未能下载 toolchain，未独立复跑任何测试）的分诊记录。评审原文不入库：它与 §19.6 有两套编号，且含内部业务名。下面只留结论与理由，任务落到 `development-plan.md` §19.6 的 V2-P16-M…R。
+
+**采纳**（都是"当前确实缺"的，不是重复项）：
+
+| 任务 | 缺口 | 为什么采纳 |
+|---|---|---|
+| V2-P16-M | 取消的**负向**测试 | 分析已完成（本案 Q3「取消的可信边界」），缺的是用例：伪造 streamID、重放、跨服务、取消风暴。现有 `acl_test.go` 只验证正路径与无权限拒绝 |
+| V2-P16-N | 终止/清理不变量 | 终止原因不被覆盖、cleanup 幂等、metrics 只结束一次，目前靠行为级测试隐含覆盖，没有矩阵与文档 |
+| V2-P16-O | 客户端响应池丢弃观测 | **本轮核对发现的真实缺口**：`server.go:283` 把 `sub.Dropped` 接进 `runPool`，`transport.go:204` 的客户端 `runPool` 完全没读；同一个 nats.go 行为两端不对称 |
+| V2-P16-P | 生产部署规范 | `production-deployment.md` 不存在，ACL/`_INBOX`/`allow_responses` 散在 `design.md` §12 与 `micro-adapter.md` §7 |
+| V2-P16-Q | 一元调用阶段诊断 | 只能靠日志/指标区分「未发送」「已交给连接但无响应」，现在没有；降级为 P2、不改公开错误码。阶段名不得用 `Published`，见下节 |
+| V2-P16-R | 两个本地可测的故障用例 | §5.6 的 8 个场景里 6 个已有测试，剩两个不需要跨机器即可补：双端同时重连、慢消费者并存时的资源边界 |
+
+**驳回或降级**（按评审原文的写法会改错）：
+
+1. **「`design.md` 旧章节说 Transport 没有 Close」是误读。** `design.md:59` 说的是 `ServerStream` 没有 `Close`——connect 的 `ServerStream` 契约只有 `Receive/SendHeaders/Send`，这句是对的；`Transport.Close()` 就在同一份文档 `design.md:310`。按评审去"修"会把正确描述改成错误描述。
+2. **流式状态机拆成 StateMachine / FlowController / MessageIO / Lifecycle 四层：v1 前不做。** 现有实现测试齐全且在收敛期，打 tag 前重构的回归风险大于可维护性收益。只做审计与不变量测试（并入 N），结构调整留到有 profile 与故障证据之后。
+3. **把 Byte Credit 当 v1 的内存缺口：不成立。** `WithStreamMaxBytes` 已经是每流「尚未被应用取走」的 payload 字节上限（`design.md:931`），`design.md:960` 也写明缺的是**按字节的 credit/背压**，不是字节预算。这条仍在 v2（`protocol.md` §13.6 的触发条件），不进 v1.x。
+4. **一元阶段诊断按 P0 处理：降为 P2。** 传输层语义早已裁决（`decisions.md`「一元丢响应裁决」、V2-P16-C）：deadline 内无响应 → `DeadlineExceeded`，连接断 → `Unavailable`，不自动重试；`CodeUnknown` 只出现在 `unary_client.go:172` 的 metrics 出口，调用者看不到。补成日志/指标字段是增强，不是发布阻塞。
+5. **「取消 token 会泄漏到日志」：核对后不成立。** 全仓非测试代码的 `logger` 调用点里没有一处输出 `streamID`；只有 `server_dispatch.go:159` 与 `unary_server.go:615` 在 `validateInbox` **校验失败**时打 `subject`，那已不是一次正常调用的 inbox。不需要为此改代码。
+
+**§5 专项复核（2026-12-03）** 三条更细的结论：
+
+1. **阶段名的上限被评审高估了。** `Send` 走 nats.go 的缓冲写，且不做逐调用 `Flush`（做了吞吐就没了），返回 nil 只代表消息进了本地连接的发送缓冲，服务端是否收到无法得知。所以阶段只能叫 `Sent`/`Queued`，叫 `Published` 等于让指标宣称一件我们不知道的事。已写入 Q 的定义。
+2. **「路由映射能释放」今天不可断言。** `cancelRoutes` 是 `sync.Map` 且注释明写「has no length」（`server.go:94`、`:96`），只能靠 `Shutdown` 不挂住间接推断。N 增加可观测要求（计数或测试钩子）。
+3. **`state_matrix_test.go` 容易被误当作终止矩阵。** 它钉的是 `protocol.md` §12 的**帧接受表**（哪些帧在哪个状态可接受）；六种终止源并发的**终止矩阵**仍不存在。N 的实质工作是让不变量可断言，不是补状态机结构。
+
+**纠正**：评审把「1h soak 未通过」当成唯一发布阻塞并推断长期稳定性有问题。实际是判据噪声（`V2-P16-L`：静止态采样后 3m/8m 都是 29 → 29，`goleak` 通过）。发布说明不得把它写成"曾发生稳定性事故"。
+
 
 
 
