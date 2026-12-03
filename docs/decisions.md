@@ -1317,7 +1317,7 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 **裁决**：帧路径在 `endSent || terminating != nil` 时直接返回；一元路径在 `sent || aborted || peerCanceled || finishing` 时返回，`finish` 在写状态前先用同一个锁置 `finishing`，避免与 `abortWith` 各写一条响应。`abortWith` 只在没有任何一方决定终止原因时发布 `Unavailable`。这不改变 `Shutdown` 对真正在途调用的行为（它们仍收到 `Unavailable`），不改线格式，也不改状态表：`protocol.md` §12.2 本就把 `cancel` 与 `Shutdown` 都归入 `aborted`，先到者拥有终止原因。
 
-**用例**：`shutdown_test.go` 的 `TestShutdownKeepsPeerCanceledOutcome` 在帧与一元两条路径上先模拟对端 cancel，再调用 `Shutdown` 用的同一个 `abortWith`，断言 `StreamEnded` 保持 `Canceled`；旧实现在两个子用例上都稳定失败。
+**用例**：`shutdown_test.go` 的 `TestShutdownKeepsPeerCanceledOutcome` 在帧与一元两条路径上先模拟对端 cancel，再调用 `Shutdown` 用的同一个 `abortWith`，断言 `StreamEnded` 保持 `Canceled`；旧实现在两个子用例上都稳定失败。`termination_priority_test.go` 把同一规则扩成确定性交错矩阵：帧路径覆盖协议错误、deadline 已发 end、keepalive 到期，一元路径覆盖 `abortWith` 先于与晚于 handler 状态；除了 `StreamEnded` 的 code，测试还在响应 inbox 上另订阅一份，断言 end 帧/状态消息恰好 0 或 1 条，从而同时钉住「不改终止原因」与「不补发第二帧」。把旧守卫临时改回去时，`protocol_error`、`keepalive_expired`、`finish_before_abort` 三格稳定失败（一元一格直接收到 `[internal unavailable]` 两条状态），`deadline_end` 与 `abort_before_finish` 两格按预期通过——旧实现本来就在这两处提前返回。
 
 ### 分发串行点登记（2026-12-03）：v1 不分片，先证明瓶颈
 
