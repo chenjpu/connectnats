@@ -532,7 +532,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P16-J | P2 | 本地并发压测证据：10/50/100 并发，四方法等分，每档 100s；记录总/分方法 rps 与 p50/p99，并注明 loopback、单机、非跨机器承诺 | 发布清单 §2 有可比对的数字与口径；不得把单接口与多方法数字横比 | 已完成（7,843,749 次调用 0 错误；数据与观测见 `v1.0-release-checklist.md` §2.1） |
 | V2-P16-K | P1 | 预览期定位：README/`CHANGELOG`/发布清单改为 `v0.9.0` 预览，soak 记为未通过，补 issue 反馈入口；第 3 节发布动作推迟到反馈期后 | 三处文案一致；不打 tag、不建 Release | 已完成（`25d0b33`；soak 行已在 1h 复验后更新为通过） |
 | V2-P16-L | P0 | soak 判据：瞬时 goroutine 数由在飞流支配（每次调用 4–6 个），阈值 8 小于噪声；改为停负载、等在飞调用退完再采样，阈值不放宽 | 静止态两次采样差值 0 或个位数，且与时长无关 | 已完成（`5200b92`；10s 普查 44–66 无趋势；本机 3m 与 8m 均 29 → 29、heap 2 MiB → 2 MiB；1h 已由 run `47007005925` 复验通过，`soak` job 60.8m success） |
-| V2-P16-M | P0 | 取消的负向测试：伪造 streamID、重放、跨服务取消、取消风暴；把 Q3「取消的可信边界」的部署前提写成可断言用例 | 每个负向用例的失败模式有断言；`protocol.md` §13.3 与 `acl_test.go` 一致 | 待办（分析已完成，缺用例） |
+| V2-P16-M | P0 | 取消的负向测试：伪造 streamID、重放、跨服务取消、取消风暴；把 Q3「取消的可信边界」的部署前提写成可断言用例 | 每个负向用例的失败模式有断言；`protocol.md` §13.3 与 `acl_test.go` 一致 | 已完成（`2088b2e`；六类用例见 `cancel_negative_test.go`。补用例时发现并修掉一处真实缺口：`dispatchCancel` 原先不比对 subject 里的 service token，同一 `Service` 挂多个服务时跨服务取消可达；现按调用的注册服务名限定作用域，理由见 `decisions.md`「取消的服务 token 收紧」。`protocol.md` §13.3 与 §14 条目 31 已同步） |
 | V2-P16-N | P1 | 终止与清理不变量：终止原因不被覆盖、cleanup 幂等、metrics 只结束一次、goroutine/路由/池映射释放；新增 `docs/stream-lifecycle.md` | 并发终止矩阵（连接关闭 / deadline / cancel / peer end 同时发生）有测试；`cancelRoutes`（`sync.Map`，`server.go:94`）要可观测——计数或测试钩子，断言 handler 结束与并发终止后归零，否则「路由映射已释放」无法断言 | 待办（`state_matrix_test.go` 钉的是 `protocol.md` §12 帧接受表，不是终止矩阵） |
 | V2-P16-O | P1 | 客户端响应池丢弃观测：`Transport.runPool` 读 `sub.Dropped`，与 `server.go` 的 `nextPoolDrop` 对称；计数变化即作废在飞调用并暴露日志/指标 | 注入丢弃用例；两端行为一致 | 待办（外部评审核对发现：`transport.go:204` 未读丢弃计数） |
 | V2-P16-P | P1 | 生产部署规范 `docs/production-deployment.md`：Account/ACL、subject 前缀隔离、queue group 命名、`_INBOX`、`$SRV`、`max_payload`、`max_subscriptions`、`allow_responses`、重连、deadline 与幂等、滚动升级、日志禁 token、取消边界 | 可执行清单；与 `design.md` §12、`micro-adapter.md` §7 一致 | 待办 |
@@ -545,7 +545,7 @@ go test -run Example ./...        # 文档示例可编译
 
 **建议顺序**：先 A/B 解除发布链路阻塞，再 C/D/E/F 补生产语义，最后 G/H。A 的模块路径与 F 的默认值需要用户裁决；C 的看门狗是否新增 API 也需要裁决。V2-P14-A 已按「备份裁决」取消，不在此表重复。
 
-**2026-12-03 追加**：K/L 已完成（预览定位、soak 判据修复）。M 是发布前唯一的 P0 安全项；N/O/P 在预览期内完成，Q/R/S 是 P2 诊断、故障用例与文档归档；T/U/V 是预览期内的分配与可观测性收尾。M…V 的取舍理由见 `decisions.md`「外部评审分诊（2026-12-03）」与「收包 header 零拷贝」。
+**2026-12-03 追加**：K/L/M 已完成（预览定位、soak 判据修复、取消负向用例）。M 是发布前唯一的 P0 安全项，已完成并顺带收紧跨服务取消的作用域；N/O/P 在预览期内完成，Q/R/S 是 P2 诊断、故障用例与文档归档；T/U/V 是预览期内的分配与可观测性收尾。M…V 的取舍理由见 `decisions.md`「外部评审分诊（2026-12-03）」与「收包 header 零拷贝」。
 
 **与发布清单的关系**：A/B 是 `v1.0-release-checklist.md` §2 解除搁置的前置条件；A 的 proxy 核对对应 §3；C/D/E/F 的结论要回填 §1 的证据列；G 完成前不认为「文档与实现一致」这一项真正通过。
 
