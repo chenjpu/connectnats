@@ -569,7 +569,23 @@ func (s *Service) dispatchUnary(service string, msg *nats.Msg) {
 		// received the same request. Only the owner answers.
 		return
 	}
-	if want, mapErr := subjectForProcedure(s.opts.subjectPrefix, procedure); mapErr != nil || want != msg.Subject {
+	// A registered route was keyed by the subject derived from its own
+	// procedure, so comparing the two strings proves the mapping without
+	// rebuilding the subject on every call. Only a procedure with no route
+	// needs the derivation, so that a header disagreeing with its subject is
+	// still rejected.
+	spec, registered := s.routes[msg.Subject]
+	if registered {
+		if spec.Procedure != procedure {
+			s.rejectUnaryRequest(msg, procedure, errorf(
+				connect.CodeInvalidArgument,
+				"procedure %q does not map to subject %q",
+				procedure,
+				msg.Subject,
+			))
+			return
+		}
+	} else if want, mapErr := subjectForProcedure(s.opts.subjectPrefix, procedure); mapErr != nil || want != msg.Subject {
 		s.rejectUnaryRequest(msg, procedure, errorf(
 			connect.CodeInvalidArgument,
 			"procedure %q does not map to subject %q",
@@ -578,7 +594,6 @@ func (s *Service) dispatchUnary(service string, msg *nats.Msg) {
 		))
 		return
 	}
-	spec, registered := s.routes[msg.Subject]
 	if !registered {
 		// Server.Call runs the unknown handler with its own bidi Spec. The
 		// single-message shape is still unary, so remember that for the
