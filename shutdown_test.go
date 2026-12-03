@@ -17,6 +17,7 @@ package connectnats
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -273,4 +274,141 @@ func TestServerShutdownIdleIgnoresExpiredContext(t *testing.T) {
 	if err := service.Shutdown(ctx); err != nil {
 		t.Fatalf("Shutdown = %v, want nil when nothing is in flight", err)
 	}
+}
+
+// TestShutdownKeepsPeerCanceledOutcome pins that a shutdown does not rewrite
+// the terminal reason of a call the peer already canceled. Service.Shutdown
+// calls abortWith on every call still registered; a canceled call is removed
+// only after its handler returns, so that abort can run with the cancel frame
+// already processed. It must leave Canceled in place instead of publishing an
+// Unavailable status, which would both add a frame after the cancel and make
+// Metrics disagree with the code the handler observed.
+//
+// The handler is held on release after its context ends, so abortWith runs
+// while the call is still registered. Shutdown would make the same call, but
+// its own snapshot is not observable from the test.
+func TestShutdownKeepsPeerCanceledOutcome(t *testing.T) {
+	t.Parallel()
+
+	t.Run("frame", func(t *testing.T) {
+		release := make(chan struct{})
+		started := make(chan struct{})
+		var code atomic.Int32
+		server := connect.NewServer()
+		server.Register(connect.Method{
+			Spec: bidiSpec(),
+			Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+				var req wrapperspb.Int32Value
+				if err := stream.Receive(&req); err != nil {
+					return err
+				}
+				if err := stream.Send(&wrapperspb.Int32Value{Value: req.Value}); err != nil {
+					return err
+				}
+				close(started)
+				<-ctx.Done()
+				<-release
+				return ctx.Err()
+			},
+		})
+		service, transport, _, _ := startServicePoolPair(t, server, WithMetrics(Metrics{
+			StreamEnded: func(info StreamMetrics, err *connect.Error) {
+				if info.Server {
+					code.Store(int32(connect.CodeOf(err)))
+				}
+			},
+		}))
+		stream, err := transport.NewClientStream(context.Background(), bidiSpec())
+		if err != nil {
+			t.Fatalf("NewClientStream: %v", err)
+		}
+		if err := stream.Send(&wrapperspb.Int32Value{Value: 1}); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		var echo wrapperspb.Int32Value
+		if err := stream.Receive(&echo); err != nil {
+			t.Fatalf("Receive: %v", err)
+		}
+		awaitClosed(t, started, "the handler to receive its request")
+
+		service.mu.Lock()
+		if live := len(service.streams); live != 1 {
+			service.mu.Unlock()
+			t.Fatalf("live streams = %d, want 1", live)
+		}
+		var live *serverStream
+		for stream := range service.streams {
+			live = stream
+		}
+		service.mu.Unlock()
+
+		live.peerCanceled()
+		live.abortWith(errorf(connect.CodeUnavailable, "server is shutting down"))
+		close(release)
+
+		eventually(t, 5*time.Second, "the server StreamEnded callback", func() bool {
+			return code.Load() != 0
+		})
+		if got := connect.Code(code.Load()); got != connect.CodeCanceled {
+			t.Fatalf("server StreamEnded code = %v, want canceled", got)
+		}
+		if err := transport.Close(); err != nil {
+			t.Fatalf("Transport.Close: %v", err)
+		}
+	})
+
+	t.Run("unary", func(t *testing.T) {
+		release := make(chan struct{})
+		started := make(chan struct{})
+		var code atomic.Int32
+		server := connect.NewServer()
+		server.Register(shutdownMethod(testPingProcedure, started, func(ctx context.Context) error {
+			<-ctx.Done()
+			<-release
+			return ctx.Err()
+		}))
+		service, transport, _, _ := startServicePoolPair(t, server, WithMetrics(Metrics{
+			StreamEnded: func(info StreamMetrics, err *connect.Error) {
+				if info.Server {
+					code.Store(int32(connect.CodeOf(err)))
+				}
+			},
+		}))
+		client := connect.NewClient(transport)
+		results := make(chan error, 1)
+		go func() {
+			var out wrapperspb.StringValue
+			results <- client.CallUnary(
+				context.Background(),
+				testSpec(),
+				&wrapperspb.StringValue{Value: "hi"},
+				&out,
+			)
+		}()
+		awaitClosed(t, started, "the handler to receive its request")
+
+		calls := service.snapshotUnaryCalls()
+		if len(calls) != 1 {
+			t.Fatalf("live unary calls = %d, want 1", len(calls))
+		}
+		calls[0].cancelFromPeer()
+		calls[0].abortWith(errorf(connect.CodeUnavailable, "server is shutting down"))
+		close(release)
+
+		eventually(t, 5*time.Second, "the server StreamEnded callback", func() bool {
+			return code.Load() != 0
+		})
+		if got := connect.Code(code.Load()); got != connect.CodeCanceled {
+			t.Fatalf("server StreamEnded code = %v, want canceled", got)
+		}
+		if err := transport.Close(); err != nil {
+			t.Fatalf("Transport.Close: %v", err)
+		}
+		select {
+		case err := <-results:
+			natstest.RequireCode(t, err, connect.CodeCanceled)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the call did not end after Transport.Close")
+		}
+	})
 }

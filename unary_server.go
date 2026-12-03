@@ -110,6 +110,9 @@ type serverUnaryCall struct {
 	sent         bool
 	aborted      bool
 	peerCanceled bool
+	// finishing is set by finish before it writes the handler's status, so a
+	// concurrent Shutdown cannot publish a second, different status.
+	finishing    bool
 	err          error
 	publishedErr *connect.Error
 
@@ -276,14 +279,16 @@ func (c *serverUnaryCall) callServer() (err error) {
 // finish publishes a status response when the handler failed before sending its
 // own message. A handler that already sent is not second-guessed.
 func (c *serverUnaryCall) finish(handlerErr error) {
+	// Claim termination before publishing. abortWith checks the same flag under
+	// this lock, so Shutdown cannot write a second status while this response is
+	// on its way.
 	c.mu.Lock()
-	alreadySent := c.sent
-	aborted := c.aborted
-	peerCanceled := c.peerCanceled
-	c.mu.Unlock()
-	if alreadySent || aborted || peerCanceled {
+	if c.sent || c.aborted || c.peerCanceled || c.finishing {
+		c.mu.Unlock()
 		return
 	}
+	c.finishing = true
+	c.mu.Unlock()
 	final := scrubHandlerError(handlerErr)
 	if final == nil {
 		// A unary handler must send exactly one message. The frame path reports
@@ -438,10 +443,12 @@ func (c *serverUnaryCall) cancelFromPeer() {
 
 // abortWith terminates the call from the server side, as Shutdown does: the
 // client receives the status as its single response, the handler's context is
-// canceled, and a later Send reports io.EOF instead of publishing.
+// canceled, and a later Send reports io.EOF instead of publishing. A call the
+// peer already canceled keeps Canceled as its outcome; writing Unavailable
+// after a cancel would report a different code than the handler observed.
 func (c *serverUnaryCall) abortWith(err *connect.Error) {
 	c.mu.Lock()
-	if c.sent || c.aborted {
+	if c.sent || c.aborted || c.peerCanceled || c.finishing {
 		c.mu.Unlock()
 		return
 	}

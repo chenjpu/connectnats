@@ -1311,6 +1311,14 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 **未改**：`connection_close` 下一元 handler 只能等 deadline/`Shutdown`。这不是遗漏，而是单消息一元去掉每调用请求通道后的直接后果（§13.3 的扇出取舍）；给它补通道等于退回帧式一元。矩阵把这条写成显式缺口，`docs/stream-lifecycle.md` §4 记录。
 
+### 关停不覆盖已终止原因（2026-12-03）：实现补齐先到先得
+
+**问题**：`stream-lifecycle.md` 已写明服务端终止原因先到先得，`aborted`/`endSent` 之后重复的 end、cancel、deadline 只保留第一次。但 `serverStream.abortWith` 只检查 `endSent`：对端 cancel 已把 `terminating` 设为 `context.Canceled`、`finalize` 尚未运行时，`Service.Shutdown` 仍会补发一条 `Unavailable` 的 end，`outcome` 取 `endErr`，于是 handler 看到 `Canceled`、`Metrics.StreamEnded` 却是 `Unavailable`。一元形态同理：`abortWith` 只检查 `sent`/`aborted`，不看 `peerCanceled`，会再写一条 `Unavailable` 状态。CI 的 `TestTerminationMatrix/bidi/transport_close` 偶发命中这个窗口。
+
+**裁决**：帧路径在 `endSent || terminating != nil` 时直接返回；一元路径在 `sent || aborted || peerCanceled || finishing` 时返回，`finish` 在写状态前先用同一个锁置 `finishing`，避免与 `abortWith` 各写一条响应。`abortWith` 只在没有任何一方决定终止原因时发布 `Unavailable`。这不改变 `Shutdown` 对真正在途调用的行为（它们仍收到 `Unavailable`），不改线格式，也不改状态表：`protocol.md` §12.2 本就把 `cancel` 与 `Shutdown` 都归入 `aborted`，先到者拥有终止原因。
+
+**用例**：`shutdown_test.go` 的 `TestShutdownKeepsPeerCanceledOutcome` 在帧与一元两条路径上先模拟对端 cancel，再调用 `Shutdown` 用的同一个 `abortWith`，断言 `StreamEnded` 保持 `Canceled`；旧实现在两个子用例上都稳定失败。
+
 ### 分发串行点登记（2026-12-03）：v1 不分片，先证明瓶颈
 
 **问题**：nats micro 的单个 endpoint 在订阅回调里同步跑 handler，一条 endpoint 订阅同一时刻只处理一个请求，要并发只能多注册。本库不是这个模型：每服务一条通配订阅，回调只解析/校验，handler 在每调用 goroutine 上跑。但分发仍有三个单点：每服务回调（open 与一元请求串行解析）、每实例请求池 demux（`runPool` 单 goroutine）、每 `Transport` 响应池 demux。它们决定单实例的分发上限，而不是 handler 的并发度。

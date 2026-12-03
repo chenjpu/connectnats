@@ -777,16 +777,20 @@ func (s *serverStream) peerCanceled() {
 
 // abortWith ends an in-flight call from the server side, as Shutdown does. The
 // handler context is canceled and a Send from the handler reports io.EOF.
+//
+// A stream that already chose a terminal reason keeps it: a peer cancel, a
+// deadline, keepalive expiry, a protocol error, or an earlier abort owns the
+// outcome and, for an abort, has already published (or deliberately withheld)
+// the end frame. Publishing Unavailable here would both add a frame after a
+// cancel and overwrite the code the caller sees in Metrics.
 func (s *serverStream) abortWith(err *connect.Error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.endSent {
+	if s.endSent || s.terminating != nil {
 		return
 	}
+	s.terminating = err
 	_ = s.publishEndLocked(err, nil)
-	if s.terminating == nil {
-		s.terminating = err
-	}
 	s.cancel()
 	s.cond.Broadcast()
 }
