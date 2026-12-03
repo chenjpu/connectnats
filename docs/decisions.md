@@ -1115,7 +1115,7 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
   - 统计复用 `Metrics.StreamEnded`，没有第二套计数器，也没有高基数标签；每条流只在 `StreamEnded` 上按 procedure 累加一次。
   - 订阅足迹增量固定为每 `Service` +1（`2S+1 → 2S+2`），与并发无关，已由 `TestMicro*` 与 `Service.SubscriptionCount()` 验收；`Shutdown` 归零。
   - 四项冻结口径（发布全部 `Mount` 服务、一条流 = 一次请求、`subscribe: $SRV.>` 加应答发布权限、`Version` 必填、`Internal` 计入错误）在实现前已经定死，没有把待定项带进 1.0.0。
-- **因此**：`CHANGELOG.md` 的 `[1.0.0] / 新增` 与 README 明确记录 micro 能力，并写清默认关闭、`subscribe: $SRV.>` 前提与 `Version` 必填；发布清单 §1 增加对应证据行。若 1.0.0 之后要扩展口径（例如 client-stream / bidi 的独立计数语义、按服务开关发布），按 v2.x 兼容规则处理，不在 1.0.x 内改。
+- **因此**：`CHANGELOG.md` 的 `[0.9.0] / 新增`（预览期标题，1.0.0 时改名）与 README 明确记录 micro 能力，并写清默认关闭、`subscribe: $SRV.>` 前提与 `Version` 必填；发布清单 §1 增加对应证据行。若 1.0.0 之后要扩展口径（例如 client-stream / bidi 的独立计数语义、按服务开关发布），按 v2.x 兼容规则处理，不在 1.0.x 内改。
 - **发布名推导（2026-12-02 裁决）**：`$SRV` 发布名默认取 service token（proto 的 package + service）并把 `.` 换成 `-`，`/acme.files.v1.FileService/Put` 发布为 `acme-files-v1-FileService`；`MicroServiceInfo.Name` 可覆写，用于缩短或消歧。初版要求发布名本身是单 token，但生成代码的 service token 恒含 `.`，等于适配器对标准 protobuf 服务不可用——实测 `Mount` 直接返回 `InvalidArgument`，属于「发布了但用不了」。推导后仍强制单 token 与 Mount 内唯一：两个 token 归一化到同一个发布名（`a.b.Svc` 与 `a-b.Svc`）时 `Mount` 返回 `InvalidArgument`，因为 `$SRV.PING.<name>` 只能有一个应答，否则监控会把两个实现当成同一服务的两条记录。这是放宽输入校验，不改线协议、不改默认值；`TestMicroDerivesDashedServiceName`、`TestMicroRejectsDuplicatePublishedName`、`TestMicroRenamesService` 覆盖。
 
 ### Q4 补充（2026-12-02）：版本号收回为唯一的 1，1.0.0 冻结

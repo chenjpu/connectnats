@@ -488,7 +488,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P13-B | `WithMicroDiscovery` / `MicroConfig` / `MicroServiceInfo`、`$SRV.>` 单订阅、PING/INFO 应答、发布名与 version 校验（发布名规则后由 V2-P16-I 修正）、Mount 回滚（`07ad26c`） | 已完成 |
 | V2-P13-C | STATS 应答、按 procedure 的内部计数器、与用户 `Metrics` 组合（不重复回调）（`66f7955`） | 已完成 |
 | V2-P13-D | 端到端测试（`micro_test.go`）、README 与 doc comment、`CHANGELOG` 条目与发布清单证据（本节） | 已完成 |
-| V2-P13-E | 追加裁决：micro 计入 1.0.0——`CHANGELOG` 条目移入 `[1.0.0] / 新增`、README 与 `micro-adapter.md` 状态、`decisions.md` Q8 追加裁决、发布清单证据行（本节） | 已完成 |
+| V2-P13-E | 追加裁决：micro 计入 1.0.0——`CHANGELOG` 条目移入 `[0.9.0] / 新增`（预览期标题，1.0.0 时改名）、README 与 `micro-adapter.md` 状态、`decisions.md` Q8 追加裁决、发布清单证据行（本节） | 已完成 |
 
 ### 19.4 复盘跟进（V2-P14，2026-12-02）
 
