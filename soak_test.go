@@ -43,10 +43,11 @@ const soakDurationEnv = "CONNECTNATS_SOAK_DURATION"
 // transports alongside them. Workers stop issuing calls one call-timeout before
 // the soak ends, so the soak's own deadline never aborts a call and every error
 // is treated as a transport or protocol fault; a call that silently hangs for
-// its per-call budget fails the run. Late in the run it compares live heap and
-// goroutine counts against a warmup sample, so a leak that scales with the call
-// count fails instead of only showing up in the log. Goroutine leaks are also
-// caught by TestMain's goleak check.
+// its per-call budget fails the run. Late in the run it stops the workload,
+// waits for the calls in flight to retire, and compares live heap and goroutine
+// counts against a warmup sample taken the same way, so a leak that scales with
+// the call count fails instead of only showing up in the log. Goroutine leaks
+// are also caught by TestMain's goleak check.
 func TestSoak(t *testing.T) {
 	raw := strings.TrimSpace(os.Getenv(soakDurationEnv))
 	if raw == "" {
@@ -160,6 +161,14 @@ func TestSoak(t *testing.T) {
 		}
 	}
 
+	// gate quiesces the workload for a sample. A worker holds the read side for
+	// one call; the sampler takes the write side, which waits for the calls in
+	// flight to finish and holds off new ones. Without it the two readings differ
+	// by however many streams happened to be open at that instant -- four to six
+	// goroutines per call, up to a dozen with eight workers -- which is noise, not
+	// growth.
+	var gate sync.RWMutex
+
 	const workers = 8
 	var wg sync.WaitGroup
 	for worker := 0; worker < workers; worker++ {
@@ -167,9 +176,11 @@ func TestSoak(t *testing.T) {
 		go func(worker int) {
 			defer wg.Done()
 			for i := 0; issueCtx.Err() == nil; i++ {
+				gate.RLock()
 				callCtx, cancelCall := context.WithTimeout(ctx, callTimeout)
 				err := soakCall(callCtx, client, i)
 				cancelCall()
+				gate.RUnlock()
 				if err != nil {
 					// Calls are no longer issued near the end, so any error is a
 					// transport or protocol fault rather than an orderly stop.
@@ -194,26 +205,34 @@ func TestSoak(t *testing.T) {
 				return
 			case <-ticker.C:
 			}
-			churn, err := NewTransport(conn)
+			// The churn cycle sits inside the gate too: the sample must not land
+			// between NewTransport and Close of a second transport.
+			err := func() error {
+				gate.RLock()
+				defer gate.RUnlock()
+				churn, err := NewTransport(conn)
+				if err != nil {
+					return fmt.Errorf("churn NewTransport: %w", err)
+				}
+				callCtx, churnCancel := context.WithTimeout(ctx, callTimeout)
+				var res wrapperspb.StringValue
+				err = connect.NewClient(churn).CallUnary(
+					callCtx,
+					testSpec(),
+					&wrapperspb.StringValue{Value: "churn"},
+					&res,
+				)
+				churnCancel()
+				if closeErr := churn.Close(); closeErr != nil {
+					return fmt.Errorf("churn Close: %w", closeErr)
+				}
+				if err != nil {
+					return fmt.Errorf("churn call: %w", err)
+				}
+				return nil
+			}()
 			if err != nil {
-				record(fmt.Errorf("churn NewTransport: %w", err))
-				return
-			}
-			callCtx, churnCancel := context.WithTimeout(ctx, callTimeout)
-			var res wrapperspb.StringValue
-			err = connect.NewClient(churn).CallUnary(
-				callCtx,
-				testSpec(),
-				&wrapperspb.StringValue{Value: "churn"},
-				&res,
-			)
-			churnCancel()
-			if closeErr := churn.Close(); closeErr != nil {
-				record(fmt.Errorf("churn Close: %w", closeErr))
-				return
-			}
-			if err != nil {
-				record(fmt.Errorf("churn call: %w", err))
+				record(err)
 				return
 			}
 			ok.Add(1)
@@ -221,7 +240,15 @@ func TestSoak(t *testing.T) {
 	}()
 
 	// Sample live resources while the soak is running: a leak that grows with
-	// the call count must fail here, not only after the process exits.
+	// the call count must fail here, not only after the process exits. Both
+	// readings are taken with the workload stopped and the previous calls
+	// retired, so they differ only by what the transport actually retains.
+	sample := func() soakSample {
+		gate.Lock()
+		defer gate.Unlock()
+		waitQuiet(2 * time.Second)
+		return sampleSoakResources()
+	}
 	samples := make(chan soakSample, 2)
 	wg.Add(1)
 	go func() {
@@ -229,18 +256,18 @@ func TestSoak(t *testing.T) {
 		if !waitUntil(ctx, start.Add(warmup)) {
 			return
 		}
-		samples <- sampleSoakResources()
+		samples <- sample()
 		if !waitUntil(ctx, steadyAt) {
 			return
 		}
-		samples <- sampleSoakResources()
+		samples <- sample()
 	}()
 
 	wg.Wait()
 	close(samples)
 	var measured []soakSample
-	for sample := range samples {
-		measured = append(measured, sample)
+	for reading := range samples {
+		measured = append(measured, reading)
 	}
 
 	if firstErr != nil {
@@ -292,6 +319,22 @@ func sampleSoakResources() soakSample {
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	return soakSample{goroutines: runtime.NumGoroutine(), heapBytes: mem.HeapAlloc}
+}
+
+// waitQuiet waits for the goroutine count to stop moving, or for budget to run
+// out. The caller has already stopped new calls; this gives the last ones, and
+// the goroutines they started, time to retire.
+func waitQuiet(budget time.Duration) {
+	deadline := time.Now().Add(budget)
+	last := runtime.NumGoroutine()
+	for time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+		current := runtime.NumGoroutine()
+		if current == last {
+			return
+		}
+		last = current
+	}
 }
 
 // waitUntil sleeps until deadline and reports whether it got there before the
