@@ -733,6 +733,37 @@ handler 返回 → 发 `end` → 从实例池移除该调用的路由。客户�
 - 一元 RPC 被 inbox 屏障（Q5a）主导，窗口差异落在噪声内；但 `WithWindow(0)` 会把订阅 channel 扩到 `readBuffer`（默认 1024），每次调用多约 18KB 内存，因此不适合高并发的一元场景。
 - 默认 16 是通用折中：内存有界、往返可接受。批量流式（生成大量响应）可提到 64；只有在可信内网、消费端确定跟得上时才用 0，否则溢出会按慢消费者判 `DataLoss`。
 
+### 8.6 分发路径的串行点（已知限制）
+
+四种流型的 handler 都运行在每调用 goroutine 上，`Send` 也直接 publish，所以“同一个方法被串行执行”不是本库的模型。真正的串行点在消息交给 handler 之前，共有三处：
+
+| 串行点 | 实现 | 覆盖的消息 |
+|---|---|---|
+| 每服务订阅回调 | `Mount` 每服务一条 `QueueSubscribe`（`server.go:192-206`）；nats.go 为每条异步订阅起一个 `waitForMsgs` goroutine 串行调用回调 | 所有 open 帧与单消息一元请求，每流/每调用一条 |
+| 每实例请求池 demux | `Service.runPool` 单 goroutine 读 `poolFrames`，按 route token 查 `poolRoutes` 后投递（`server.go:300-343`） | 客户端→服务端的流式数据帧 |
+| 每 Transport 响应池 demux | `Transport.runPool` 与 `dispatch`（`transport.go:236-279`） | 服务端→客户端的所有响应帧 |
+
+- 订阅回调只做 header 解析、版本/codec/压缩/subject 校验与查表，随后 `go stream.run()` / `go call.run()`；handler 的耗时不占住订阅。流式的 open 只经过一次服务订阅，之后的数据帧不再走它。
+- 两个池的 channel 容量是 `max(readBuffer, minPoolQueue)`。demux 跟不上时 nats.go 按慢消费者丢弃，随后由 `Dropped()` 判 `DataLoss`，不会静默积压。
+- 一元响应和流式的 `Send` 都直接 publish，不经过池；它们共享的只有 nats.go 的连接写锁与同一条 TCP 连接。nats.go 的 `readLoop` 也是每连接一个，属于上游，不在本库的优化范围（除非改用多连接）。
+
+现状（本机 loopback、进程内 broker，只用于回归对比）：24 并发一元约 7–8µs/op；已开流 bidi 单次往返约 85µs，两端各经过一次 demux。稳态 CPU profile 的样本主要落在调度等待与 NATS 收发解析，`runPool` 未进入显著项。这个量级下三个串行点都不是瓶颈；**单 goroutine 的饱和点尚未测得**，因此只登记方向，不把它记成已发生的问题。
+
+触发条件（满足任一再评估分片，裁决见 `decisions.md`「分发串行点登记」）：
+
+- 增加并发流后 QPS 不随空闲核增长，且 CPU profile 里 `runPool` 或服务订阅回调成为显著项；
+- 池出现 `Dropped() > 0`（以 `DataLoss` 暴露），同时 handler 与 broker 都不忙；
+- p99 随流数上升，但单流 RTT 不变（排队在 demux，不在网络）。
+
+候选方向，按改动面排序：
+
+1. 只调 `WithReadBuffer` 吸收突发。不改变单 goroutine 上限，先排除配置问题。
+2. 按 stream token 前缀把池拆成 N 条订阅，例如 `<prefix>.<token>.<shard>*.req`。NATS 支持 token 内的前缀通配；同一流的 token 固定落一个分片，流内顺序不变。服务端 route token 与客户端 streamID 都由本库生成，分片键可控。代价是每实例订阅数 ×N，与 `max_subscriptions` 预算冲突，必须一起算。
+3. 服务订阅按 procedure 哈希拆成 N 条。只有 open/一元请求量证明它才是瓶颈时才做；它把“每服务 1 条”变成“每服务 N 条”。
+4. 退回每流订阅（Q5a/Q5b 之前）。订阅足迹随并发增长，已被否决，除非方向 2 不可行。
+
+做任何分片前必须先有能测到饱和的基准（多流并发 + CPU profile），并保持：同流内顺序、取消路由、`Dropped`→`DataLoss` 语义、订阅数预算；`-race` 全绿。
+
 ---
 
 ## 9. 错误处理
@@ -1072,6 +1103,7 @@ func WithMetrics(Metrics) Option
 | core NATS at-most-once | 故障时丢消息 | 序号检测 + `DataLoss`；文档明示；JetStream 扩展 |
 | 无端到端流控（若实现错误） | 慢消费者丢消息/内存膨胀 | credit + channel 容量 + `Dropped()` 检测 |
 | per-stream 订阅成本 | 池化前每个调用多一次 SUB/UNSUB 与一次 flush 屏障（本机 ~31µs，跨 route 时为 1 RTT） | 已由 Q5a（客户端响应池）与 Q5b（服务端请求池）消除，订阅足迹与并发无关（ADR-028 / ADR-029） |
+| 分发路径单 goroutine | 单实例吞吐上限由每服务回调与每实例池 demux 决定；handler 本身不串行 | 已登记 §8.6；按实测触发分片，v1 不预做 |
 | `allow_responses` 默认只允许 1 条响应 | 流式部署失败 | 文档 + 启动时检测/告警（可选） |
 | `ServerStream` 没有 `CloseSend` | 某些 bidi 业务无法表达“先停止发送、继续接收” | 文档说明；消息层表达或拆流 |
 | 重连导致流中断 | 长连接 bidi 不可用 | 明确 v1 不支持续传；应用重开流 |

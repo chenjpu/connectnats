@@ -1311,6 +1311,16 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 **未改**：`connection_close` 下一元 handler 只能等 deadline/`Shutdown`。这不是遗漏，而是单消息一元去掉每调用请求通道后的直接后果（§13.3 的扇出取舍）；给它补通道等于退回帧式一元。矩阵把这条写成显式缺口，`docs/stream-lifecycle.md` §4 记录。
 
+### 分发串行点登记（2026-12-03）：v1 不分片，先证明瓶颈
+
+**问题**：nats micro 的单个 endpoint 在订阅回调里同步跑 handler，一条 endpoint 订阅同一时刻只处理一个请求，要并发只能多注册。本库不是这个模型：每服务一条通配订阅，回调只解析/校验，handler 在每调用 goroutine 上跑。但分发仍有三个单点：每服务回调（open 与一元请求串行解析）、每实例请求池 demux（`runPool` 单 goroutine）、每 `Transport` 响应池 demux。它们决定单实例的分发上限，而不是 handler 的并发度。
+
+**裁决**：v1 保持现状，只登记。依据是本机 loopback 的现有数字：24 并发一元约 7–8µs/op、已开流 bidi 单次往返约 85µs，延迟仍由两次 NATS 跳转主导；稳态 profile 的样本主要落在调度等待与 NATS 收发，`runPool` 未进入显著项。单 goroutine 的饱和点尚未测得，先分片等于用未量化的收益换订阅数 ×N 的确定成本，而订阅上限刚由 `max_subscriptions=64` 的跨节点验收写成生产约束。触发条件、候选方案与验收要求写在 `design.md` §8.6 与 `development-plan.md` §19.7。
+
+**队列组命名不受影响**：队列组不进 PUB/MSG，只在 SUB 时发送一次、每个订阅各存一份；名称长度不构成每消息开销。取消广播与 `$SRV` 控制订阅本来就不用队列组，分片也不能改变这两条路径的“每副本都看到”语义。
+
+**未做**：每流订阅（Q5a/Q5b 已否决）；把 handler 放回回调（会把串行点从解析扩大到 handler）；在未测到饱和前引入任何分片开关（会让订阅数预算与默认值同时变复杂）。
+
 
 
 
