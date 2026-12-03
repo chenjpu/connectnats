@@ -34,6 +34,7 @@ connect-go v2 已经把 handler 与传输分离：
 - **双向 credit 窗口**：端到端背压；窗口被违反时由 NATS 的慢消费者检测兜底并暴露为 `DataLoss`。
 - **两种形态、四种流型**：一元走单消息，服务端流/客户端流/双向流走帧；bidi 自 v0.2 起不再标记 experimental。
 - **诚实的语义**：core NATS 是 at-most-once，序号缺口会映射为 `DataLoss`，不做静默重试。
+- **拦截器就是观测点**：库不引入 OpenTelemetry 依赖，追踪与指标由 `otelconnect` 挂在 `connect.NewClient` / `connect.NewServer` 上，`CallInfo` 已带好 `traceparent` 的往返通道与 `ServerInfo`/`ClientInfo`。接线方式与三个默认行为见 [`docs/observability.md`](docs/observability.md)。
 
 完整设计见 [docs/design.md](docs/design.md)，线协议规范见 [docs/protocol.md](docs/protocol.md)。
 
@@ -287,6 +288,7 @@ CI 另外跑 `go test -race -count=1 -timeout=20m ./...`。`-race` 需要 cgo：
 | [docs/v0.2-gap-analysis.md](docs/v0.2-gap-analysis.md) | v0.2 差异分析、协议状态表与 P0 实施计划 |
 | [docs/v1.0-release-checklist.md](docs/v1.0-release-checklist.md) | 发布门禁清单（当前处于预览期，未打 tag） |
 | [docs/micro-adapter.md](docs/micro-adapter.md) | `$SRV` 发现适配器（1.0.0，opt-in，默认关闭）的设计与取舍 |
+| [docs/observability.md](docs/observability.md) | 用 `otelconnect` 接入 OpenTelemetry：接线、默认行为、NATS 专有属性与开销 |
 | [docs/dev-environment.md](docs/dev-environment.md) | 本机工具链、提交前门禁、Windows 坑与 WSL `-race` 路径 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更与 `v0.9.0` 预览说明 |
 

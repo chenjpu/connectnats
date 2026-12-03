@@ -540,6 +540,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P16-R | P2 | 两个本地可测的故障用例（不需要跨机器）：Client 与 Server 同时重连（现只有单侧：`TestCallsResumeAfterNATSRestart`）；慢消费者持续存在时另一个 Stream 的资源边界是否不受影响（现 `TestSendStallTimeout*` 只测单流） | 两个用例各有失败模式断言；跨机器的分区 / route 切换 / leaf / RTT 仍归 P16-H | 待办（其余 6 个故障场景已由 `fault_test.go`、`reconnect_test.go`、`shutdown_test.go`、`transport_close_test.go`、`stall_test.go` 覆盖） |
 | V2-P16-S | P2 | 评审类文档不入库：把 `docs/v0.2-rfc-phase1-review.md` 移到仓库外归档（`_archive/v0.2-rfc-inputs`），`decisions.md` 里按行号 supersede 的引用改为描述性表述 | 仓库内不再有评审原文；不留死链；`docs/v0.2-gap-analysis.md` 因仍被当作当前证据引用而留在原地 | 已完成（2026-12-03；归档说明见仓库外 `README.md`） |
 | V2-P16-T | P2 | 收包 header 零拷贝：`canonicalizeHeaders` 在键已全部规范时直接返回入参（nats.go 每条消息新建 Header 且不复用、不改写），不再为每帧/每调用复制一份只读 map | 键非规范或非规范重名仍走原路径并报 `Internal`；`TestCanonicalizeHeadersAliasesCanonicalInput`；`BenchmarkParseFrame` 448→48 B/op、3→1 allocs | 已完成（2026-12-03；`Unary` −18% 字节、`BidiPingPong` −23%，数字与理由见 `decisions.md`「收包 header 零拷贝」） |
+| V2-P16-U | P2 | OpenTelemetry 接入：`docs/observability.md` 写接线与三个默认行为（`WithTrustRemote` 否则只 link、客户端流 client span 等 ctx 取消、`rpc.system.name` 非枚举值 + 不伪造 peer address）；`example/otel` 可直接运行并打印 span；用 `TransportInfo` 补 `nats.subject`/`queue_group`/`stream_id` | 四种流型都能出 span/指标；示例测试钉住「信任 → 同一 trace + 父子」与「默认 → 独立 trace + 1 个 link」；库本身仍不依赖 OTel | 已完成（2026-12-03；`otelconnect` v0.12.0，开销 93.4→97.3 µs/op） |
 
 **建议顺序**：先 A/B 解除发布链路阻塞，再 C/D/E/F 补生产语义，最后 G/H。A 的模块路径与 F 的默认值需要用户裁决；C 的看门狗是否新增 API 也需要裁决。V2-P14-A 已按「备份裁决」取消，不在此表重复。
 

@@ -21,7 +21,9 @@ example/
 ├── ping/v1/pingv1connect/            # protoc-gen-connect-go 生成（已提交）
 ├── server/main.go                    # Mount + 四种 handler + 优雅退出
 ├── server/main_test.go               # 进程内 NATS，四种 RPC 全跑真实线协议
-└── client/main.go                    # NewTransport + 四种调用
+├── client/main.go                    # NewTransport + 四种调用
+├── otel/main.go                      # otelconnect 接线，打印 span
+└── otel/main_test.go                 # 钉住「信任远端连成一条 trace」与「默认 link」
 ```
 
 ## 前置条件
@@ -114,8 +116,23 @@ go test ./example/...
 
 `server/main_test.go` 用 `internal/natstest` 起一个进程内 NATS，把示例的 handler 与客户端直接对跑，四种 RPC 都走真实的 subject、握手与流控，不需要外部进程或网络。
 
+## OpenTelemetry
+
+`otel/` 把同一份 `PingService` 接上 [`otelconnect`](https://github.com/connectrpc/otelconnect)，跑一次一元与一次服务端流，把结束的 span 打印到 stdout：
+
+```bash
+go run ./example/otel
+```
+
+```text
+10:22:41.317 client connectnats.example.ping.v1.PingService/Ping trace=… span=… parent=-
+10:22:41.318 server connectnats.example.ping.v1.PingService/Ping trace=… span=… parent=…
+```
+
+服务端加了 `WithTrustRemote()`，所以两端共享同一条 trace、server span 的 parent 是 client span；服务端 span 还带 `nats.subject`、`nats.queue_group`、`nats.stream_id`（来自 `ServerInfo`，由排在 `otelconnect` 之后的拦截器补上）。`otel/main_test.go` 同时钉住反面：不传 `WithTrustRemote()` 时 v2 默认会另起一条 trace、只留一个 link 回调用方。接线细节、客户端流 span 的上游限制与开销数字见 [`docs/observability.md`](../docs/observability.md)。
+
 ## 与 connect-go 示例的差异
 
-- **同一个 Go module**：connect-go 的示例是独立 module（`internal/example/go.mod` + `replace`）。这里放在主 module 内，好处是 `go build ./...`、`go vet ./...`、`go test ./...` 与 CI 会持续编译并执行示例，不会随 API 变化悄悄腐烂；代价是示例依赖（protobuf 生成的代码）计入主 module 的构建图，而它本来也已是直接依赖。
+- **同一个 Go module**：connect-go 的示例是独立 module（`internal/example/go.mod` + `replace`）。这里放在主 module 内，好处是 `go build ./...`、`go vet ./...`、`go test ./...` 与 CI 会持续编译并执行示例，不会随 API 变化悄悄腐烂；代价是示例依赖（protobuf 生成的代码、`otelconnect` 与 OTel SDK）计入主 module 的构建图。库本身不 import 它们，`go mod tidy` 在你自己的项目里会按需裁掉。
 - **服务定义在示例内**：connect-go 复用 `internal/gen` 里的测试服务；这里把 `.proto` 放在 `example/ping/v1`，便于读者看到「从 proto 到可运行命令」的完整链路。
 - **NATS 代替 HTTP**：客户端用 `connectnats.NewTransport(conn)`，服务端用 `connectnats.Mount(conn, server, ...)`；拦截器、生成代码与 `connect.Client`/`connect.Server` 的用法与 HTTP 完全一致。
