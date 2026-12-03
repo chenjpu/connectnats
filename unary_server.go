@@ -178,7 +178,11 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 		cancel:         cancel,
 		startedAt:      time.Now(),
 		request: &streamMessage{
-			raw:        append([]byte(nil), msg.Data...),
+			// nats.go gives every delivery its own Msg and a private copy of the
+			// payload, and documents that both may be retained after the callback
+			// returns, so the request can be decoded straight out of the message.
+			// Copying it here made a second full copy of every request body.
+			raw:        msg.Data,
 			compressed: singleHeaderValue(header, headerCompressed) == "1",
 		},
 	}
