@@ -771,7 +771,7 @@ server: ← end
 2. 若坚持「取消必须是帧」的命名，唯一自洽的形态是请求里携带 `Connect-Cancel-Subject`、由服务端按调用订阅；那是 ADR-028/029 明确排除的每调用订阅，订阅数随并发增长，不采纳。
 3. 若未来出现第二条控制消息且写者不同（服务端 → 客户端 ack、drain、真正的 credit 控制），再评估是否为控制指令单独设一个 subject 根；触发条件与 `$` 前缀的实测结论见 `decisions.md` Q3。
 
-**取消不绑定调用者身份**：`streamID` 来自请求的 `Reply`，同一账号内能看到该请求的客户端都能拼出 `<prefix>.<service>._cancel.<streamID>`；服务端也不校验取消 subject 里的服务 token，同一连接挂载多个服务时跨服务取消可达。能取消的前提是「能看到请求 + 能写 `_cancel.>`」，不需要猜 token，也不需要知道哪个副本持有调用。因此这一层的边界只能由 NATS 账号与 ACL 提供；当前部署是一个应用一个账号、调用方 subscribe 只到自己的 inbox，`Reply` 对其他调用方不可见，这条路径不可达，残余风险是同应用内被攻陷的客户端。取消在响应发出后失效，暴露窗口等于调用持续时间。对端取消不回响应（正常取消时调用者本地已经结束），所以被冒名取消的一方看到的是：服务端 handler 被中止、指标记为 `Canceled`，自己却仍在等，直到自己的 deadline。细节、实测与一个未实现的将来选项见 `decisions.md`「Q3 补充：取消的可信边界」。
+**取消不绑定调用者身份**：`streamID` 来自请求的 `Reply`，同一账号内能看到该请求的客户端都能拼出 `<prefix>.<service>._cancel.<streamID>`。服务端把 subject 里的 service token 与调用的注册服务名比对，相等才生效，因此写进另一个服务子树的取消不会误伤该调用（`TestCancelOtherServiceDoesNotCancelCall`）；但 service token 不是凭据——它可以从任何方法 subject 推出，前缀范围可写的发布者照样能伪造。能取消的前提是「能看到请求 + 能写目标服务的 `_cancel.>`」，不需要猜 token，也不需要知道哪个副本持有调用。因此这一层的边界只能由 NATS 账号与 ACL 提供；当前部署是一个应用一个账号、调用方 subscribe 只到自己的 inbox，`Reply` 对其他调用方不可见，这条路径不可达，残余风险是同应用内被攻陷的客户端。取消在响应发出后失效，暴露窗口等于调用持续时间。对端取消不回响应（正常取消时调用者本地已经结束），所以被冒名取消的一方看到的是：服务端 handler 被中止、指标记为 `Canceled`，自己却仍在等，直到自己的 deadline。未知、已完成与跨服务的 streamID 一律静默丢弃，重放不影响后续调用，取消风暴只终止一次（`TestCancelUnknownStreamIDIsIgnored`、`TestCancelReplayAfterCompletionIsIgnored`、`TestCancelStormEndsCallOnce`）。细节、实测与一个未实现的将来选项见 `decisions.md`「Q3 补充：取消的可信边界」。
 
 **`_cancel` 是保留 token**：它占据方法名的位置，后接 `streamID`。取消 subject 比同服务的方法 subject 多一个 token，且 `._cancel.>` 至少要求 `_cancel` 后还有一段，因此名字恰好为 `_cancel` 的方法与取消 subject 不会互相投递——这一点由 NATS 的精确匹配加通配语义保证，由 `TestCancelSubjectDoesNotOverlapMethodSubjects` 覆盖（§14 条目 26）。具体约束有三条：
 
@@ -861,3 +861,4 @@ v2 不是「有空就加功能」的版本。只有下面这些**线协议层面
 | 28 | 一元调用被 `Shutdown` 终止：客户端收到 `Unavailable` 作为唯一响应，`Shutdown` 等 handler 退出后才返回 | `TestShutdownAbortsUnaryCalls` |
 | 29 | 服务名嵌套时只有属主订阅应答，非属主在解码前丢弃，同一请求不会执行两次 | `TestUnaryNestedServiceNamesExecuteOnce` |
 | 30 | 单消息形态的拒绝状态只发往通过 `validateInbox` 的回复地址；非法地址丢弃，服务端不会向任意 subject 发布 | `TestRejectUnaryDropsInvalidReply` |
+| 31 | 取消的负向空间：未知/已完成 streamID 静默丢弃，跨服务（service token 不符）不命中，取消风暴只终止一次 | `TestCancelUnknownStreamIDIsIgnored`、`TestCancelReplayAfterCompletionIsIgnored`、`TestCancelOtherServiceDoesNotCancelCall`、`TestCancelStormEndsCallOnce`、`TestCancelSameAccountCanForgeLiveStreamID` |

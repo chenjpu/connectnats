@@ -1291,6 +1291,16 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 三个接线默认行为（远端 span 默认不可信、客户端流 client span 等 ctx 取消、`rpc.system.name` 非 semconv 枚举）是上游行为，理由与验证方式写在 `docs/observability.md`，不在库里加补偿逻辑。
 
+### 取消的服务 token 收紧（V2-P16-M，2026-12-03）：路由作用域，不是凭据
+
+**起因**：给 Q3「取消的可信边界」补负向用例时，跨服务用例先失败——`dispatchCancel` 只按 `streamID` 查 `cancelRoutes`，不比对 subject 里的 service token。同一 `Service` 挂载多个服务时，写进 A 服务 `_cancel` 子树的取消能命中 B 服务的在途调用。协议 §13.3 原文把这条写成「服务端也不校验」，是已接受行为；这次把它收紧。
+
+**裁决**：`serverUnaryCall` 记录注册服务名，`dispatchCancel` 查表后比对 subject 的 service token，不等则丢弃。不改线格式、不升 `Connect-Protocol-Version`：正确的发送方本来就从 procedure 推导服务名，行为不变；只有写错子树的取消从「可达」变成「静默丢弃」，接收方更严格不构成兼容性问题。
+
+**为什么不算修复了安全边界**：service token 不是凭据，任何能读到方法 subject 的人都能推出它；ACL 若是前缀级 `prefix.>`，伪造者照样写对 token。这次收紧只保证「A 子树的写权限不会顺带取消 B 的调用」，真正的边界仍是 NATS 账号、ACL 与 `Reply` 的可见性，与 §13.3 的结论一致。
+
+**用例**（`cancel_negative_test.go`）：未知 streamID、调用完成后重放、跨服务（另一服务同时在途）、100 条并发取消风暴、同账号伪造实时 streamID。前四者断言不生效或只终止一次；最后一个钉住 §13.3 接受的行为——handler 结束、调用者仍等自己的 ctx——避免后人把已声明的边界当 bug 改掉。取消生效的用例同时断言 handler 看到 `context.Canceled`（不是 deadline），以及服务端与客户端 `StreamEnded` 各一次。
+
 
 
 

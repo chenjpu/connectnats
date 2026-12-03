@@ -76,9 +76,12 @@ type serverUnaryCall struct {
 	spec    connect.Spec
 	info    *connect.CallInfo
 
-	streamID  string
-	subject   string
-	respInbox string
+	// serviceName is the registered service the procedure belongs to. It scopes
+	// cancellation: the service token in a _cancel subject must match it.
+	serviceName string
+	streamID    string
+	subject     string
+	respInbox   string
 
 	codec          connect.Codec
 	decompressor   connect.Compressor
@@ -162,6 +165,7 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 		conn:           s.conn,
 		opts:           s.opts,
 		spec:           spec,
+		serviceName:    service,
 		streamID:       streamID,
 		subject:        msg.Subject,
 		respInbox:      msg.Reply,
@@ -645,8 +649,11 @@ func (s *Service) rejectUnaryRequest(msg *nats.Msg, procedure string, err error)
 
 // dispatchCancel routes one cancellation broadcast to the call that holds it.
 // The subject is <prefix>.<service>._cancel.<streamID>; a replica that does not
-// hold the call finds no route and drops the message. The handler is O(1) and
-// allocates nothing.
+// hold the call finds no route and drops the message. The service token is part
+// of the scope, not a credential: a cancel written to another service's subtree
+// must not reach this call just because it guessed the streamID, and a
+// prefix-wide ACL still lets any publisher forge the owning service's token.
+// The handler is O(1) and allocates nothing.
 func (s *Service) dispatchCancel(msg *nats.Msg) {
 	rest, ok := strings.CutPrefix(msg.Subject, s.opts.subjectPrefix+".")
 	if !ok {
@@ -655,6 +662,10 @@ func (s *Service) dispatchCancel(msg *nats.Msg) {
 	marker := "." + cancelToken + "."
 	idx := strings.LastIndex(rest, marker)
 	if idx < 0 {
+		return
+	}
+	serviceName := rest[:idx]
+	if serviceName == "" {
 		return
 	}
 	streamID := rest[idx+len(marker):]
@@ -667,6 +678,9 @@ func (s *Service) dispatchCancel(msg *nats.Msg) {
 	}
 	call, ok := value.(*serverUnaryCall)
 	if !ok {
+		return
+	}
+	if call.serviceName != serviceName {
 		return
 	}
 	call.cancelFromPeer()
