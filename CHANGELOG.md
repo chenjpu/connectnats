@@ -2,11 +2,13 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [1.0.0] - 未发布
+## [0.9.0] - 2026-12-03
+
+> **预览版**：协议 v1 已冻结，API 与默认值仍在收集社区反馈，预览期内可能调整；正式版 `v1.0.0` 在反馈期结束后发布。下文提到「1.0.0」处指同一份规范在正式版中的版本号。
 
 ### 变更
 
-- **模块路径改为 `github.com/chenjpu/connectnats`（破坏性）**：原 `connectrpc.com/connectnats` 没有 vanity import，`go get` 无法解析。0.1.0 从未发布，因此没有历史导入路径需要兼容；1.0.0 是第一个可被正常拉取的版本。
+- **模块路径改为 `github.com/chenjpu/connectnats`（破坏性）**：原 `connectrpc.com/connectnats` 没有 vanity import，`go get` 无法解析。0.1.0 从未发布，因此没有历史导入路径需要兼容；0.9.0 是第一个可被正常拉取的版本（预览），1.0.0 沿用同一模块路径。
 - **协议统一为 v1（破坏性）**：一元调用改为单消息——一条请求、一条响应，无 `open`/`ready`/每调用 `reqInbox`，happy path 2 条消息、1 个 RTT；取消改为服务级 `<prefix>.<service>._cancel.<streamID>`，每个服务一条常数订阅（不参与 queue group）、无 ack。流式调用保留帧形态。两种形态都声明 `Connect-Protocol-Version: 1`，由 1.0.0 冻结；帧式一元的入口已删除，用错形态得到 `Unimplemented`。本机 loopback 双连接实测（相对 v0.2 帧式一元）：每调用 2.00 对 5.00 条消息，饱和吞吐 2.0–2.3×，顺序延迟 1.18–1.30×——本机数字，不是跨机器承诺。
 - **默认单消息上限改为 4 MiB**：`WithReadMaxBytes` 的默认值从 0（不限）改为 4 MiB，与 connect 的 HTTP 传输一致；需要更大消息时显式调大或设为 0。超限仍为 `ResourceExhausted`。
 - **每流字节预算（`WithStreamMaxBytes`）**：限制一个流中尚未被应用取走的 payload 字节总量，超限以 `ResourceExhausted` 终止该流。默认关闭；`WithWindow(0)` 时必须在两侧显式设置，否则 `NewTransport`/`Mount` 返回配置错误。

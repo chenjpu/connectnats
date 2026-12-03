@@ -2,13 +2,15 @@
 
 `connectnats` 是 [connect-go v2](https://connectrpc.com) 的 NATS 传输实现。它把每个 RPC 映射成一条由两个 NATS subject 组成的会话，使 connect 的生成代码、拦截器和 handler 可以直接跑在 NATS 之上，而不需要 `net/http`。
 
-> **状态：v1.0.0 待发布（协议 v1，已冻结）**
+> **状态：预览版（preview，`v0.9.0` 待发布）**
 >
-> 线协议只有一个版本 `Connect-Protocol-Version: 1`：一元调用是「一条请求、一条响应」的单消息形态，流式调用使用帧（`open`/`ready`/`msg`/`end` 等）。1.0.0 冻结第一版规范；不兼容变更留到 v2.x，1.x 不维护双版本、不做能力协商、不提供兼容矩阵。
+> 线协议只有一个版本 `Connect-Protocol-Version: 1`：一元调用是「一条请求、一条响应」的单消息形态，流式调用使用帧（`open`/`ready`/`msg`/`end` 等）。1.0.0 冻结第一版规范；不兼容变更留到 v2.x，1.x 不维护双版本、不做能力协商、不提供兼容矩阵。协议 v1 已冻结，但 **API 与默认值仍在收集社区反馈，预览期内可能调整**。
 >
 > 已完成 M0–M8 与 1.0 收敛：wire 层（帧、header/元数据、subject、end-stream、压缩协商、序号/窗口/credit）、单消息一元、服务端与客户端传输、四种流型、流控与保活、运维与安全（`Shutdown`、`Close`、并发上限、size 与 header 预算、subject 防注入、`ServerInfo`/`ClientInfo`、日志与指标）、客户端响应池与服务端请求池（订阅足迹与并发无关）、与 `connectinprocess` 的契约测试，以及发布基准。发布门禁见 [`docs/v1.0-release-checklist.md`](docs/v1.0-release-checklist.md)。
 >
-> **2026-12-02 状态**：仓库在 `github.com/chenjpu/connectnats`，`ci` 全绿（build / `-race` test / lint / vuln，run `46794608389`）。`nightly` 的 `cluster` job 已在 run `46804079478` 跑通（单机 3 个容器节点，有 route；不是跨机器），`soak` job 同 run 进行中。`v1.0.0` 尚未打 tag。route/leaf 拓扑与网络分区未验证。
+> **2026-12-03 状态**：仓库在 `github.com/chenjpu/connectnats`，`ci` 全绿（build / `-race` test / lint / vuln，run `46794608389`）。`nightly` 的 `cluster` job 在 run `46804079478` 通过（单机 3 个容器节点，有 route；不是跨机器）；同一 run 的 `soak` job 未通过（`CONNECTNATS_SOAK_DURATION=1h` 跑满后退出码 1，job 日志需认证才能读取，原因待查）。尚未打 tag，也未创建 Release；route/leaf 拓扑与网络分区未验证。
+>
+> **反馈**：预览期内的问题与建议请开 issue，附 Go 版本、`nats-server -v` 与最小复现步骤；能直接用 `example/` 复现的优先处理。
 
 ## 为什么
 
@@ -283,10 +285,10 @@ CI 另外跑 `go test -race -count=1 -timeout=20m ./...`。`-race` 需要 cgo：
 | [docs/development-plan.md](docs/development-plan.md) | M0–M8 里程碑、任务 ID、验收标准、测试矩阵、CI 门禁 |
 | [docs/decisions.md](docs/decisions.md) | 关键取舍与备选方案 |
 | [docs/v0.2-gap-analysis.md](docs/v0.2-gap-analysis.md) | v0.2 差异分析、协议状态表与 P0 实施计划 |
-| [docs/v1.0-release-checklist.md](docs/v1.0-release-checklist.md) | 1.0.0 发布门禁清单 |
+| [docs/v1.0-release-checklist.md](docs/v1.0-release-checklist.md) | 发布门禁清单（当前处于预览期，未打 tag） |
 | [docs/micro-adapter.md](docs/micro-adapter.md) | `$SRV` 发现适配器（1.0.0，opt-in，默认关闭）的设计与取舍 |
 | [docs/dev-environment.md](docs/dev-environment.md) | 本机工具链、提交前门禁、Windows 坑与 WSL `-race` 路径 |
-| [CHANGELOG.md](CHANGELOG.md) | 版本变更与 1.0.0 发布说明 |
+| [CHANGELOG.md](CHANGELOG.md) | 版本变更与 `v0.9.0` 预览说明 |
 
 ## 许可证
 
