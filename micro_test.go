@@ -497,8 +497,8 @@ func TestMicroRejectsInvalidConfig(t *testing.T) {
 func TestMicroDerivesDashedServiceName(t *testing.T) {
 	t.Parallel()
 	const (
-		token = "common.v1.AttachmentService"
-		want  = "common-v1-AttachmentService"
+		token = "acme.files.v1.FileService"
+		want  = "acme-files-v1-FileService"
 	)
 	server := connect.NewServer()
 	server.Register(connect.Method{

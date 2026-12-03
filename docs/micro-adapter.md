@@ -133,12 +133,12 @@ publication name = service token, 每个 "." 换成 "-"
 
 | procedure | 发布名 |
 |---|---|
-| `/common.v1.AttachmentService/Put` | `common-v1-AttachmentService` |
-| `/common.delay.v1.DelayQueueService/Enqueue` | `common-delay-v1-DelayQueueService` |
+| `/acme.files.v1.FileService/Put` | `acme-files-v1-FileService` |
+| `/acme.jobs.v1.JobService/Enqueue` | `acme-jobs-v1-JobService` |
 | `/ping/Ping` | `ping` |
 
 - 生成的代码不需要任何配置即可被 `nats micro ls` 看到；名字保留 package 路径，去掉点只为满足单 token 约束。
-- 想缩短标签或去掉 package 前缀时，用 `MicroConfig.Services[token].Name` 覆写，例如 `Name: "attachment"`。
+- 想缩短标签或去掉 package 前缀时，用 `MicroConfig.Services[token].Name` 覆写，例如 `Name: "files"`。
 - 覆写名同样必须是一个 token；含 `.`、`*`、`>` 或空白时 `Mount` 返回 `InvalidArgument`。
 - 推导或覆写后重名（例如 `a.b.Svc` 与 `a-b.Svc` 都得到 `a-b-Svc`）时 `Mount` 返回 `InvalidArgument`，错误信息给出碰撞的名字。一个 `$SRV.PING.<name>` 只能有一个应答，否则监控会把两个实现当成同一服务的两条记录。
 - 发布名只影响发现：endpoint subject 仍由原 procedure 计算，`endpoints[].name` 仍是方法名，数据面不受影响。
@@ -153,7 +153,7 @@ name = strings.ReplaceAll(serviceToken, ".", "-")
 
 理由：
 
-- **保留 package 路径**。重名很常见：`common.v1.UserService` 与 `admin.v1.UserService` 只留末段都是 `UserService`，`Mount` 会直接拒绝。既然迟早要加前缀，不如默认带上。
+- **保留 package 路径**。重名很常见：`acme.users.v1.UserService` 与 `admin.users.v1.UserService` 只留末段都是 `UserService`，`Mount` 会直接拒绝。既然迟早要加前缀，不如默认带上。
 - **分隔符用 `-`**。NATS token 除 `.` 外允许 `-`、`_`、字母数字；`-` 与 `nats micro` 生态、K8s 命名一致，在 URL、终端和监控页里都不需要转义。不要用 `/`、`:`、空格——它们不是单 token，`Mount` 会拒绝。
 - **大小写保持 proto 原样**。subject 大小写敏感，`PingService` 与 `pingservice` 是两个名字；改成全小写会让同一服务在不同实现、不同工具里对不上号。
 - **只在必要时缩短**。名字会出现在每一条 `$SRV.*.<name>` subject 与监控页每一行里；超过约 64 字符再考虑覆写。覆写后仍需账号内唯一，并且数据面继续用完整 procedure。
@@ -162,10 +162,10 @@ name = strings.ReplaceAll(serviceToken, ".", "-")
 
 | 不要 | 原因 |
 |---|---|
-| `common.v1.AttachmentService` | 含 `.`，`$SRV.PING.<name>` 无法无歧义拆分 |
-| `common/v1/AttachmentService` | 含 `/`，不是单 token |
-| `attachment` | 多模块同名时撞名，且丢失来源信息 |
-| `Attachment Service` | 含空格 |
+| `acme.files.v1.FileService` | 含 `.`，`$SRV.PING.<name>` 无法无歧义拆分 |
+| `acme/files/v1/FileService` | 含 `/`，不是单 token |
+| `files` | 多模块同名时撞名，且丢失来源信息 |
+| `File Service` | 含空格 |
 
 验证方式：`Mount` 成功后跑 `nats micro ls`，名字应出现在列表里；`nats micro info <name>` 的 endpoint subject 应与数据面一致。页面空白时按 §11 的顺序排查，不要先改名字。
 

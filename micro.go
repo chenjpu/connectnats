@@ -259,8 +259,8 @@ func newMicroService(opts *options, name string, specs []connect.Spec, override 
 
 // microServiceName derives the published name from a service token. A
 // protobuf service token is "package.Service", so replacing "." with "-"
-// yields one NATS token that keeps the package path visible: "common.v1" plus
-// "AttachmentService" publishes as "common-v1-AttachmentService".
+// yields one NATS token that keeps the package path visible: "acme.files.v1"
+// plus "FileService" publishes as "acme-files-v1-FileService".
 func microServiceName(token string) string {
 	return strings.ReplaceAll(token, ".", "-")
 }

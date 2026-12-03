@@ -109,7 +109,7 @@ WithMetrics(Metrics{})  // 零值 = 不回调
 WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，默认关闭
 ```
 
-`WithMicroDiscovery` 让 `nats micro ls|info|stats` 等工具看到 `Mount` 挂载的服务：每个 `Service` 新增一条 `$SRV.>` 订阅，按 `nats.go/micro` 的 JSON 协议应答 `PING`、`INFO`、`STATS`。它不改变 v1 线协议；统计复用 `WithMetrics` 的 `StreamEnded`（一条流 = 一次请求，只统计服务端），与用户回调组合而不是替换。服务端需要 `subscribe: $SRV.>` 与应答发布权限（`publish: _INBOX.>` 或 `allow_responses`），`version` 必须显式配置。发布名默认是 service token 按点换横线（`common.v1.AttachmentService` → `common-v1-AttachmentService`），生成代码无需额外配置；需要缩短或消歧时用 `MicroConfig.Services[token].Name` 覆写。详见 [`docs/micro-adapter.md`](docs/micro-adapter.md)。
+`WithMicroDiscovery` 让 `nats micro ls|info|stats` 等工具看到 `Mount` 挂载的服务：每个 `Service` 新增一条 `$SRV.>` 订阅，按 `nats.go/micro` 的 JSON 协议应答 `PING`、`INFO`、`STATS`。它不改变 v1 线协议；统计复用 `WithMetrics` 的 `StreamEnded`（一条流 = 一次请求，只统计服务端），与用户回调组合而不是替换。服务端需要 `subscribe: $SRV.>` 与应答发布权限（`publish: _INBOX.>` 或 `allow_responses`），`version` 必须显式配置。发布名默认是 service token 按点换横线（`acme.files.v1.FileService` → `acme-files-v1-FileService`），生成代码无需额外配置；需要缩短或消歧时用 `MicroConfig.Services[token].Name` 覆写。详见 [`docs/micro-adapter.md`](docs/micro-adapter.md)。
 
 [`example_test.go`](example_test.go) 中的 `ExampleNewTransport`、`ExampleMount` 与 `ExampleWithMetrics` 展示客户端、服务端与指标接线，`go test` 会编译它们（示例假定 `nats.DefaultURL` 上有可用的 NATS）。
 
