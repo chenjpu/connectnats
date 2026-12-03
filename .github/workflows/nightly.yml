@@ -145,3 +145,14 @@ jobs:
         run: go test -race -count=1 -run '^TestSoak$' -timeout=75m .
         env:
           CONNECTNATS_SOAK_DURATION: ${{ inputs.soak_duration || '1h' }}
+
+      # A long run is where a per-call listener or descriptor leak shows up.
+      # TestMain covers in-process servers and descriptors; this catches an
+      # external nats-server if a future test starts one.
+      - name: Check for leaked NATS servers
+        if: always()
+        run: |
+          if pgrep -x nats-server; then
+            echo "::error::a nats-server process survived the soak run"
+            exit 1
+          fi

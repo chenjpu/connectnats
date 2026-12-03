@@ -15,15 +15,27 @@
 package connectnats
 
 import (
+	"fmt"
+	"os"
 	"testing"
 
+	"github.com/chenjpu/connectnats/internal/natstest"
+	"github.com/chenjpu/connectnats/internal/testgate"
 	"go.uber.org/goleak"
 )
 
-// TestMain fails the package if any test leaks a goroutine. Every stream must
-// release its reader, keepalive, and subscriptions exactly once.
+// TestMain fails the package if any test leaks a goroutine, an in-process NATS
+// server, or a retained heap/descriptor handle. Every stream must release its
+// reader, keepalive, and subscriptions exactly once; every server must stop
+// listening before the test binary exits, or repeated runs can exhaust the
+// local port range.
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m,
+	baseline := testgate.Take()
+	code := m.Run()
+	if code != 0 {
+		os.Exit(code)
+	}
+	if err := goleak.Find(
 		// The NATS client and server keep background goroutines that outlive a
 		// single test process by design.
 		goleak.IgnoreTopFunction("github.com/nats-io/nats.go.(*Conn).flusher"),
@@ -32,5 +44,17 @@ func TestMain(m *testing.M) {
 		goleak.IgnoreTopFunction("internal/poll.runtime_pollWait"),
 		goleak.IgnoreTopFunction("os/signal.signal_recv"),
 		goleak.IgnoreTopFunction("os/signal.loop"),
-	)
+	); err != nil {
+		fmt.Fprintf(os.Stderr, "goleak: Errors on successful test run: %v\n", err)
+		code = 1
+	}
+	if err := natstest.CheckClean(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		code = 1
+	}
+	if err := baseline.Check(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		code = 1
+	}
+	os.Exit(code)
 }

@@ -193,7 +193,8 @@ connectnats-go/
 ├── transport_bench_test.go # 发布基线：unary、bidi ping-pong、服务端流吞吐
 ├── cluster_test.go     # 双实例 queue group：unary 分摊、bidi 粘性
 ├── compression_test.go # 编码协商、控制帧明文与 compressMinBytes 两侧阈值
-├── internal/natstest/  # 进程内 NATS 测试辅助
+├── internal/natstest/  # 进程内 NATS 测试辅助与监听泄漏检查
+├── internal/testgate/  # 测试结束后的堆 / 文件描述符检查
 ├── CHANGELOG.md        # 版本变更与已知限制
 └── docs/
     ├── design.md             # 总体设计（含双向流）

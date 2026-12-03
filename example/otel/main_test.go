@@ -37,6 +37,12 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// TestMain fails the package if a test leaves an in-process NATS server
+// running. A leaked listener keeps its port until the test binary exits.
+func TestMain(m *testing.M) {
+	natstest.Main(m)
+}
+
 // traceResult is what one instrumented unary call produced.
 type traceResult struct {
 	client  sdktrace.ReadOnlySpan

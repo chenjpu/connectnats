@@ -38,6 +38,14 @@ go test -count=1 -timeout 10m ./...
 
 `gofmt -w *.go` 在 PowerShell 下不会展开 `*.go`，只会报文件不存在；写文件同样用上面的 `ForEach-Object` 形式。
 
+`go test` 还会在每个包的 `TestMain` 里跑资源泄漏检查，失败时直接让该包红：
+
+- 根包用 `goleak` 查 goroutine 泄漏；每个流必须恰好释放 reader、keepalive 与订阅。
+- `internal/natstest` 记录每个进程内 NATS server，全部测试结束后仍有监听者就失败并打印地址。一个漏关的 server 会一直占着 loopback 端口，反复运行可能耗尽临时端口。
+- `internal/testgate` 在全部测试结束后检查堆增长（上限 32 MiB）与（Linux）fd 增长（允许 +16）。堆阈值故意宽松，用于抓「整个进程都不释放」的泄漏；逐调用泄漏由 `soak_test.go` 的增长判据精确覆盖。
+- Windows 的 `GetProcessHandleCount` 把 runtime 线程/事件句柄也算进去，计数随测试活动正常增长，无法区分泄漏，因此 Windows 只跑堆与监听检查；fd 检查在 WSL/Linux/CI 生效。
+- CI 的 `test` 与 nightly `soak` job 另查残留的 `nats-server` 进程，防止将来某个用例改成启动外部进程后忘记关闭。
+
 ## 3. 换行与编码
 
 - 仓库没有 `.gitattributes`，`core.autocrlf=true`：检出为 CRLF，提交时归一化为 LF。`git add` 时看到 `LF will be replaced by CRLF` 的 warning 是正常现象，不需要处理。
@@ -97,6 +105,7 @@ D:\go-tpl\bin\nats-server.exe -m 8222 -js -sd C:\tmp\js
 | 控制台中文乱码 | 代码页非 UTF-8 | `chcp 65001`；文档读写用编辑工具 |
 | `go test -race` 链接失败 | zig CGO 缺 `synchronization` 库 | 用 WSL 跑（见 §5） |
 | 全量测试偶发 `TestCommittedButCanceled` 失败 | 高并发下 handler 未及时观察取消，重跑通过 | 单独重跑确认；持续出现再查 |
+| 全量测试报 `address already in use` / 临时端口不足 | 端口被占：本套件内的泄漏会被 `TestMain` 直接报出；其余来自机器上其他进程 | 先看失败包是否给出 `natstest: ... still running`；没有就用 `Get-NetTCPConnection -State Listen` 按 `OwningProcess` 聚合后清理外部进程 |
 | `git checkout` 后 diff 显示整文件变化 | 检出为 CRLF | 是换行差异，不是内容变化 |
 
 ## 8. 备份

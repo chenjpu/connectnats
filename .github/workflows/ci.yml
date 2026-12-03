@@ -34,6 +34,17 @@ jobs:
           go-version-file: go.mod
       - run: go test -race -count=1 -timeout=20m ./...
 
+      # The test binary's TestMain already fails on leaked in-process servers,
+      # goroutines, heap, and descriptors. This catches an external nats-server
+      # if a future test starts one, and still reports when the test step failed.
+      - name: Check for leaked NATS servers
+        if: always()
+        run: |
+          if pgrep -x nats-server; then
+            echo "::error::a nats-server process survived the test run"
+            exit 1
+          fi
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 20

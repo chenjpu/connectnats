@@ -27,6 +27,12 @@ import (
 	"github.com/chenjpu/connectnats/internal/natstest"
 )
 
+// TestMain fails the package if a test leaves an in-process NATS server
+// running. A leaked listener keeps its port until the test binary exits.
+func TestMain(m *testing.M) {
+	natstest.Main(m)
+}
+
 // TestPingServiceOverNATS runs the example's server handler and client against
 // an in-process NATS server, so every RPC goes through the real wire protocol
 // without an external process.
