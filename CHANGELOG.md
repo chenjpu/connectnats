@@ -25,6 +25,8 @@
 - **`Mount` 在订阅被拒时返回 `PermissionDenied`**：此前方法 subject、`$SRV.>` 或请求池被 NATS 拒绝时，`Mount` 仍返回成功的 `Service`，只是永远收不到调用（客户端的响应池拒绝则由 `NewTransport` 同步报错）。现在两者都在 flush 后比对 `Conn.LastError()`。发布权限的拒绝仍无法同步发现，只能在 deadline 到期时表现为 `DeadlineExceeded`；部署后需要跑一次真实调用。
 - **`WithMicroDiscovery` 的权限要求写明**：除 `$SRV.>` 订阅外，还需要能发布到监控方 reply inbox（通常是 `_INBOX.>`，或用 `allow_responses`）；原文说「不需要额外发布权限」是错的。
 - **micro 发布名改为按点换横线推导**：`/common.v1.AttachmentService/Put` 现在发布为 `common-v1-AttachmentService`，标准 protobuf 生成代码无需任何配置即可被 `nats micro ls` 看到；需要缩短或消歧时用 `MicroServiceInfo.Name` 覆写。此前要求服务名本身是单 token，导致带 package 的服务（几乎所有生成代码）启用适配器即被 `InvalidArgument` 拒绝。推导或覆写后重名时 `Mount` 返回 `InvalidArgument`，避免两个服务应答同一个 `$SRV.PING.<name>`。
+- **接收路径少一次 header 复制与一次 subject 拼接**：`canonicalizeHeaders` 在键已全部规范时直接返回收到的 map（nats.go 每条消息新建 Header 且交付后不复用、不改写），`Transport` 按 procedure 缓存 open subject。本机 loopback 基准（相对优化前）：`BenchmarkUnary` 6952→5675 B/op、87→80 allocs；`BenchmarkBidiPingPong` 3548→2735 B/op、50→46；`BenchmarkParseFrame` 448→48 B/op、3→1 allocs。不是跨机器承诺。
+
 - **尺寸默认值不变，补有效上限告警**：`WithReadMaxBytes`（4 MiB）、`WithMaxConcurrentCalls`（1024）、`WithStreamMaxBytes`（关闭）保持原值——改默认只会静默改变吞吐或内存，没有测量支撑。新增：`NewTransport`/`Mount` 在 `WithReadMaxBytes` 大于服务端 `max_payload` 且配置了 logger 时打一条 WARN；文档写明有效接收上限是 `min(WithReadMaxBytes, max_payload)`，并给出每流与总量的内存公式。
 
 ### 新增

@@ -1273,6 +1273,16 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 **数字**（同机、交替跑，取各轮最小）：`BenchmarkUnary` 6952→5721 B/op、87→81 allocs；`BenchmarkUnaryParallel` 7223→5972 B/op、84→78；`BenchmarkBidiPingPong` 3548→2735 B/op、50→46；`BenchmarkParseFrame` 448→48 B/op、3→1 allocs、约 490→258 ns/op。口径同其他基准：loopback、单机、broker 与进程同机，非跨机器承诺。
 
+### 客户端 subject 缓存（V2-P16-V，2026-12-03）：省一次每调用拼接
+
+**问题**：`newUnaryCall` 与 `newClientStream` 每次调用都执行 `subjectForProcedure`，把 prefix、service、method 拼成新字符串，约 46–80 B、1 次分配。
+
+**裁决**：在 `Transport` 上按 procedure 缓存映射。生成客户端把每个 RPC 的 procedure 固定下来，缓存键空间是应用暴露的方法集，不随流量增长；只缓存映射成功的结果，非法 procedure 每次仍走校验并返回同一错误，不把调用方可构造的键写进长期 map。服务端没有做同样的缓存：接收侧的 procedure 来自报文头，缓存会给出一个由对端控制增长方向的 map；`server.go` 与 `micro.go` 的调用只在挂载时执行，不需要缓存。
+
+**数字**：`BenchmarkUnary` 5721→5675 B/op、81→80 allocs（相对 T 之前为 6952→5675、87→80）；`BenchmarkUnaryParallel` 5972→5888 B/op、78→77；`BenchmarkBidiPingPong` 不变——每条流只查一次，摊到消息上不可见。口径同上。
+
+**未做**：把 `connect.CallInfo` 与 `ClientInfo` 合并成一次分配。`CallInfo` 是 connect 的类型，`TransportInfo any` 只能再存一个指针；要合并必须把一方嵌进另一方，改不了上游类型。收益约一次 134 B 分配，不抵这个约束。
+
 
 
 

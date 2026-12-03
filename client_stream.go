@@ -161,7 +161,7 @@ type clientStream struct {
 // Transport before any goroutine starts, so a Transport closed in the meantime
 // rejects it instead of returning a call that can never be canceled.
 func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*clientStream, error) {
-	subject, err := subjectForProcedure(t.opts.subjectPrefix, spec.Procedure)
+	subject, err := t.subjectFor(spec.Procedure)
 	if err != nil {
 		return nil, err
 	}

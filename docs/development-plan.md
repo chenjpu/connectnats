@@ -541,6 +541,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P16-S | P2 | 评审类文档不入库：把 `docs/v0.2-rfc-phase1-review.md` 移到仓库外归档（`_archive/v0.2-rfc-inputs`），`decisions.md` 里按行号 supersede 的引用改为描述性表述 | 仓库内不再有评审原文；不留死链；`docs/v0.2-gap-analysis.md` 因仍被当作当前证据引用而留在原地 | 已完成（2026-12-03；归档说明见仓库外 `README.md`） |
 | V2-P16-T | P2 | 收包 header 零拷贝：`canonicalizeHeaders` 在键已全部规范时直接返回入参（nats.go 每条消息新建 Header 且不复用、不改写），不再为每帧/每调用复制一份只读 map | 键非规范或非规范重名仍走原路径并报 `Internal`；`TestCanonicalizeHeadersAliasesCanonicalInput`；`BenchmarkParseFrame` 448→48 B/op、3→1 allocs | 已完成（2026-12-03；`Unary` −18% 字节、`BidiPingPong` −23%，数字与理由见 `decisions.md`「收包 header 零拷贝」） |
 | V2-P16-U | P2 | OpenTelemetry 接入：`docs/observability.md` 写接线与三个默认行为（`WithTrustRemote` 否则只 link、客户端流 client span 等 ctx 取消、`rpc.system.name` 非枚举值 + 不伪造 peer address）；`example/otel` 可直接运行并打印 span；用 `TransportInfo` 补 `nats.subject`/`queue_group`/`stream_id` | 四种流型都能出 span/指标；示例测试钉住「信任 → 同一 trace + 父子」与「默认 → 独立 trace + 1 个 link」；库本身仍不依赖 OTel | 已完成（2026-12-03；`otelconnect` v0.12.0，开销 93.4→97.3 µs/op） |
+| V2-P16-V | P2 | 客户端热路径分配收尾：`Transport` 按 procedure 缓存 open subject（生成客户端的方法集固定，缓存有界），只缓存映射成功的结果，校验失败不落表 | 同一 procedure 第二次调用不再拼接 subject；新增 `TestTransportSubjectCache`；`BenchmarkUnary` 81→80 allocs | 已完成（2026-12-03；合并 `CallInfo` 与 `ClientInfo` 的分配收益过小且受上游类型约束，未做） |
 
 **建议顺序**：先 A/B 解除发布链路阻塞，再 C/D/E/F 补生产语义，最后 G/H。A 的模块路径与 F 的默认值需要用户裁决；C 的看门狗是否新增 API 也需要裁决。V2-P14-A 已按「备份裁决」取消，不在此表重复。
 

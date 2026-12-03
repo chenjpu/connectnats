@@ -89,6 +89,36 @@ func TestSubjectForProcedure(t *testing.T) {
 	}
 }
 
+func TestTransportSubjectCache(t *testing.T) {
+	t.Parallel()
+	transport := &Transport{opts: &options{subjectPrefix: "connect.rpc"}}
+	const procedure = "/acme.ping.v1.PingService/Ping"
+	first, err := transport.subjectFor(procedure)
+	if err != nil {
+		t.Fatalf("subjectFor(%q): %v", procedure, err)
+	}
+	if want := "connect.rpc.acme.ping.v1.PingService.Ping"; first != want {
+		t.Fatalf("subjectFor(%q) = %q, want %q", procedure, first, want)
+	}
+	// A second lookup must reuse the cached mapping instead of recomputing it.
+	// Changing the prefix is a white-box way to prove that: the option is fixed
+	// when a real transport is built, so only the cache can keep the old value.
+	transport.opts.subjectPrefix = "other"
+	second, err := transport.subjectFor(procedure)
+	if err != nil {
+		t.Fatalf("subjectFor(%q) second lookup: %v", procedure, err)
+	}
+	if second != first {
+		t.Fatalf("cached subject = %q after prefix change, want %q", second, first)
+	}
+	// Validation failures are not cached: they keep reporting the same error.
+	for i := 0; i < 2; i++ {
+		if _, err := transport.subjectFor("bad"); err == nil {
+			t.Fatalf("subjectFor(bad) attempt %d: want error, got nil", i+1)
+		}
+	}
+}
+
 func TestServiceSubject(t *testing.T) {
 	t.Parallel()
 	if got, want := serviceSubject("connect.rpc", "acme.ping.v1.PingService"),

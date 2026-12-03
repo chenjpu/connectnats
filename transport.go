@@ -70,6 +70,11 @@ type Transport struct {
 	// routes maps a stream token to its call without taking mu on the delivery
 	// path. Entries are added by attach and removed by detach.
 	routes sync.Map
+	// subjects caches the open subject of each procedure this transport has
+	// called. Generated clients fix the procedure per RPC, so the key space is
+	// the application's method surface, not traffic, and entries never need
+	// eviction. Invalid procedures are not cached.
+	subjects sync.Map
 
 	mu     sync.Mutex
 	closed bool
@@ -278,6 +283,25 @@ func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (con
 		return nil, err
 	}
 	return stream, nil
+}
+
+// subjectFor returns the open subject for procedure, computing the mapping
+// once and reusing it on later calls. A generated client fixes the procedure
+// per RPC, so the cache is bounded by the application's method surface. A
+// procedure that fails validation is not cached, so an invalid spec keeps
+// reporting the same error rather than a stale entry.
+func (t *Transport) subjectFor(procedure string) (string, error) {
+	if cached, ok := t.subjects.Load(procedure); ok {
+		if subject, ok := cached.(string); ok {
+			return subject, nil
+		}
+	}
+	subject, err := subjectForProcedure(t.opts.subjectPrefix, procedure)
+	if err != nil {
+		return "", err
+	}
+	t.subjects.Store(procedure, subject)
+	return subject, nil
 }
 
 // SubscriptionCount returns the number of NATS subscriptions this transport

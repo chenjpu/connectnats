@@ -89,7 +89,7 @@ var _ clientCall = (*unaryCall)(nil)
 // newUnaryCall builds one single-message unary call and registers its token in
 // the transport's response-inbox pool.
 func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryCall, error) {
-	subject, err := subjectForProcedure(t.opts.subjectPrefix, spec.Procedure)
+	subject, err := t.subjectFor(spec.Procedure)
 	if err != nil {
 		return nil, err
 	}
