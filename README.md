@@ -2,13 +2,13 @@
 
 `connectnats` 是 [connect-go v2](https://connectrpc.com) 的 NATS 传输实现。它把每个 RPC 映射成一条由两个 NATS subject 组成的会话，使 connect 的生成代码、拦截器和 handler 可以直接跑在 NATS 之上，而不需要 `net/http`。
 
-> **状态：预览版（preview，`v0.9.0` 待发布）**
+> **状态：预览版（preview，`v0.9.0` 未打 tag）**
 >
 > 线协议只有一个版本 `Connect-Protocol-Version: 1`：一元调用是「一条请求、一条响应」的单消息形态，流式调用使用帧（`open`/`ready`/`msg`/`end` 等）。1.0.0 冻结第一版规范；不兼容变更留到 v2.x，1.x 不维护双版本、不做能力协商、不提供兼容矩阵。协议 v1 已冻结，但 **API 与默认值仍在收集社区反馈，预览期内可能调整**。
 >
 > 已完成 M0–M8 与 1.0 收敛：wire 层（帧、header/元数据、subject、end-stream、压缩协商、序号/窗口/credit）、单消息一元、服务端与客户端传输、四种流型、流控与保活、运维与安全（`Shutdown`、`Close`、并发上限、size 与 header 预算、subject 防注入、`ServerInfo`/`ClientInfo`、日志与指标）、客户端响应池与服务端请求池（订阅足迹与并发无关）、与 `connectinprocess` 的契约测试，以及发布基准。发布门禁见 [`docs/v1.0-release-checklist.md`](docs/v1.0-release-checklist.md)。
 >
-> **2026-12-03 状态**：仓库在 `github.com/chenjpu/connectnats`，`ci` 全绿（build / `-race` test / lint / vuln，run `47039283589`）。`nightly` 的 `cluster` job 在 run `47039283283` 通过（单机 3 个容器节点，有 route，且 `max_subscriptions=64` 的跨节点低订阅上限验收通过；不是跨机器），`soak` job 在 run `47007005925` 跑满 1 小时通过（`CONNECTNATS_SOAK_DURATION=1h`，`-race`；此前一次失败是判据噪声，不是泄漏）。尚未打 tag，也未创建 Release；route/leaf 拓扑与网络分区未验证。
+> **2026-12-03 状态**：仓库在 `github.com/chenjpu/connectnats`；最近一次推送 `a14259f` 的 `ci` 全绿（build / `-race` test / lint / vuln）。`nightly` 的 `cluster` job 有通过记录：单机 3 个容器节点，有 route，`max_subscriptions=64` 的跨节点低订阅上限验收通过（不是跨机器）。`soak` job 跑满 1 小时通过（`CONNECTNATS_SOAK_DURATION=1h`，`-race`；此前一次失败是判据噪声，不是泄漏）。run 编号与时间以 Actions 页为准。尚未打 tag，也未创建 Release；route/leaf 拓扑、网络分区与跨机器 WAN 未验证。
 >
 > **反馈**：预览期内的问题与建议请开 issue，附 Go 版本、`nats-server -v` 与最小复现步骤；能直接用 `example/` 复现的优先处理。
 
