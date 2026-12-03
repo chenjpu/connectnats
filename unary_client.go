@@ -252,7 +252,9 @@ func (c *unaryCall) Send(msg any) error {
 	if err != nil {
 		return err
 	}
-	header := map[string][]string{}
+	// Eight slots cover the protocol headers above plus the usual timeout,
+	// accept-encoding, and one or two metadata entries without a grow.
+	header := make(map[string][]string, 8)
 	setHeaderInt(header, headerProtocolVersion, protocolVersion)
 	setHeader(header, headerProcedure, c.spec.Procedure)
 	setHeader(header, headerCodec, c.opts.sendCodec)
