@@ -779,7 +779,7 @@ HTTP 一列是临时 module 的探针，不在仓库内；另外两列可用上�
 
 ### Q4 裁决（2026-12-02）：协议版本 3 硬切，不做兼容性设计
 
-**结论**：Unary v3 引入的协议版本 3 与 v2 **不互通、不双解析、不做能力协商**。v3 服务端对 `Connect-Protocol-Version != 3` 的 `open` 直接回 `Unimplemented`；v2 服务端对 v3 的 `open` 同样回 `Unimplemented`。本裁决 supersede `v0.2-rfc-phase1-review.md` 第 311–312 行中 V2-P10 的"双解析路径 / 新旧互通测试"部分。
+**结论**：Unary v3 引入的协议版本 3 与 v2 **不互通、不双解析、不做能力协商**。v3 服务端对 `Connect-Protocol-Version != 3` 的 `open` 直接回 `Unimplemented`；v2 服务端对 v3 的 `open` 同样回 `Unimplemented`。本裁决取代 v0.2 第一阶段评审（2026-11-30；原文为外部归档，不随仓库分发）中 V2-P10 的"双解析路径 / 新旧互通测试"部分。
 
 **理由**：
 
