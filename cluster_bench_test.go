@@ -156,6 +156,32 @@ func (p *clusterPair) spec() connect.Spec {
 	return connect.Spec{Procedure: p.procedure, StreamType: connect.StreamTypeUnary}
 }
 
+// awaitService retries probe until the service is reachable, and returns how
+// long that took. A test that publishes right after Mount otherwise races route
+// interest propagation: a fresh subject's interest needs one round trip to
+// reach another node, and until it does nats-server answers 503, which this
+// package maps to Unavailable. Any other error fails immediately, and running
+// out of budget means the service never became reachable rather than slowly so.
+func awaitService(tb testing.TB, budget time.Duration, probe func(context.Context) error) time.Duration {
+	tb.Helper()
+	start := time.Now()
+	for attempt := 1; ; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := probe(ctx)
+		cancel()
+		if err == nil {
+			return time.Since(start)
+		}
+		if connect.CodeOf(err) != connect.CodeUnavailable {
+			tb.Fatalf("readiness probe attempt %d: %v", attempt, err)
+		}
+		if time.Since(start) > budget {
+			tb.Fatalf("service not reachable within %s (%d attempts): %v", budget, attempt, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // TestClusterEndpoints reports which server each seed URL lands on. It is
 // useful when a run mislabels same-node and cross-node timings.
 func TestClusterEndpoints(t *testing.T) {

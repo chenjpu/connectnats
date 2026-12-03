@@ -49,6 +49,17 @@ func TestClusterPoolCrossNodeUnary(t *testing.T) {
 	serverURL, clientURL := clusterURLs2(t)
 	pair := newClusterPair(t, clientURL, serverURL, "pool-cross-node-unary")
 
+	// Wait until the service is reachable before counting calls, so the first
+	// publish cannot lose the route interest propagation race and turn this into
+	// a test of NATS subscription timing.
+	if d := awaitService(t, 10*time.Second, func(ctx context.Context) error {
+		var res wrapperspb.StringValue
+		return pair.client.CallUnary(ctx, pair.spec(),
+			&wrapperspb.StringValue{Value: "ready"}, &res)
+	}); d > 0 {
+		t.Logf("service interest ready after %s", d)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	var res wrapperspb.StringValue
@@ -76,6 +87,21 @@ func TestClusterPoolLowSubscriptionLimit(t *testing.T) {
 
 	pair := newClusterPair(t, clientURL, serverURL, "pool-low-subs")
 	baseline := pair.serverConn.NumSubscriptions()
+
+	// One successful call first. A freshly mounted service has a new subject
+	// whose interest needs one route round trip to reach the node the client
+	// publishes to; until then nats-server answers 503, which this package maps
+	// to Unavailable. Readiness is bounded and retried, so a burst that starts
+	// after this point is a property of the pool rather than of the propagation
+	// window. Firing immediately and retrying the burst would hide the window
+	// without proving anything.
+	if d := awaitService(t, 10*time.Second, func(ctx context.Context) error {
+		var res wrapperspb.StringValue
+		return pair.client.CallUnary(ctx, pair.spec(),
+			&wrapperspb.StringValue{Value: "ready"}, &res)
+	}); d > 0 {
+		t.Logf("service interest ready after %s", d)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -169,23 +195,54 @@ func TestClusterPoolFootprintAcrossNodes(t *testing.T) {
 	release := make(chan struct{})
 	client, serverConn, spec := newClusterBlockingPair(t, clientURL, serverURL, started, release)
 
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
 	baseline := serverConn.NumSubscriptions()
 	errs := make(chan error, calls)
 	var wg sync.WaitGroup
-	for i := 0; i < calls; i++ {
+	call := func() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			var res wrapperspb.StringValue
-			errs <- client.CallUnary(context.Background(), spec,
+			errs <- client.CallUnary(ctx, spec,
 				&wrapperspb.StringValue{Value: "hi"}, &res)
 		}()
 	}
-	for i := 0; i < calls; i++ {
+
+	// Burn calls until one handler actually starts. A freshly mounted service
+	// has a new subject whose interest needs one route round trip to reach the
+	// node the client publishes to; until then nats-server answers 503, which
+	// this package maps to Unavailable. The call that reaches the handler is
+	// kept in flight, so the burst below still holds `calls` handlers and the
+	// subscription assertion is unchanged.
+	deadline := time.Now().Add(10 * time.Second)
+	for attempt := 1; ; attempt++ {
+		call()
+		select {
+		case <-started:
+		case err := <-errs:
+			if connect.CodeOf(err) != connect.CodeUnavailable {
+				t.Fatalf("readiness probe attempt %d: %v", attempt, err)
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("service not reachable within 10s (%d attempts): %v", attempt, err)
+			}
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		break
+	}
+
+	for i := 1; i < calls; i++ {
+		call()
+	}
+	for i := 1; i < calls; i++ {
 		select {
 		case <-started:
 		case <-time.After(time.Minute):
-			t.Fatalf("only %d of %d handlers started", i, calls)
+			t.Fatalf("only %d of %d handlers started", i+1, calls)
 		}
 	}
 	if got := serverConn.NumSubscriptions(); got != baseline {
