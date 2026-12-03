@@ -248,9 +248,10 @@ func WithSubjectPrefix(prefix string) Option {
 	return optionFunc(func(settings *options) { settings.subjectPrefix = prefix })
 }
 
-// WithInboxPrefix sets the root of the per-RPC inbox space. It must match the
-// prefix the NATS server uses for client inboxes, which is "_INBOX" unless
-// custom_inbox_prefix is configured server-side. Default "_INBOX".
+// WithInboxPrefix sets the root of the per-RPC inbox space. The client and the
+// server must use the same value: the server validates a request's Reply against
+// it, and the client expects the server's request inbox under it. Default
+// "_INBOX".
 func WithInboxPrefix(prefix string) Option {
 	return optionFunc(func(settings *options) { settings.inboxPrefix = prefix })
 }

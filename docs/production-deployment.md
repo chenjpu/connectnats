@@ -1,0 +1,190 @@
+# 生产部署清单
+
+本文是 `connectnats` 上生产前的可执行检查表。它不重复协议细节，只把「配错会怎样、怎么在部署时发现」写清楚；线格式见 [protocol.md](protocol.md)，权限矩阵的推导见 [design.md](design.md) §12.2，取消的可信边界见 [protocol.md](protocol.md) §13.3。
+
+所有阈值与默认值对应当前预览版（协议 v1）。发布数字仍只代表本机 loopback，不是跨机器承诺。
+
+## 1. 最小可行清单
+
+| 项 | 默认 | 上生产前必须确认 |
+|---|---|---|
+| 账号 | — | 一个应用一套 NATS 账号；调用方与服务端可以是不同用户，但不能与无关应用共享可写前缀 |
+| subject 前缀 | `connect.rpc` | 同一账号内多个应用不共用前缀；改前缀时两侧同时改 |
+| queue group | `connectnats` | 同一服务的所有副本用同一个值；不同服务/不同部署不共用 |
+| inbox 前缀 | `_INBOX` | 客户端与服务端两侧一致；不一致时客户端只看得到 `DeadlineExceeded` |
+| 发布权限 | — | `Mount` 只能发现订阅被拒；发布被拒表现为 `DeadlineExceeded`，必须跑真实调用验收 |
+| `max_payload` | 1 MiB | 要收大于 1 MiB 的消息时先调大服务端；本库的 4 MiB 接收上限不会突破它 |
+| `max_subscriptions` | 不限 | 至少覆盖 `2S+1`（`S` 为每个实例挂载的服务数；启用 `$SRV` 为 `2S+2`） |
+| deadline | — | 一元调用必须带 deadline；流式依赖 keepalive（默认 30s/90s） |
+| 重试 | 不自动重试 | 有副作用的调用必须带业务幂等键；`StreamID` 不能当幂等键 |
+| 退出 | — | 先 `Service.Shutdown(ctx)`，再关闭自己持有的 `*nats.Conn` |
+| 日志 | 关闭 | 开启 `WithLogger` 后确认不输出凭据；不要在生产开 nats.go 的协议级 trace |
+
+## 2. 账号与 ACL
+
+### 2.1 宽松矩阵（先照抄，再考虑收窄）
+
+| 主体 | publish | subscribe |
+|---|---|---|
+| 客户端 | `<prefix>.>`、`<inboxPrefix>.>` | `<inboxPrefix>.>` |
+| 服务端 | `<inboxPrefix>.>` | `<prefix>.>`、`<inboxPrefix>.>` |
+
+两侧都需要 inbox 空间的**双向**权限。只给「客户端 subscribe、服务端 publish」会在流式调用的第二帧起失败：客户端的 `close-send`/`credit`/`cancel` 要发往服务端分配的 `reqInbox`。
+
+一元的权限更少：请求走 `<prefix>.<service>.<method>`，响应走客户端自己的 respInbox，不需要客户端向 `<inboxPrefix>.>` 发布。但同一个 `Transport` 通常也承载流式调用，按完整矩阵配置更省事。
+
+### 2.2 收窄矩阵
+
+当部署能保证 inbox 恰好 4 个非空 token（`<inboxPrefix>.<owner>.<stream>.{req,resp}`）时，可以按方向与 token 收窄：
+
+| 主体 | publish | subscribe |
+|---|---|---|
+| 客户端 | `<prefix>.<service>.>`、`<inboxPrefix>.*.*.req` | `<inboxPrefix>.*.*.resp` |
+| 服务端 | `<inboxPrefix>.*.*.resp` | `<prefix>.<service>.>`、`<inboxPrefix>.*.*.req` |
+
+`<prefix>.<service>.>` 同时覆盖方法 subject 与 `_cancel.>` 子树。若 `inboxPrefix` 自身含 `.`，或允许自研客户端生成更深的 subject，必须退回 2.1 的宽松规则，否则合法帧会被 ACL 拒绝。
+
+`acl_test.go` 的 `TestACLNarrowPermissionsCarryEveryStreamType` 用这份收窄矩阵跑通四种流型；`TestACLPermissionGaps` 钉住两类失败模式。
+
+### 2.3 `allow_responses`
+
+`allow_responses` 只对本端收到的请求授予「回给该 Reply」的权限，默认**每个请求 1 条响应**。
+
+- 一元调用：1 条响应，默认值够用。
+- 服务端流/双向流：服务端要发多条响应，必须调大 `max`，或直接显式授予 `publish: <inboxPrefix>.*.*.resp`。
+- 客户端：流式的后续帧不是对 `open` 的响应，`allow_responses` 覆盖不到，必须显式授予 `publish: <inboxPrefix>.*.*.req`。
+
+### 2.4 失败模式
+
+| 被拒的权限 | 表现 | 发现时机 |
+|---|---|---|
+| 客户端响应池订阅 | `NewTransport` 返回 `PermissionDenied` | 启动时 |
+| 服务端方法 / `_cancel` / 请求池订阅 | `Mount` 返回 `PermissionDenied` | 启动时 |
+| `$SRV.>` 订阅 | `Mount` 返回 `PermissionDenied` | 启动时 |
+| 服务端响应发布 | `Mount` 成功；调用等到 deadline，报 `DeadlineExceeded`；服务端连接同时报权限错误 | 第一次真实调用 |
+| `$SRV` 应答发布 | `Mount` 成功；`$SRV.PING` 无应答 | 第一次 `nats micro ls` |
+| 客户端请求发布 | 调用等到 deadline，报 `DeadlineExceeded` | 第一次真实调用 |
+
+因此**启动成功不等于权限正确**。上线后必须从每个网络分段各跑一次一元与一次流式调用。
+
+### 2.5 取消边界
+
+取消 subject 是 `<prefix>.<service>._cancel.<streamID>`，`streamID` 从请求的 `Reply` 推导，不携带调用者身份。服务端验 service token，但它只是作用域、不是凭据。
+
+能取消的前提是「看得到请求 + 能写目标服务的 `_cancel.>`」。生产上靠账号与 ACL 约束：
+
+- 一个应用一套账号，调用方 `subscribe` 只到自己的 inbox；
+- 不要把 `<prefix>.>` 的发布权限给无关应用；
+- 接受残余风险：同应用内被攻陷的客户端可以伪造取消，也能直接发请求。
+
+细节、实测与未采纳的将来选项见 [protocol.md](protocol.md) §13.3 与 [decisions.md](decisions.md)「Q3 补充：取消的可信边界」。
+
+## 3. subject 前缀与 queue group
+
+- **前缀隔离**：所有 RPC subject 是 `<prefix>.<service>.<method>`。默认 `connect.rpc`；多应用共用一个账号时，每个应用用独立前缀（如 `acme.rpc`、`jobs.rpc`），否则 ACL 的 `<prefix>.>` 会天然互相开放。
+- **方法名保留**：方法名不得以 `_cancel/` 开头，`Mount` 以 `InvalidArgument` 拒绝；名字恰好是 `_cancel` 仍合法。
+- **queue group 按服务加后缀**：实际队列组是 `<WithQueueGroup>-<service>`。因此同一服务的所有副本必须配置相同的 `WithQueueGroup`；不同服务即使 subject 子树重叠也不会互相抢消息。
+- **不同部署不共用队列组**：蓝绿发布、灰度或两个独立环境如果共享账号，用不同的 group 值，否则两个版本会均分流量，而不是按你的发布策略分流。
+- **`_cancel` 与 `$SRV` 不参与 queue group**：每个实例都要看到取消；每个实例都要独立应答发现请求。订阅足迹因此随实例数增长，但不随并发增长。
+
+## 4. inbox（`_INBOX`）
+
+- 客户端池订阅是 `<inboxPrefix>.<transportToken>.*.resp`；服务端池订阅是 `<inboxPrefix>.<instanceToken>.*.req`，每实例一条、与并发无关。
+- `WithInboxPrefix` 必须在客户端与服务端两侧一致（默认 `_INBOX`）。服务端用这个前缀校验请求的 `Reply`；不一致时请求被拒，而错误又发不回不合法前缀，调用方只看到 `DeadlineExceeded`。若部署改写了 inbox 根，两侧同时改，并按 2.2 重新核对 ACL。
+- 收窄 ACL 的 `*.*.req` / `*.*.resp` 假设前缀不含点、且 subject 恰好 4 个 token；改前缀或自研客户端前先核对。
+- NATS 的 `allow_responses` 不能替代服务端生成的请求 inbox：它只覆盖「回复收到的请求」，而服务端请求池是服务端自己订阅的 subject。
+
+## 5. 尺寸与订阅预算
+
+两个上限不是同一个旋钮，先撞到的通常是 NATS 服务端那个：
+
+| 上限 | 默认 | 由谁决定 | 超出时 |
+|---|---|---|---|
+| `max_payload` | 1 MiB | NATS 服务端 | 发送方在发布前被 nats.go 拒绝，`ResourceExhausted` |
+| `WithReadMaxBytes` | 4 MiB | 本库 | 解压后超过即 `ResourceExhausted` |
+
+- **有效接收上限 = `min(WithReadMaxBytes, conn.MaxPayload())`**。要收 4 MiB 必须先调大服务端 `max_payload`；`NewTransport`/`Mount` 检测到倒挂且配置了 logger 时打一条 WARN，但不失败。
+- **header 计入 `max_payload`**：nats.go 按 `len(payload)+len(headers)` 预检。大 metadata 会提前触发上限。
+- **每流未消费上界** = `min(WithWindow × 有效接收上限, WithStreamMaxBytes)`。默认窗口 16，`WithStreamMaxBytes` 关闭；服务端总量上界约为 `WithMaxConcurrentCalls × 每流上界`，默认 1024 时这是上界而非常态。
+- **内存敏感部署**显式收窄 `WithMaxConcurrentCalls` 或设置 `WithStreamMaxBytes`，不要依赖默认值。
+- **订阅足迹**：每个 `Service` 实例 `2S+1`（`S` 个方法 subject + `S` 个 `_cancel.>` + 1 个请求池），启用 `$SRV` 为 `2S+2`；每个 `Transport` 恒为 1。把连接级 `max_subscriptions` 配到至少这个数；客户端与服务端共用一条连接时按两者之和配置。
+- **v1 不分块**：超过 `max_payload` 的消息直接失败，没有 chunk 回退。
+
+`Service.SubscriptionCount()` 与 `Transport.SubscriptionCount()` 可用于启动自检；`Close`/`Shutdown` 后应为 0。
+
+## 6. `$SRV` 发现（可选）
+
+`WithMicroDiscovery` 默认关闭，关闭时零订阅、零行为变化。启用时每个 `Service` 增加一条 `$SRV.>` 纯订阅（不参与 queue group），并读取 `Metrics` 的 `StreamEnded` 生成 `num_requests`/`num_errors`。
+
+- 服务端需要 `subscribe: $SRV.>`，以及能向请求方 `Reply` 发布：通常是 `publish: _INBOX.>`，或账号开启 `allow_responses`。只给订阅时 `Mount` 成功，但 `$SRV.PING` 永远无应答。
+- 同一账号内，同一个发布名只应有一个 connectnats 适配器应答；否则监控方会收到多条应答。若另有 `nats.go/micro` 服务使用同名，也是同样的运维前提。
+- `MicroConfig.Version` 必填；发布名重名、覆写名非法、版本为空都会让 `Mount` 以 `InvalidArgument` 失败。
+- 它不改变 v1 线协议，也不替代 NATS 自身的鉴权、TLS 与账号体系。完整说明见 [micro-adapter.md](micro-adapter.md) §7。
+
+## 7. 连接、重连与所有权
+
+- 库**不关闭**传入的 `*nats.Conn`；连接所有权归调用方。`Transport.Close`/`Shutdown` 只退订并结束在飞调用。
+- TLS、账号、NKey/JWT、凭据轮换全部由 NATS 连接层负责，传输层不重复鉴权。
+- 建议显式配置 nats.go 的连接参数，而不是依赖默认值：
+  - `nats.MaxReconnects`（`-1` 为无限）、`nats.ReconnectWait`；
+  - `nats.ReconnectBufSize`：断线期间发布缓冲的上界，溢出后发布会失败并以 `Unavailable` 结束；
+  - `nats.Timeout`、`nats.PingInterval`/`MaxPingsOut`。
+- **重连语义**：nats.go 自动重连并恢复同一条池订阅；服务端不需要重建池。
+  - 断线期间的消息可能丢失；跨重连的流若序号缺口，以 `DataLoss` 结束。
+  - 服务端实例与流的订阅一并消失（进程重启）时，旧流在 keepalive 超时内以 `Unavailable` 结束，不会挂起。
+  - 重连完成后，新的一元调用与流式调用正常；旧流不续传。
+  - 指标 `ReconnectFailure` 只在「终止码为 `Unavailable` 且流释放时连接仍在重连」时为真，用于区分重连失败与普通业务不可用。
+- `WithKeepalive(0, 0)` 关闭保活后，静默死亡的peer只能靠调用 ctx 或 NATS 连接关闭发现；一般不要在生产关闭。
+
+## 8. deadline 与幂等
+
+- **一元调用必须带 deadline**。单消息一元没有可往返的帧：响应丢失时 `Receive` 只会等响应或 ctx，没有 deadline 就永久阻塞。v1 不加看门狗，因为它无法区分「慢」与「丢」。
+- 流式调用有 keepalive 兜底（默认 30s/90s），但业务仍应设置整体 deadline，避免慢消费者无限占用并发槽。
+- 传输层不自动重试，也不提供「可安全重试」标志。是否重试由调用方或拦截器按 `connect.Code` 与 `Spec.IdempotencyLevel` 决定。
+- 有副作用的调用必须携带业务幂等键。`StreamID` 只用于日志关联，跨重试不稳定。
+- `Unavailable`/`Canceled`/`DataLoss` 都可能是「handler 已提交、响应丢失」；`DataLoss` 只表示消息缺失，不能推断「服务端未执行」。六阶段表见 [README](../README.md#结果不确定性与重试)。
+
+## 9. 滚动升级与退出
+
+`Service.Shutdown(ctx)` 的顺序是：退订方法与请求池（新调用得到 503 → `Unavailable`）→ 对活跃流发 `end` + `Unavailable` 并取消 handler ctx → flush → 等待 handler 返回；ctx 到期则提前返回。并发或重复调用共享同一次完成。
+
+推荐的发布顺序：
+
+1. 先启动新副本，确认 `Mount` 成功、`Service.SubscriptionCount()` 符合预期，并已完成一次真实调用。
+2. 给旧副本一个小于编排器 grace period 的 `Shutdown` 预算（例如 grace 30s，预算 20s）。
+3. `Service.Shutdown(ctx)` 返回后，再关闭自己持有的 `*nats.Conn`；需要时用 `conn.Drain()` 收尾其他订阅。
+4. 旧副本退出时，在途调用收到 `end` + `Unavailable`；客户端重试到同一 queue group 的其他副本即可成功，不需要等待连接级信号或重连。
+5. 客户端进程退出用 `Transport.Shutdown(ctx)`（有预算）或 `Close()`（无限等）；它会发布 best-effort 取消，让对端 handler 尽快停止。
+
+没有 gRPC 式 GOAWAY：NATS 没有共享连接与流序，`Unavailable` 就是唯一的重试信号。蓝绿/灰度务必用不同的 queue group，否则新版本会直接分走一半流量。
+
+## 10. 日志与敏感信息
+
+- `WithLogger` 默认关闭。开启后记录协议违规与 handler panic：协议记录含 `stream`、`procedure`、`subject`（open subject）、`code`、`error`；panic 记录含 panic 值与堆栈。
+- 预期结果（取消、deadline、对端断开）不记录，避免正常流量刷日志。
+- `ClientInfo.ServerURL` 使用 `ConnectedUrlRedacted()`，密码已脱敏；`PeerAddr` 留空是有意为之，NATS 不暴露发布者地址。
+- 库不会记录连接凭据、JWT、NKey seed，也不会把 inbox 内的实例 token 当作身份。但**不要**把凭据、完整 creds 文件内容或带密码的连接 URI 打进自己的日志。
+- nats.go 的 `Trace`/`Debug` 会打印协议级收发内容；生产不要开启，除非已确认输出不含凭据。
+- 业务 handler 的错误信息会随 `end` 回传（受大小降级规则约束）。不要把 token、密码或内部地址放进错误 message；完整错误留在服务端日志即可。
+
+## 11. 上线后验收
+
+按网络分段（同机、同可用区、跨可用区，若存在网关则经过网关）各做一次：
+
+1. 一元调用：带 deadline，确认 `CodeOK`，记录 RTT。
+2. 服务端流：确认能收到多条响应并正常结束，验证 `allow_responses` 的 `max` 或显式响应发布权限。
+3. 双向流：确认两个方向都能发，`CloseSend` 后仍能收完剩余响应。
+4. 取消：调用方 cancel 后，服务端 `StreamEnded` 在合理时间内出现，code 为 `Canceled`。
+5. 拒绝路径：故意去掉一条发布权限，确认现象是 `DeadlineExceeded` 而不是静默成功。
+6. 观察 `Transport.Metrics()` / `Service.Metrics()`：`Subscriptions` 与预期一致，`ReconnectFailure`、`DroppedMessages`、`ProtocolErrors` 没有异常增长。
+
+## 12. 尚未验证
+
+以下不是配置项，而是当前测试覆盖不到的环境；不要把本文当作这些场景的承诺：
+
+- route / leaf 拓扑与跨集群 subject 传播；
+- 网络分区、跨机器 RTT、网关对 `_cancel.>` 的限流；
+- 真实 24 小时流量与跨机器长稳（本仓库只有本机 loopback 基准与可选的夜间 soak）；
+- 不同版本客户端与服务端混跑（v1 明确不承诺跨版本互通）。
+
+环境具备后，先按 [development-plan.md](development-plan.md) 的 P16-H/P16-R 补齐故障用例，再更新本文。

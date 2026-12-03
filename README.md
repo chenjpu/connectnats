@@ -290,6 +290,7 @@ CI 另外跑 `go test -race -count=1 -timeout=20m ./...`。`-race` 需要 cgo：
 | [docs/micro-adapter.md](docs/micro-adapter.md) | `$SRV` 发现适配器（1.0.0，opt-in，默认关闭）的设计与取舍 |
 | [docs/observability.md](docs/observability.md) | 用 `otelconnect` 接入 OpenTelemetry：接线、默认行为、NATS 专有属性与开销 |
 | [docs/stream-lifecycle.md](docs/stream-lifecycle.md) | 四种流型的终止原因、对端通知、清理与注册表不变量，以及已声明缺口 |
+| [docs/production-deployment.md](docs/production-deployment.md) | 生产部署清单：账号与 ACL、前缀与队列组、inbox、尺寸与订阅预算、重连、滚动升级、日志与验收 |
 | [docs/dev-environment.md](docs/dev-environment.md) | 本机工具链、提交前门禁、Windows 坑与 WSL `-race` 路径 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更与 `v0.9.0` 预览说明 |
 
