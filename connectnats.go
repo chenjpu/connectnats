@@ -80,6 +80,11 @@ type options struct {
 	logger            *slog.Logger
 	metrics           Metrics
 	micro             *microConfig
+
+	// compressionList is derived once from compressors by newOptions. Every
+	// publish advertises it and every open validates against it, so rebuilding
+	// the slice per call was pure garbage. Callers must treat it as read-only.
+	compressionList []string
 }
 
 // newOptions applies opts on top of the defaults and validates the result.
@@ -109,6 +114,7 @@ func newOptions(opts []Option) (*options, error) {
 	if err := settings.validate(); err != nil {
 		return nil, err
 	}
+	settings.compressionList = settings.buildCompressionNames()
 	return settings, nil
 }
 
@@ -223,8 +229,14 @@ func (o *options) compressor(name string) connect.Compressor {
 }
 
 // compressionNames returns the registered compression names. identity is
-// implicit and never listed.
+// implicit and never listed. The result is precomputed by newOptions and
+// shared, so callers must treat it as read-only.
 func (o *options) compressionNames() []string {
+	return o.compressionList
+}
+
+// buildCompressionNames is the one-time construction behind compressionNames.
+func (o *options) buildCompressionNames() []string {
 	names := make([]string, 0, len(o.compressors))
 	for _, compressor := range o.compressors {
 		names = append(names, compressor.Name())
