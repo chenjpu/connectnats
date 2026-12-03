@@ -533,7 +533,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P16-K | P1 | 预览期定位：README/`CHANGELOG`/发布清单改为 `v0.9.0` 预览，soak 记为未通过，补 issue 反馈入口；第 3 节发布动作推迟到反馈期后 | 三处文案一致；不打 tag、不建 Release | 已完成（`25d0b33`；soak 行已在 1h 复验后更新为通过） |
 | V2-P16-L | P0 | soak 判据：瞬时 goroutine 数由在飞流支配（每次调用 4–6 个），阈值 8 小于噪声；改为停负载、等在飞调用退完再采样，阈值不放宽 | 静止态两次采样差值 0 或个位数，且与时长无关 | 已完成（`5200b92`；10s 普查 44–66 无趋势；本机 3m 与 8m 均 29 → 29、heap 2 MiB → 2 MiB；1h 已由 run `47007005925` 复验通过，`soak` job 60.8m success） |
 | V2-P16-M | P0 | 取消的负向测试：伪造 streamID、重放、跨服务取消、取消风暴；把 Q3「取消的可信边界」的部署前提写成可断言用例 | 每个负向用例的失败模式有断言；`protocol.md` §13.3 与 `acl_test.go` 一致 | 已完成（`2088b2e`；六类用例见 `cancel_negative_test.go`。补用例时发现并修掉一处真实缺口：`dispatchCancel` 原先不比对 subject 里的 service token，同一 `Service` 挂多个服务时跨服务取消可达；现按调用的注册服务名限定作用域，理由见 `decisions.md`「取消的服务 token 收紧」。`protocol.md` §13.3 与 §14 条目 31 已同步） |
-| V2-P16-N | P1 | 终止与清理不变量：终止原因不被覆盖、cleanup 幂等、metrics 只结束一次、goroutine/路由/池映射释放；新增 `docs/stream-lifecycle.md` | 并发终止矩阵（连接关闭 / deadline / cancel / peer end 同时发生）有测试；`cancelRoutes`（`sync.Map`，`server.go:94`）要可观测——计数或测试钩子，断言 handler 结束与并发终止后归零，否则「路由映射已释放」无法断言 | 待办（`state_matrix_test.go` 钉的是 `protocol.md` §12 帧接受表，不是终止矩阵） |
+| V2-P16-N | P1 | 终止与清理不变量：终止原因不被覆盖、cleanup 幂等、metrics 只结束一次、goroutine/路由/池映射释放；新增 `docs/stream-lifecycle.md` | 并发终止矩阵（连接关闭 / deadline / cancel / peer end 同时发生）有测试；`cancelRoutes`（`sync.Map`，`server.go:94`）要可观测——计数或测试钩子，断言 handler 结束与并发终止后归零，否则「路由映射已释放」无法断言 | 已完成（`b8bf6b7`；`termination_matrix_test.go` 覆盖四流型 × deadline/cancel/连接关闭/`Service.Shutdown`/`Transport.Close` 五原因，测试内 `syncMapLen` 对 `cancelRoutes`/`poolRoutes`/`routes` 计数，无需生产钩子；矩阵发现并修复一元 `abort` 不发布取消、一元对端取消记 `Unknown` 两处不一致。`docs/stream-lifecycle.md` 记录矩阵、注册表清单与「单消息一元 + 连接断开只能等 deadline/Shutdown」缺口） |
 | V2-P16-O | P1 | 客户端响应池丢弃观测：`Transport.runPool` 读 `sub.Dropped`，与 `server.go` 的 `nextPoolDrop` 对称；计数变化即作废在飞调用并暴露日志/指标 | 注入丢弃用例；两端行为一致 | 已完成（`b259909`；`Transport.runPool` 读 `sub.Dropped`，与服务端共用 `nextPoolDrop` 与订阅建立代码。`TestTransportRunPoolAbortsCallsOnNewDropOnce` 钉住累计计数只触发一次，`TestTransportPoolDropKeepsAcceptingCalls` 钉住丢弃不关闭池、新调用仍可服务；`observability.md` §8 写明与 `DeadlineExceeded` 的区分及「安静的池不轮询」这一限制） |
 | V2-P16-P | P1 | 生产部署规范 `docs/production-deployment.md`：Account/ACL、subject 前缀隔离、queue group 命名、`_INBOX`、`$SRV`、`max_payload`、`max_subscriptions`、`allow_responses`、重连、deadline 与幂等、滚动升级、日志禁 token、取消边界 | 可执行清单；与 `design.md` §12、`micro-adapter.md` §7 一致 | 待办 |
 | V2-P16-Q | P2 | 一元调用阶段诊断：Created / Sent / Responded 只作为日志与指标字段；不改公开错误码，`DeadlineExceeded` 与 `Unavailable` 语义不变。**阶段上限只能是「已交给本地连接」**：`Send` 走 nats.go 缓冲写且不做逐调用 `Flush`，服务端是否收到无法得知，故字段不得命名或文档化为 `Published` | `StreamEnded` 或日志能区分「已交给连接但无响应」与「未发送」；两者现有错误码已分别是 `DeadlineExceeded` 与 `Unavailable` | 待办（外部评审 P0 建议降级采纳，理由见 `decisions.md`「外部评审分诊」） |
@@ -545,7 +545,7 @@ go test -run Example ./...        # 文档示例可编译
 
 **建议顺序**：先 A/B 解除发布链路阻塞，再 C/D/E/F 补生产语义，最后 G/H。A 的模块路径与 F 的默认值需要用户裁决；C 的看门狗是否新增 API 也需要裁决。V2-P14-A 已按「备份裁决」取消，不在此表重复。
 
-**2026-12-03 追加**：K/L/M/O 已完成（预览定位、soak 判据修复、取消负向用例、客户端响应池丢弃观测）。M 是发布前唯一的 P0 安全项，已完成并顺带收紧跨服务取消的作用域；N/P 在预览期内完成，Q/R/S 是 P2 诊断、故障用例与文档归档；T/U/V 是预览期内的分配与可观测性收尾。M…V 的取舍理由见 `decisions.md`「外部评审分诊（2026-12-03）」与「收包 header 零拷贝」。
+**2026-12-03 追加**：K/L/M/N/O 已完成（预览定位、soak 判据修复、取消负向用例、终止矩阵、客户端响应池丢弃观测）。M 是发布前唯一的 P0 安全项，已完成并顺带收紧跨服务取消的作用域；N 补齐四流型 × 五终止原因的矩阵，并修复一元中止不通知对端与对端取消记 `Unknown` 两处不一致；P 在预览期内完成，Q/R/S 是 P2 诊断、故障用例与文档归档；T/U/V 是预览期内的分配与可观测性收尾。M…V 的取舍理由见 `decisions.md`「外部评审分诊（2026-12-03）」「终止矩阵的两处修正」与「收包 header 零拷贝」。
 
 **与发布清单的关系**：A/B 是 `v1.0-release-checklist.md` §2 解除搁置的前置条件；A 的 proxy 核对对应 §3；C/D/E/F 的结论要回填 §1 的证据列；G 完成前不认为「文档与实现一致」这一项真正通过。
 
