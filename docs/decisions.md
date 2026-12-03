@@ -1283,6 +1283,14 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 **未做**：把 `connect.CallInfo` 与 `ClientInfo` 合并成一次分配。`CallInfo` 是 connect 的类型，`TransportInfo any` 只能再存一个指针；要合并必须把一方嵌进另一方，改不了上游类型。收益约一次 134 B 分配，不抵这个约束。
 
+### OTel 示例放在主 module（V2-P16-U，2026-12-03）：用构建图换持续编译
+
+**备选**：独立嵌套 module `example/otel`（自带 `go.mod` + `replace ../..`），库的 `go.mod` 就不会出现 OTel。
+
+**裁决**：放在主 module。嵌套 module 不会被 `go build ./...`、`go vet ./...`、`go test ./...` 与 CI 覆盖，示例会随 API 漂移；`replace` 又让它在本地看起来一直通过，发布后仍要单独维护。代价是 `connectrpc.com/otelconnect` 与 OTel SDK 进入本 module 的直接依赖，但它们只被 `example/otel` import，库本身的 import 图不增加，用户项目 `go mod tidy` 也只保留自己用到的包。
+
+三个接线默认行为（远端 span 默认不可信、客户端流 client span 等 ctx 取消、`rpc.system.name` 非 semconv 枚举）是上游行为，理由与验证方式写在 `docs/observability.md`，不在库里加补偿逻辑。
+
 
 
 
