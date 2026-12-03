@@ -156,6 +156,25 @@ func TestCanonicalizeHeaders(t *testing.T) {
 	requireCode(t, err, connect.CodeInternal)
 }
 
+// TestCanonicalizeHeadersAliasesCanonicalInput pins the zero-copy fast path:
+// when every key is already canonical the input map is returned unchanged, so
+// a received message is not copied. Callers must treat the result as read-only.
+func TestCanonicalizeHeadersAliasesCanonicalInput(t *testing.T) {
+	t.Parallel()
+	in := map[string][]string{
+		headerFrame: {"open"},
+		"X-Custom":  {"a"},
+	}
+	got, err := canonicalizeHeaders(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in["X-Probe"] = []string{"1"}
+	if _, ok := got["X-Probe"]; !ok {
+		t.Fatal("canonicalizeHeaders copied an already-canonical map")
+	}
+}
+
 func TestSetHeaderBool(t *testing.T) {
 	t.Parallel()
 	headers := map[string][]string{}

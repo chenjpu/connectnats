@@ -539,10 +539,11 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P16-Q | P2 | 一元调用阶段诊断：Created / Sent / Responded 只作为日志与指标字段；不改公开错误码，`DeadlineExceeded` 与 `Unavailable` 语义不变。**阶段上限只能是「已交给本地连接」**：`Send` 走 nats.go 缓冲写且不做逐调用 `Flush`，服务端是否收到无法得知，故字段不得命名或文档化为 `Published` | `StreamEnded` 或日志能区分「已交给连接但无响应」与「未发送」；两者现有错误码已分别是 `DeadlineExceeded` 与 `Unavailable` | 待办（外部评审 P0 建议降级采纳，理由见 `decisions.md`「外部评审分诊」） |
 | V2-P16-R | P2 | 两个本地可测的故障用例（不需要跨机器）：Client 与 Server 同时重连（现只有单侧：`TestCallsResumeAfterNATSRestart`）；慢消费者持续存在时另一个 Stream 的资源边界是否不受影响（现 `TestSendStallTimeout*` 只测单流） | 两个用例各有失败模式断言；跨机器的分区 / route 切换 / leaf / RTT 仍归 P16-H | 待办（其余 6 个故障场景已由 `fault_test.go`、`reconnect_test.go`、`shutdown_test.go`、`transport_close_test.go`、`stall_test.go` 覆盖） |
 | V2-P16-S | P2 | 评审类文档不入库：把 `docs/v0.2-rfc-phase1-review.md` 移到仓库外归档（`_archive/v0.2-rfc-inputs`），`decisions.md` 里按行号 supersede 的引用改为描述性表述 | 仓库内不再有评审原文；不留死链；`docs/v0.2-gap-analysis.md` 因仍被当作当前证据引用而留在原地 | 已完成（2026-12-03；归档说明见仓库外 `README.md`） |
+| V2-P16-T | P2 | 收包 header 零拷贝：`canonicalizeHeaders` 在键已全部规范时直接返回入参（nats.go 每条消息新建 Header 且不复用、不改写），不再为每帧/每调用复制一份只读 map | 键非规范或非规范重名仍走原路径并报 `Internal`；`TestCanonicalizeHeadersAliasesCanonicalInput`；`BenchmarkParseFrame` 448→48 B/op、3→1 allocs | 已完成（2026-12-03；`Unary` −18% 字节、`BidiPingPong` −23%，数字与理由见 `decisions.md`「收包 header 零拷贝」） |
 
 **建议顺序**：先 A/B 解除发布链路阻塞，再 C/D/E/F 补生产语义，最后 G/H。A 的模块路径与 F 的默认值需要用户裁决；C 的看门狗是否新增 API 也需要裁决。V2-P14-A 已按「备份裁决」取消，不在此表重复。
 
-**2026-12-03 追加**：K/L 已完成（预览定位、soak 判据修复）。M 是发布前唯一的 P0 安全项；N/O/P 在预览期内完成，Q/R/S 是 P2 诊断、故障用例与文档归档。M…S 的取舍理由见 `decisions.md`「外部评审分诊（2026-12-03）」。
+**2026-12-03 追加**：K/L 已完成（预览定位、soak 判据修复）。M 是发布前唯一的 P0 安全项；N/O/P 在预览期内完成，Q/R/S 是 P2 诊断、故障用例与文档归档；T/U/V 是预览期内的分配与可观测性收尾。M…V 的取舍理由见 `decisions.md`「外部评审分诊（2026-12-03）」与「收包 header 零拷贝」。
 
 **与发布清单的关系**：A/B 是 `v1.0-release-checklist.md` §2 解除搁置的前置条件；A 的 proxy 核对对应 §3；C/D/E/F 的结论要回填 §1 的证据列；G 完成前不认为「文档与实现一致」这一项真正通过。
 

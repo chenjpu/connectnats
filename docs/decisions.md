@@ -1263,6 +1263,16 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 **纠正**：评审把「1h soak 未通过」当成唯一发布阻塞并推断长期稳定性有问题。实际是判据噪声（`V2-P16-L`：静止态采样后 3m/8m 都是 29 → 29，`goleak` 通过）。发布说明不得把它写成"曾发生稳定性事故"。
 
+### 收包 header 零拷贝（V2-P16-T，2026-12-03）：省掉的是我们自己制造的复制
+
+**问题**：`canonicalizeHeaders` 以前无条件 `make` 一个新 map。profile 里它占 `BenchmarkUnary` 分配字节的 17.1%、对象的 7%；流式更贵，因为 `parseFrame` 对**每一帧**都走一次（`BenchmarkParseFrame` 448 B/op、3 allocs/op）。
+
+**事实**：nats.go 的 `readMIMEHeader` 对每条消息 `make(Header)`，键按报文原样保留大小写，交付后连接不再复用或改写；值切片本来就是别名（旧实现也只复制 map）。我们自己写出的帧，键全部是规范形式。所以对端正常时，收到的那份 map 已经是要的结果。
+
+**裁决**：一遍校验（合法名 + 是否已规范），全部规范就直接返回入参，否则走原来的复制 + 重名检测。返回值因此**可能别名调用方的 map**，已写进函数注释；四个调用点（`parseFrame`、客户端收响应、服务端收请求两处）都只读。键大小写不规范的帧、以及非规范重名，仍走旧路径并报 `Internal`，负向语义不变（`TestCanonicalizeHeaders`）。
+
+**数字**（同机、交替跑，取各轮最小）：`BenchmarkUnary` 6952→5721 B/op、87→81 allocs；`BenchmarkUnaryParallel` 7223→5972 B/op、84→78；`BenchmarkBidiPingPong` 3548→2735 B/op、50→46；`BenchmarkParseFrame` 448→48 B/op、3→1 allocs、约 490→258 ns/op。口径同其他基准：loopback、单机、broker 与进程同机，非跨机器承诺。
+
 
 
 

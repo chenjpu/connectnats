@@ -59,10 +59,29 @@ func errorf(code connect.Code, format string, args ...any) *connect.Error {
 	return connect.NewError(code, fmt.Sprintf(format, args...))
 }
 
-// canonicalizeHeaders copies headers, canonicalizing every key. It rejects
-// invalid header names and distinct keys that collide after canonicalization:
-// both indicate a broken peer, so they map to CodeInternal.
+// canonicalizeHeaders validates every key and canonicalizes the ones that need
+// it. It rejects invalid header names and distinct keys that collide after
+// canonicalization: both indicate a broken peer, so they map to CodeInternal.
+//
+// When every key is already canonical, the input map is returned as-is: a
+// received NATS message is a fresh map that the connection never reuses or
+// mutates, and every frame this package writes uses canonical names, so the
+// copy would be pure garbage. Treat the result as read-only; it may alias the
+// caller's map.
 func canonicalizeHeaders(headers map[string][]string) (map[string][]string, error) {
+	alreadyCanonical := true
+	for key := range headers {
+		if !validHeaderName(key) {
+			return nil, errorf(connect.CodeInternal, "invalid header name %q", key)
+		}
+		if textproto.CanonicalMIMEHeaderKey(key) != key {
+			alreadyCanonical = false
+			break
+		}
+	}
+	if alreadyCanonical {
+		return headers, nil
+	}
 	out := make(map[string][]string, len(headers))
 	for key, values := range headers {
 		if !validHeaderName(key) {
