@@ -1301,6 +1301,17 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 **用例**（`cancel_negative_test.go`）：未知 streamID、调用完成后重放、跨服务（另一服务同时在途）、100 条并发取消风暴、同账号伪造实时 streamID。前四者断言不生效或只终止一次；最后一个钉住 §13.3 接受的行为——handler 结束、调用者仍等自己的 ctx——避免后人把已声明的边界当 bug 改掉。取消生效的用例同时断言 handler 看到 `context.Canceled`（不是 deadline），以及服务端与客户端 `StreamEnded` 各一次。
 
+### 终止矩阵的两处修正（V2-P16-N，2026-12-03）：路由可计数，一元中止要通知对端
+
+**做法**：不动状态机结构（评审建议的四层拆分已在分诊中驳回），只把终止规则变成可断言的矩阵。`termination_matrix_test.go` 用真实的 `Mount` + `Transport` 跑四种流型 × 五种本地原因；测试内用 `syncMapLen` 对 `cancelRoutes`/`poolRoutes`/`routes` 计数，不为了可观测性给生产代码加钩子。`deadline` 一格的服务端 code 允许 `DeadlineExceeded` 或 `Canceled`：客户端 deadline 到期时会补发 best-effort cancel，而服务端 deadline 从收到请求才开始，两者本来就会竞争，按集合断言比按其中一个掩盖 flake 更诚实。
+
+**发现 1：一元被本地中止时不通知对端。** 帧形态的 `clientStream.abort` 在 `opened && ready` 后发布 cancel，一元形态的 `unaryCall.abort` 只置终端并清理。结果 `Transport.Close`/`Shutdown` 中止一元调用后，handler 继续跑到自己的 deadline 或 `Service.Shutdown`，而帧形态的 handler 立即退出。修复是让 `unaryCall.abort` 发布同一条 `_cancel.<streamID>`；`sent` 之后、`received` 之前才发，连接已断时发布失败并静默。不改变调用者看到的 `Canceled`，只让对端更早知道。
+
+**发现 2：一元对端取消在指标里记成 `Unknown`。** `serverUnaryCall.outcome` 用 `connectErrorOf(context.Canceled)`，而 `context.Canceled` 不是 `*connect.Error`，被包成 `CodeUnknown`。帧形态走 `contextError`，一直是 `Canceled`。改为 `contextError(context.Canceled)`。这个错误只影响 `StreamEnded` 的 code 归桶，不影响调用者（对端取消本来就不发响应）。
+
+**未改**：`connection_close` 下一元 handler 只能等 deadline/`Shutdown`。这不是遗漏，而是单消息一元去掉每调用请求通道后的直接后果（§13.3 的扇出取舍）；给它补通道等于退回帧式一元。矩阵把这条写成显式缺口，`docs/stream-lifecycle.md` §4 记录。
+
+
 
 
 

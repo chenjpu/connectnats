@@ -289,6 +289,7 @@ CI 另外跑 `go test -race -count=1 -timeout=20m ./...`。`-race` 需要 cgo：
 | [docs/v1.0-release-checklist.md](docs/v1.0-release-checklist.md) | 发布门禁清单（当前处于预览期，未打 tag） |
 | [docs/micro-adapter.md](docs/micro-adapter.md) | `$SRV` 发现适配器（1.0.0，opt-in，默认关闭）的设计与取舍 |
 | [docs/observability.md](docs/observability.md) | 用 `otelconnect` 接入 OpenTelemetry：接线、默认行为、NATS 专有属性与开销 |
+| [docs/stream-lifecycle.md](docs/stream-lifecycle.md) | 四种流型的终止原因、对端通知、清理与注册表不变量，以及已声明缺口 |
 | [docs/dev-environment.md](docs/dev-environment.md) | 本机工具链、提交前门禁、Windows 坑与 WSL `-race` 路径 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更与 `v0.9.0` 预览说明 |
 

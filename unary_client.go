@@ -197,6 +197,12 @@ func (c *unaryCall) abort(err error) {
 	}
 	c.cond.Broadcast()
 	c.mu.Unlock()
+	// A frame stream tells the peer it is giving up when the transport aborts
+	// it; a single-message unary call has no frame channel, so it publishes the
+	// same best-effort cancel token instead. Without this the handler keeps
+	// running until its deadline or Service.Shutdown even though no response
+	// can reach the caller any more.
+	c.publishCancel()
 	c.cleanup()
 }
 

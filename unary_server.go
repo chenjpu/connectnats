@@ -230,7 +230,10 @@ func (c *serverUnaryCall) outcome() *connect.Error {
 		return c.publishedErr
 	}
 	if c.peerCanceled {
-		return connectErrorOf(context.Canceled)
+		// contextError, not connectErrorOf: a bare context.Canceled is not a
+		// connect error, and wrapping it as Unknown would misreport every
+		// peer-cancelled unary call in Metrics.
+		return contextError(context.Canceled)
 	}
 	return nil
 }

@@ -1,0 +1,66 @@
+# 流生命周期与终止矩阵
+
+本文回答一个问题：**一次调用结束时，谁先知道、谁被通知、谁负责清理**。它把散落在 `design.md`、`protocol.md` §12/§13.3 与各测试文件里的终止规则收敛成一张表，并说明哪些不变量现在有测试、哪些仍是已声明的缺口。
+
+范围是本地可观察的终止路径；对端正常完成（end frame、一元响应）不在矩阵里，由 `state_matrix_test.go` 与 `protocol.md` §12 的帧接受表覆盖。
+
+## 1. 状态的归属
+
+四层状态各自独立，不能互相替代：
+
+| 层 | 持有者 | 终止的含义 |
+|---|---|---|
+| 应用 | `connect.ClientStream` / `ServerStream` | `Receive` 返回终止错误，或 `Send` 返回 `io.EOF` |
+| 传输 | `clientStream` / `serverStream` / `unaryCall` / `serverUnaryCall` | `terminal`（客户端）或 `endSent`/`aborted`（服务端）置位，之后不再发布数据帧 |
+| 注册表 | `Service.unaryLive`、`Service.streams`、`cancelRoutes`、`poolRoutes`、`Transport.streams`、`Transport.routes` | 条目移除，`Shutdown`/`Close` 的等待条件满足 |
+| 订阅 | `Service.poolSub`、每个服务的方法订阅与 `_cancel.>`、`Transport.poolSub` | 池不再接收消息；`SubscriptionCount()` 归零 |
+
+客户端的终止原因是**本地优先**的：自己的 ctx 到期、传输关闭、池丢失，都会直接决定调用者看到的 code；之后到达的对端帧只被丢弃，不覆盖已记录的原因。服务端的终止原因是**先到先得**的：`endSent`/`aborted` 之后，重复的 end、cancel、deadline 都只保留第一次（`finalize` 的 `finishOnce`、`serverUnaryCall.abortWith` 的 `aborted`）。
+
+`StreamStarted` 与 `StreamEnded` 一一对应：两端的结束路径都在 `cleanupOnce`（或 `finishOnce`）内调用 `streamEnded`，所以并发终止不会产生两条结束记录。`termination_matrix_test.go` 在 20 个格子里逐个断言这一点。
+
+## 2. 本地终止矩阵
+
+四种流型 × 五种本地终止原因。`client code` 是调用者与客户端 `StreamEnded` 共同看到的 code；`服务端 code` 是服务端 `StreamEnded` 的 code。
+
+| 原因 | 谁触发 | client code | 对端是否被通知 | 服务端 code | handler 何时退出 |
+|---|---|---|---|---|---|
+| `deadline` | 调用方 ctx | `DeadlineExceeded` | 是（服务端自己也有同一个 deadline，客户端再补一条 best-effort cancel） | `DeadlineExceeded` 或 `Canceled` | 服务端 deadline 到期，或取消先到 |
+| `cancel` | 调用方 `cancel()` | `Canceled` | 是（`_cancel` / `cancel` 帧） | `Canceled` | 立即 |
+| `connection_close` | 调用方 `*nats.Conn` 关闭 | `Unavailable` | **否**（连接已断，没有通道） | `Unavailable`（由 `Shutdown` 收尾） | 只在 deadline 或 `Service.Shutdown` 时 |
+| `service_shutdown` | `Service.Shutdown` | `Unavailable` | 是（每条在飞调用收到 end/状态） | `Unavailable` | 立即 |
+| `transport_close` | `Transport.Close`/`Shutdown` | `Canceled` | 帧形态与一元形态都发布 cancel | `Canceled` | 立即（连接仍可用时） |
+
+两点需要单独解释：
+
+1. **`deadline` 的服务端 code 有两个合法值。** 客户端在本地 deadline 到期时发一条 best-effort cancel（服务端的 deadline 从收到请求才开始，略晚于客户端），因此服务端可能在自己的 deadline 到期时结束（`DeadlineExceeded`），也可能先收到取消（`Canceled`）。两者都不是错误，矩阵按集合断言，而不是把其中一个当 flake 掩盖。
+2. **`transport_close` 的一元形态曾经不通知对端。** 帧形态在 `abort` 里发布 cancel；一元形态此前只在本地清理，handler 会一直跑到 deadline 或 `Shutdown`。现在 `unaryCall.abort` 与服务端 `abort` 一样发布同一条 best-effort cancel（`_cancel.<streamID>`），两端的终止行为因此一致。连接已断时这条发布会失败，属于 `connection_close` 一行。
+
+## 3. 清理与注册表
+
+一次调用结束必须让下列计数回到基线；矩阵在每个格子结束时（`Shutdown` + `Close` 之后）轮询到全零：
+
+- 服务端：`unaryLive`（受 `mu` 保护）、`len(streams)`、`cancelRoutes`（`sync.Map`，只能 range 计数）、`poolRoutes`（同上）。
+- 客户端：`len(streams)`、`pending`（预留了并发槽但尚未 attach 的调用）、`routes`（`sync.Map`）。
+- 订阅：`Service.SubscriptionCount()` 与 `Transport.SubscriptionCount()` 为 0。
+
+`cancelRoutes` 没有长度，是此前「路由映射已释放」无法断言的原因。矩阵用测试内的 `syncMapLen` 计数，不改变生产代码。`Transport.pending` 也纳入检查：它正是 `Close` 在 setup 与终止之间等待的对象。
+
+## 4. 已知缺口
+
+- **单消息一元 + 连接断开**：没有每调用的请求方向通道，客户端连接消失后服务端无法得知。handler 会继续执行到它收到的 deadline，或直到 `Service.Shutdown`；在此期间它可能已经产生了副作用，而调用者看到的是 `Unavailable`。这与 `protocol.md` §13.3 的取消扇出取舍是同一件事，属于已声明行为，不是待修 bug。帧形态在连接仍然存在时可以发布 cancel，但连接断了也只能等 deadline。
+- **安静的池不轮询**：两端只在池里还有消息到达时读取 `subscription.Dropped()`。丢弃之后如果再无消息，调用会等到自己的 deadline，而不是立即 `DataLoss`（`docs/observability.md` §8）。
+- **keepalive 过期**：服务端认为对端已死时不发 end frame（对端大概率收不到），handler 由 `keepaliveExpired` 释放。客户端此时看到的是自己的 ctx 或连接状态，不是服务端的 code。该路径不在本矩阵内。
+- **对端正常结束**：clean end、错误 end、一元零响应等由 `state_matrix_test.go` 与 conformance 用例覆盖；本文不重复。
+
+## 5. 测试地图
+
+| 规则 | 用例 |
+|---|---|
+| 20 格终止矩阵、双端 `StreamStarted/Ended` 各一次、注册表归零 | `TestTerminationMatrix`（`termination_matrix_test.go`） |
+| 帧接受表、迟到帧不可见 | `state_matrix_test.go`、`TestClientLateFrameAfterEndInvisible`、`TestServerFramesAfterCancelInvisible` |
+| 取消的负向边界与跨服务作用域 | `cancel_negative_test.go` |
+| 连接关闭 / 池关闭 / `Transport.Close` 的在飞调用 | `client_test.go`、`pool_test.go`、`transport_close_test.go` |
+| 服务端 `Shutdown` 的等待与并发调用者 | `shutdown_test.go` |
+| deadline 的 end frame 与 handler 取消 | `deadline_test.go` |
+| 指标只结束一次、终止 code 正确 | `metrics_test.go`、`metrics_failure_test.go` |
