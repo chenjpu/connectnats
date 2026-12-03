@@ -51,6 +51,7 @@
 - **单消息一元 + 连接断开**：没有每调用的请求方向通道，客户端连接消失后服务端无法得知。handler 会继续执行到它收到的 deadline，或直到 `Service.Shutdown`；在此期间它可能已经产生了副作用，而调用者看到的是 `Unavailable`。这与 `protocol.md` §13.3 的取消扇出取舍是同一件事，属于已声明行为，不是待修 bug。帧形态在连接仍然存在时可以发布 cancel，但连接断了也只能等 deadline。
 - **安静的池不轮询**：两端只在池里还有消息到达时读取 `subscription.Dropped()`。丢弃之后如果再无消息，调用会等到自己的 deadline，而不是立即 `DataLoss`（`docs/observability.md` §8）。
 - **keepalive 过期**：服务端认为对端已死时不发 end frame（对端大概率收不到），handler 由 `keepaliveExpired` 释放。客户端此时看到的是自己的 ctx 或连接状态，不是服务端的 code。该路径不在本矩阵内。
+- **broker 重启不等于对端消失**：只有 broker 重启、两端进程与流状态都在且没有序号缺口时，旧流可以继续；对端进程或订阅消失才走 keepalive 超时（`design.md` §8.4）。
 - **对端正常结束**：clean end、错误 end、一元零响应等由 `state_matrix_test.go` 与 conformance 用例覆盖；本文不重复。
 
 ## 5. 测试地图
@@ -63,4 +64,6 @@
 | 连接关闭 / 池关闭 / `Transport.Close` 的在飞调用 | `client_test.go`、`pool_test.go`、`transport_close_test.go` |
 | 服务端 `Shutdown` 的等待与并发调用者 | `shutdown_test.go` |
 | deadline 的 end frame 与 handler 取消 | `deadline_test.go` |
+| broker 重启时单侧消失 / 双侧重连的在飞流 | `TestStreamFailsAfterNATSRestart`、`TestCallsResumeAfterNATSRestart`、`TestInflightStreamSurvivesBothSidesReconnect` |
+| 慢消费者与另一条流互不影响 | `TestSlowStreamDoesNotBlockAnotherStream` |
 | 指标只结束一次、终止 code 正确 | `metrics_test.go`、`metrics_failure_test.go` |

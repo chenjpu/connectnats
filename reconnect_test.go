@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -155,9 +156,10 @@ func TestStreamFailsAfterNATSRestart(t *testing.T) {
 
 // TestCallsResumeAfterNATSRestart is the recovery half of M6-T9. A service that
 // allows reconnects must restore its pooled subscription after the NATS server
-// restarts, so fresh unary and server-stream calls succeed. Streams that were
-// already in flight stay unrecoverable, which TestStreamFailsAfterNATSRestart
-// covers.
+// restarts, so fresh unary and server-stream calls succeed. A stream already in
+// flight is unrecoverable only when a peer's state or subscriptions disappear
+// (TestStreamFailsAfterNATSRestart); when both processes survive and reconnect,
+// TestInflightStreamSurvivesBothSidesReconnect shows it continues.
 func TestCallsResumeAfterNATSRestart(t *testing.T) {
 	t.Parallel()
 	srv, port := runNATSOnPort(t, -1)
@@ -281,5 +283,210 @@ func TestCallsResumeAfterNATSRestart(t *testing.T) {
 			}
 			messages++
 		}
+	})
+}
+
+// TestInflightStreamSurvivesBothSidesReconnect is the case R adds: an
+// established stream, with both peers reconnecting to the restarted broker.
+// TestStreamFailsAfterNATSRestart leaves the service offline; this test keeps
+// both processes alive, so their in-memory stream state and pooled subscriptions
+// survive the broker restart. The stream must continue, and it must report a
+// single StreamEnded per side when it finally closes.
+func TestInflightStreamSurvivesBothSidesReconnect(t *testing.T) {
+	t.Parallel()
+	srv, port := runNATSOnPort(t, -1)
+
+	signal := func(ch chan struct{}) func(*nats.Conn) {
+		return func(*nats.Conn) {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+	serviceReconnected := make(chan struct{}, 1)
+	clientReconnected := make(chan struct{}, 1)
+	serviceConn, err := nats.Connect(
+		srv.ClientURL(),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(20*time.Millisecond),
+		nats.Timeout(2*time.Second),
+		nats.ReconnectHandler(signal(serviceReconnected)),
+	)
+	if err != nil {
+		t.Fatalf("connect service connection: %v", err)
+	}
+	t.Cleanup(serviceConn.Close)
+	clientConn, err := nats.Connect(
+		srv.ClientURL(),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(20*time.Millisecond),
+		nats.Timeout(2*time.Second),
+		nats.ReconnectHandler(signal(clientReconnected)),
+	)
+	if err != nil {
+		t.Fatalf("connect client connection: %v", err)
+	}
+	t.Cleanup(clientConn.Close)
+
+	var (
+		mu    sync.Mutex
+		ended = map[string]int{}
+	)
+	recordEnded := func(info StreamMetrics) {
+		key := info.Procedure
+		if info.Server {
+			key += "|server"
+		} else {
+			key += "|client"
+		}
+		mu.Lock()
+		ended[key]++
+		mu.Unlock()
+	}
+	countEnded := func(procedure string, server bool) int {
+		key := procedure
+		if server {
+			key += "|server"
+		} else {
+			key += "|client"
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return ended[key]
+	}
+	options := []Option{
+		WithKeepalive(100*time.Millisecond, 3*time.Second),
+		WithMetrics(Metrics{StreamEnded: func(info StreamMetrics, _ *connect.Error) {
+			recordEnded(info)
+		}}),
+	}
+
+	rpc := connect.NewServer()
+	rpc.Register(echoMethod(testPingProcedure, "pong:"))
+	rpc.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			for {
+				var req wrapperspb.StringValue
+				if err := stream.Receive(&req); err != nil {
+					return err
+				}
+				if err := stream.Send(&wrapperspb.StringValue{Value: "echo:" + req.Value}); err != nil {
+					return err
+				}
+			}
+		},
+	})
+	service, err := Mount(serviceConn, rpc, options...)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	transport, err := NewTransport(clientConn, options...)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	// One cleanup drains the transport and the service while whichever broker
+	// is current is still up, then stops that broker. Registering it here also
+	// covers failures before the restart. Transport.Close re-flushes on every
+	// call, so it must run exactly once: a duplicate call against a reconnecting
+	// connection waits out the full flush timeout.
+	var restarted *server.Server
+	t.Cleanup(func() {
+		_ = transport.Close()
+		_ = service.Shutdown(context.Background())
+		broker := restarted
+		if broker == nil {
+			broker = srv
+		}
+		broker.Shutdown()
+		broker.WaitForShutdown()
+	})
+	client := connect.NewClient(transport)
+
+	stream, err := client.CallClientStream(context.Background(), bidiSpec())
+	if err != nil {
+		t.Fatalf("CallClientStream: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+	if err := stream.SendHeaders(); err != nil {
+		t.Fatalf("SendHeaders: %v", err)
+	}
+	state, ok := stream.(*clientStream)
+	if !ok {
+		t.Fatalf("client stream type = %T, want *clientStream", stream)
+	}
+	eventually(t, 5*time.Second, "the call to be ready", func() bool {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return state.ready
+	})
+	if err := stream.Send(&wrapperspb.StringValue{Value: "before"}); err != nil {
+		t.Fatalf("Send before the restart: %v", err)
+	}
+	var before wrapperspb.StringValue
+	if err := stream.Receive(&before); err != nil {
+		t.Fatalf("Receive before the restart: %v", err)
+	}
+	if before.Value != "echo:before" {
+		t.Fatalf("echo before the restart = %q, want %q", before.Value, "echo:before")
+	}
+
+	srv.Shutdown()
+	srv.WaitForShutdown()
+	restarted, _ = runNATSOnPort(t, port)
+	for name, ch := range map[string]chan struct{}{
+		"service": serviceReconnected,
+		"client":  clientReconnected,
+	} {
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s did not reconnect to the restarted server", name)
+		}
+	}
+
+	// Both pools are restored asynchronously after the reconnect callback. A
+	// fresh unary call, retried until it succeeds, proves the interest is back;
+	// only then is the old stream touched. Retrying a new call is the documented
+	// recovery path, not a protocol retry.
+	eventually(t, 10*time.Second, "a unary call after both reconnects", func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		var res wrapperspb.StringValue
+		return client.CallUnary(ctx, testSpec(), wrapperspb.String("hi"), &res) == nil
+	})
+
+	// The broker restarted, but neither process did: the handler, the stream
+	// state, and the pooled subscriptions are still in memory. The stream must
+	// continue rather than be silently declared dead.
+	if err := stream.Send(&wrapperspb.StringValue{Value: "after"}); err != nil {
+		t.Fatalf("Send on the in-flight stream after reconnect: %v", err)
+	}
+	var after wrapperspb.StringValue
+	if err := stream.Receive(&after); err != nil {
+		t.Fatalf("Receive on the in-flight stream after reconnect: %v", err)
+	}
+	if after.Value != "echo:after" {
+		t.Fatalf("echo after the reconnect = %q, want %q", after.Value, "echo:after")
+	}
+
+	if got := transport.SubscriptionCount(); got != 1 {
+		t.Errorf("Transport subscriptions after reconnect = %d, want 1", got)
+	}
+	if got := service.SubscriptionCount(); got != 3 {
+		t.Errorf("Service subscriptions after reconnect = %d, want the endpoint, cancellation, and pool", got)
+	}
+
+	if err := stream.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	eventually(t, 5*time.Second, "one StreamEnded on each side", func() bool {
+		return countEnded(testBidiProcedure, true) == 1 && countEnded(testBidiProcedure, false) == 1
+	})
+	// Closing releases both registries even though the broker restarted under
+	// the stream; the reconnect path must not leave a stale entry behind.
+	eventually(t, 5*time.Second, "both stream registries to drain", func() bool {
+		return transportLiveStreams(transport) == 0 && syncMapLen(&service.poolRoutes) == 0
 	})
 }

@@ -173,11 +173,11 @@ connectnats-go/
 ├── singlemessage_test.go # 手写单消息的测试驱动（rawUnaryCall）
 ├── bidi_test.go        # 双向流集成测试
 ├── flow_test.go        # 窗口/credit、超窗、慢消费者、丢帧检测
-├── stall_test.go       # WithSendStallTimeout 的客户端/服务端停滞
+├── stall_test.go       # WithSendStallTimeout 的客户端/服务端停滞与多流隔离
 ├── keepalive_test.go   # 共享保活循环与 activityClock 的单元测试
 ├── keepalive_integration_test.go # 双侧保活超时
 ├── deadline_test.go    # deadline 发 end 与 Close/取消传播
-├── reconnect_test.go   # NATS 重启后流以 Unavailable 终止
+├── reconnect_test.go   # NATS 重启：单侧消失时 Unavailable，双侧重连时流可继续
 ├── fault_test.go       # ready 前服务端消失、业务提交后实例失联
 ├── soak_test.go        # 夜间长稳（CONNECTNATS_SOAK_DURATION 开启）
 ├── shutdown_test.go    # Shutdown 排空：等在途 handler、并发调用、滚动重启重试

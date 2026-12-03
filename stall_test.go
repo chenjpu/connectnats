@@ -163,3 +163,128 @@ func TestSendStallTimeoutServer(t *testing.T) {
 		t.Fatal("handler did not return after the stall timeout")
 	}
 }
+
+// TestSlowStreamDoesNotBlockAnotherStream is the second R case: one stream's
+// slow consumer must not consume the other stream's window or block its
+// delivery path. The existing stall tests only run one stream, so a shared
+// queue or a shared credit loop would pass them and fail here.
+func TestSlowStreamDoesNotBlockAnotherStream(t *testing.T) {
+	t.Parallel()
+	rpc := connect.NewServer()
+	rpc.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, _ connect.ServerStream) error {
+			// Never call Receive: one request fills the server's one-message
+			// window and stays there for the whole test.
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+	rpc.Register(connect.Method{
+		Spec: serverStreamSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			for i := 0; i < 2; i++ {
+				if err := stream.Send(&wrapperspb.StringValue{Value: req.Value}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+	service, transport, _, _ := startServicePoolPair(t, rpc, WithWindow(1))
+	client := connect.NewClient(transport)
+
+	ctxSlow, cancelSlow := context.WithCancel(context.Background())
+	defer cancelSlow()
+	slow, err := client.CallClientStream(ctxSlow, bidiSpec())
+	if err != nil {
+		t.Fatalf("CallClientStream: %v", err)
+	}
+	t.Cleanup(func() { _ = slow.Close() })
+	if err := slow.SendHeaders(); err != nil {
+		t.Fatalf("SendHeaders: %v", err)
+	}
+	state, ok := slow.(*clientStream)
+	if !ok {
+		t.Fatalf("client stream type = %T, want *clientStream", slow)
+	}
+	eventually(t, 5*time.Second, "the slow stream to be ready", func() bool {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return state.ready
+	})
+	if err := slow.Send(&wrapperspb.StringValue{Value: "one"}); err != nil {
+		t.Fatalf("first slow Send: %v", err)
+	}
+
+	// The second message has no room in the server's window. It must stay
+	// blocked while the other stream runs.
+	sendDone := make(chan error, 1)
+	go func() {
+		sendDone <- slow.Send(&wrapperspb.StringValue{Value: "two"})
+	}()
+	select {
+	case err := <-sendDone:
+		t.Fatalf("second slow Send returned before the peer consumed: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	ctxFast, cancelFast := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelFast()
+	fast, err := client.CallServerStream(ctxFast, serverStreamSpec(), wrapperspb.String("fast"))
+	if err != nil {
+		t.Fatalf("CallServerStream while the slow stream is blocked: %v", err)
+	}
+	defer func() { _ = fast.Close() }()
+	var got []string
+	for {
+		var msg wrapperspb.StringValue
+		err := fast.Receive(&msg)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("fast Receive: %v", err)
+		}
+		got = append(got, msg.Value)
+	}
+	if len(got) != 2 || got[0] != "fast" || got[1] != "fast" {
+		t.Fatalf("fast stream messages = %v, want [fast fast]", got)
+	}
+	// The fast call's registrations are released on its own end frame while
+	// the slow call is still open.
+	eventually(t, 5*time.Second, "only the slow stream left in the registries", func() bool {
+		return transportLiveStreams(transport) == 1 && syncMapLen(&service.poolRoutes) == 1
+	})
+
+	// The fast call completing did not credit the slow stream: its window is
+	// still full because its own handler never received.
+	select {
+	case err := <-sendDone:
+		t.Fatalf("slow Send unblocked without its handler consuming: %v", err)
+	default:
+	}
+	if got := transport.SubscriptionCount(); got != 1 {
+		t.Errorf("Transport subscriptions = %d, want 1", got)
+	}
+	if got := service.SubscriptionCount(); got != 3 {
+		t.Errorf("Service subscriptions = %d, want the endpoint, cancellation, and pool", got)
+	}
+
+	// Cancelling the slow call must release its blocked Send rather than leave
+	// a goroutine waiting on a window no peer will ever credit.
+	cancelSlow()
+	select {
+	case err := <-sendDone:
+		if err == nil {
+			t.Fatal("blocked Send returned nil after the call was cancelled")
+		}
+		natstest.RequireCode(t, err, connect.CodeCanceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked Send did not return after the call was cancelled")
+	}
+}
