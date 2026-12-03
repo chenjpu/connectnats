@@ -17,6 +17,7 @@ package connectnats
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -427,5 +428,99 @@ func TestTransportPoolOverflowIsIsolated(t *testing.T) {
 	}
 	if res.Value != 7 {
 		t.Fatalf("echo = %d, want 7", res.Value)
+	}
+}
+
+// recordingCall is the minimum clientCall needed to observe drop aborts.
+type recordingCall struct {
+	streamID string
+	aborts   atomic.Int32
+}
+
+func (c *recordingCall) deliver(*nats.Msg) {}
+func (c *recordingCall) abort(error)       { c.aborts.Add(1) }
+func (c *recordingCall) id() string        { return c.streamID }
+
+// TestTransportRunPoolAbortsCallsOnNewDropOnce pins the client half of the pool
+// drop rule: a rising nats.go drop counter aborts the calls that were in flight,
+// and a repeated or stale reading must not abort them again. The pool itself
+// stays open (see TestTransportPoolDropKeepsAcceptingCalls).
+func TestTransportRunPoolAbortsCallsOnNewDropOnce(t *testing.T) {
+	t.Parallel()
+	transport := &Transport{
+		poolPrefix: "inbox.pooltest.",
+		poolFrames: make(chan *nats.Msg, 2),
+		poolGone:   make(chan struct{}),
+		poolDone:   make(chan struct{}),
+		streams:    make(map[string]clientCall),
+	}
+	call := &recordingCall{streamID: "live"}
+	transport.streams[call.streamID] = call
+
+	var readings atomic.Int32
+	dropped := func() (int, error) {
+		readings.Add(1)
+		return 1, nil // one lost message, forever
+	}
+	go transport.runPool(dropped)
+
+	// The subject names no route, so the message only drives the drop check.
+	transport.poolFrames <- &nats.Msg{Subject: transport.poolPrefix + "unknown." + inboxResponseSuffix}
+	eventually(t, 5*time.Second, "the first drop to abort the live call", func() bool {
+		return call.aborts.Load() == 1
+	})
+
+	transport.poolFrames <- &nats.Msg{Subject: transport.poolPrefix + "unknown." + inboxResponseSuffix}
+	eventually(t, 5*time.Second, "the second message to be demultiplexed", func() bool {
+		return readings.Load() >= 2
+	})
+	if got := call.aborts.Load(); got != 1 {
+		t.Fatalf("aborts = %d after a repeated reading, want 1", got)
+	}
+
+	close(transport.poolGone)
+	<-transport.poolDone
+}
+
+// TestTransportPoolDropKeepsAcceptingCalls checks that a transient drop inside
+// nats.go ends the calls that were in flight but does not retire the
+// subscription. New calls must still be served, unlike after Close.
+func TestTransportPoolDropKeepsAcceptingCalls(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	done := make(chan struct{})
+	rpc := connect.NewServer()
+	rpc.Register(blockingBidiMethod(started, done))
+	rpc.Register(echoMethod(testPingProcedure, "pong:"))
+	_, transport, _, _ := startServicePoolPair(t, rpc)
+
+	stream := openBlockingBidi(t, transport)
+	awaitClosed(t, started, "the handler to receive its request")
+
+	// This is the branch runPool takes when Dropped reports a new loss. Calling
+	// it directly keeps the test deterministic: nats.go offers no way to force
+	// its channel to overflow.
+	transport.abortStreams(errorf(connect.CodeDataLoss, "response inbox pool dropped 1 messages"))
+	var res wrapperspb.Int32Value
+	if err := stream.Receive(&res); connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("Receive after pool drop = %v, want data loss", err)
+	}
+	awaitClosed(t, done, "the handler to observe cancellation")
+
+	transport.mu.Lock()
+	poolClosed := transport.poolClosed
+	transport.mu.Unlock()
+	if poolClosed {
+		t.Fatal("a transient pool drop closed the transport to new calls")
+	}
+
+	client := connect.NewClient(transport)
+	var out wrapperspb.StringValue
+	if err := client.CallUnary(context.Background(), testSpec(),
+		&wrapperspb.StringValue{Value: "hi"}, &out); err != nil {
+		t.Fatalf("CallUnary after pool drop: %v", err)
+	}
+	if out.Value != "pong:hi" {
+		t.Fatalf("response = %q, want %q", out.Value, "pong:hi")
 	}
 }

@@ -260,24 +260,11 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 // connection level, so a flush and a LastError comparison are the only signal.
 func (s *Service) openPool() error {
 	subject := s.poolPrefix + "*." + inboxRequestSuffix
-	previous := s.conn.LastError()
-	sub, err := s.conn.ChanSubscribe(subject, s.poolFrames)
+	sub, err := openPoolSubscription(s.conn, subject, s.poolFrames, func(string) {
+		s.onPoolClosed()
+	}, "request inbox pool")
 	if err != nil {
-		return errorf(connect.CodeUnavailable, "subscribe request inbox pool %q: %v", subject, err).WithCause(err)
-	}
-	sub.SetClosedHandler(func(string) { s.onPoolClosed() })
-	flushCtx, flushCancel := context.WithTimeout(context.Background(), mountFlushTimeout)
-	flushErr := s.conn.FlushWithContext(flushCtx)
-	flushCancel()
-	if flushErr == nil {
-		if rejected := poolRejection(previous, s.conn.LastError(), "request inbox pool"); rejected != nil {
-			_ = sub.Unsubscribe()
-			return rejected
-		}
-	}
-	if flushErr != nil {
-		_ = sub.Unsubscribe()
-		return errorf(connect.CodeUnavailable, "flush request inbox pool %q: %v", subject, flushErr).WithCause(flushErr)
+		return err
 	}
 	s.poolSub = sub
 	go s.runPool(sub.Dropped)

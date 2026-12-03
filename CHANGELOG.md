@@ -29,6 +29,7 @@
 
 - **尺寸默认值不变，补有效上限告警**：`WithReadMaxBytes`（4 MiB）、`WithMaxConcurrentCalls`（1024）、`WithStreamMaxBytes`（关闭）保持原值——改默认只会静默改变吞吐或内存，没有测量支撑。新增：`NewTransport`/`Mount` 在 `WithReadMaxBytes` 大于服务端 `max_payload` 且配置了 logger 时打一条 WARN；文档写明有效接收上限是 `min(WithReadMaxBytes, max_payload)`，并给出每流与总量的内存公式。
 - **取消按 subject 中的服务名限定作用域**：服务端现在比对 `<prefix>.<service>._cancel.<streamID>` 里的 service token 与调用的注册服务名，不等则静默丢弃。此前同一 `Service` 挂载多个服务时，写进另一个服务 `_cancel` 子树的取消会命中该调用。不改变线格式与 `Connect-Protocol-Version`：正确发送方本来就从 procedure 推导服务名。新增 `cancel_negative_test.go` 钉住未知/已完成/跨服务 streamID、取消风暴与同账号伪造六类行为，并在 `protocol.md` §13.3 写明「service token 是作用域，不是凭据」。
+- **客户端响应池也读取 `subscription.Dropped()`**：服务端请求池早已在计数增长时把在飞调用以 `DataLoss` 结束，客户端响应池此前完全没有读，属于同一 nats.go 行为的两端不对称。现在两侧共用同一条累计计数规则和同一段订阅建立代码；丢弃只作废在飞调用，池继续服务新调用。与 `DeadlineExceeded` 的区分、以及「安静的池不轮询」这一限制写入 `docs/observability.md` §8。
 
 ### 新增
 

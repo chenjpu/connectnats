@@ -152,30 +152,51 @@ func poolQueueCapacity(opts *options) int {
 // openPool creates and flushes the one subscription every call shares.
 func (t *Transport) openPool() error {
 	subject := t.poolPrefix + "*." + inboxResponseSuffix
+	sub, err := openPoolSubscription(t.conn, subject, t.poolFrames, func(string) {
+		t.onPoolClosed()
+	}, "response inbox pool")
+	if err != nil {
+		return err
+	}
+	t.poolSub = sub
+	go t.runPool(sub.Dropped)
+	return nil
+}
+
+// openPoolSubscription subscribes to one inbox pool and flushes it, so the caller
+// only starts calls after the subscription exists. A rejected pool is reported
+// here instead of surfacing later as a call that never receives its follow-up
+// frames: nats.go delivers the SUB error at connection level, so a flush and a
+// LastError comparison are the only signal. what names the pool in messages.
+func openPoolSubscription(
+	conn *nats.Conn,
+	subject string,
+	frames chan *nats.Msg,
+	onClosed func(string),
+	what string,
+) (*nats.Subscription, error) {
 	// LastError is connection-scoped, so remember the current value to tell a
 	// rejection of this subscription apart from an older, unrelated error.
-	previous := t.conn.LastError()
-	sub, err := t.conn.ChanSubscribe(subject, t.poolFrames)
+	previous := conn.LastError()
+	sub, err := conn.ChanSubscribe(subject, frames)
 	if err != nil {
-		return errorf(connect.CodeUnavailable, "subscribe response inbox pool %q: %v", subject, err).WithCause(err)
+		return nil, errorf(connect.CodeUnavailable, "subscribe %s %q: %v", what, subject, err).WithCause(err)
 	}
-	sub.SetClosedHandler(func(string) { t.onPoolClosed() })
+	sub.SetClosedHandler(onClosed)
 	flushCtx, flushCancel := context.WithTimeout(context.Background(), mountFlushTimeout)
-	flushErr := t.conn.FlushWithContext(flushCtx)
+	flushErr := conn.FlushWithContext(flushCtx)
 	flushCancel()
 	if flushErr == nil {
-		if rejected := poolRejection(previous, t.conn.LastError(), "response inbox pool"); rejected != nil {
+		if rejected := poolRejection(previous, conn.LastError(), what); rejected != nil {
 			_ = sub.Unsubscribe()
-			return rejected
+			return nil, rejected
 		}
 	}
 	if flushErr != nil {
 		_ = sub.Unsubscribe()
-		return errorf(connect.CodeUnavailable, "flush response inbox pool %q: %v", subject, flushErr).WithCause(flushErr)
+		return nil, errorf(connect.CodeUnavailable, "flush %s %q: %v", what, subject, flushErr).WithCause(flushErr)
 	}
-	t.poolSub = sub
-	go t.runPool()
-	return nil
+	return sub, nil
 }
 
 // poolRejection maps an asynchronous SUB error that appeared while a pool
@@ -205,15 +226,30 @@ func (t *Transport) onPoolClosed() {
 
 // runPool demultiplexes the pool until it disappears. Messages are routed by
 // stream token only; Connect-Stream is a diagnostic header and is never trusted
-// for addressing.
-func (t *Transport) runPool() {
+// for addressing. dropped is taken from the subscription passed by openPool, so
+// the demux never reads a field Close clears.
+//
+// A transient drop inside nats.go is not the same as the subscription going
+// away: the calls that were in flight cannot know which messages went missing,
+// but new calls still have a working pool and must keep working. This mirrors
+// the service-side rule in server.go.
+func (t *Transport) runPool(dropped func() (int, error)) {
 	defer close(t.poolDone)
+	var lastDropped int
 	for {
 		select {
 		case <-t.poolGone:
 			t.abortAll(errorf(connect.CodeUnavailable, "NATS connection closed"))
 			return
 		case msg := <-t.poolFrames:
+			current, err := dropped()
+			if next, changed := nextPoolDrop(lastDropped, current, err); changed {
+				lastDropped = next
+				t.abortStreams(errorf(
+					connect.CodeDataLoss,
+					"response inbox pool dropped %d messages", next,
+				))
+			}
 			t.dispatch(msg)
 		}
 	}
@@ -240,6 +276,18 @@ func (t *Transport) dispatch(msg *nats.Msg) {
 		return
 	}
 	call.deliver(msg)
+}
+
+// abortStreams ends every registered call with err. It does not close the pool:
+// a transient nats.go drop invalidates the calls that were already in flight,
+// but later calls still have a working subscription and must be served.
+func (t *Transport) abortStreams(err *connect.Error) {
+	t.mu.Lock()
+	streams := t.snapshotStreamsLocked()
+	t.mu.Unlock()
+	for _, stream := range streams {
+		stream.abort(err)
+	}
 }
 
 // abortAll ends every attached stream with err and refuses new ones. It is used

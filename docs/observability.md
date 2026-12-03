@@ -166,4 +166,4 @@ go test ./example/otel/...   # 进程内 NATS，不需要外部进程
 | 在飞流数量、重连次数、丢弃、取消来源 | `Service.Metrics()` / `Transport.Metrics()`（库自带的计数器） |
 | broker 的吞吐、慢消费者、route 状态 | NATS 自身的 `/varz`、`/connz`、`nats server report` |
 
-目前客户端响应池的 `sub.Dropped` 还没接进库指标（V2-P16-O），所以"我的调用被本地丢弃了"这件事既不在 OTel 指标里，也还没有库指标可看，只能从 `DeadlineExceeded` 反推。这是已知缺口，不是 OTel 接线的问题。
+客户端响应池的 `sub.Dropped` 现在与服务端请求池走同一条规则：计数增长时把在飞调用以 `DataLoss` 结束，池本身不关闭（`TestTransportRunPoolAbortsCallsOnNewDropOnce`、`TestTransportPoolDropKeepsAcceptingCalls`）。因此「我的调用被本地丢弃」表现为调用的终止错误 `DataLoss`，会出现在 `StreamEnded` 与调用方，不再只能从 `DeadlineExceeded` 反推。两个限制仍然成立：两端都只在池里还有消息到达时才读取计数——安静的池不轮询，丢弃后再无消息的调用会等到自己的 deadline；`Dropped()` 是 nats.go 的连接级累计值，无法归因到具体流。

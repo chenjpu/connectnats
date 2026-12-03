@@ -845,7 +845,7 @@ v2 不是「有空就加功能」的版本。只有下面这些**线协议层面
 | 17 | `end` 的 JSON 不经过消息 codec，因此 codec 协商失败时错误仍能表达 | `TestServerEarlyTermination`（`unknown codec` 子用例只靠 `end` 回传错误） |
 | 18 | `ready` 之前的 `end`（提前终止）被当作正常终止处理，reader 不会卡在等 `ready` | `TestClientAcceptsEarlyEnd` |
 | 19 | `Status` 状态消息（尤其 `503`）在解析帧之前被识别，映射为 `Unavailable` | `TestClientUnaryNoResponders` |
-| 20 | 客户端响应池与服务端请求池都检查 `subscription.Dropped()`；每流队列满时以非阻塞方式报告 `DataLoss`，不影响其他流 | `TestNextPoolDrop`、`TestTransportPoolOverflowIsIsolated`、`TestStreamBudgetClientRejectsSlowConsumer` |
+| 20 | 客户端响应池与服务端请求池都检查 `subscription.Dropped()`；每流队列满时以非阻塞方式报告 `DataLoss`，不影响其他流 | `TestNextPoolDrop`、`TestTransportRunPoolAbortsCallsOnNewDropOnce`、`TestTransportPoolDropKeepsAcceptingCalls`、`TestTransportPoolOverflowIsIsolated`、`TestStreamBudgetClientRejectsSlowConsumer`、`TestServicePoolDropKeepsAcceptingCalls` |
 
 条目 1–20 针对帧形态（流式调用）。单消息一元（§13.1）由下列条目覆盖：
 
