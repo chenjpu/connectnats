@@ -851,7 +851,18 @@ type StreamMetrics struct {
     ReconnectFailure bool // 以 Unavailable 结束且当时连接仍在重连
     PendingMessages  int
     PendingBytes     int
+    UnaryStage       UnaryStage // 仅客户端单消息一元调用；其余为零值
 }
+
+// UnaryStage 是客户端单消息一元调用已到达的最远阶段。
+type UnaryStage uint8
+
+const (
+    UnaryStageNone      UnaryStage = iota // 零值：回调不对应客户端单消息一元调用
+    UnaryStageCreated                     // 调用已创建，请求未进入本地连接发送缓冲
+    UnaryStageSent                        // 请求已被本地连接接收，服务端是否收到未知
+    UnaryStageResponded                   // 响应已到达客户端，可能携带服务端错误
+)
 
 type Metrics struct {
     StreamStarted func(StreamMetrics)
@@ -872,9 +883,10 @@ func WithMetrics(Metrics) Option
 - `Subscriptions` 与 `Transport.SubscriptionCount()`/`Service.SubscriptionCount()` 一致：Transport 恒为 1（关闭后 0），Service 为「服务订阅数 + 请求 inbox 池」（`Shutdown` 后 0），与并发无关；
 - `StreamEnded` 的 `*connect.Error` 为 `nil` 表示正常结束，否则用 `connect.CodeOf` 分桶终止码；
 - `PendingMessages`/`PendingBytes` 只在 `StreamEnded` 有意义：报告流结束时仍未交给应用的消息数与线上 payload 字节（压缩后、不含 header）；`StreamStarted` 恒为 0，正常排空的流也为 0；
+- `UnaryStage` 只在客户端单消息一元调用的 `StreamEnded` 中有意义，`StreamStarted` 与其他回调为 `UnaryStageNone`：`Created` 表示调用已创建但请求未进入本地连接发送缓冲，`Sent` 表示 `PublishMsg` 已把请求交给 nats.go 的写缓冲（不是对端确认，故没有也不会有 `Published`），`Responded` 表示响应已到达客户端（可能携带服务端错误，最终结果看终止码）。服务端回调、帧式流与非一元调用恒为 `UnaryStageNone`。它只做诊断，不改变 `DeadlineExceeded` 与 `Unavailable` 的判定；
 - `CreditBlocked` 只在 `Send` 真正因对端窗口满而阻塞时触发，等待 `ready` 不算；回调在该 `Send` 返回前执行，但已在流锁之外；
 - 回调从流 goroutine 调用、可能并发，且**不在流锁内**，因此可以安全调用该流的 `Close`；仍必须快速、不可阻塞、不可调用会等待同一流进展的方法（如 `Receive`）；
-- 所有字段都是固定枚举或数值，不含 request ID、用户 ID 等高基数标签；`metrics_test.go`、`metrics_pending_test.go`、`metrics_timing_test.go`、`metrics_failure_test.go` 覆盖成对与顺序、终止码传播、两侧 credit 阻塞、时序、丢弃/协议/重连分类与订阅数。
+- 所有字段都是固定枚举或数值，不含 request ID、用户 ID 等高基数标签；`metrics_test.go`、`metrics_pending_test.go`、`metrics_timing_test.go`、`metrics_failure_test.go` 覆盖成对与顺序、终止码传播、两侧 credit 阻塞、时序、一元阶段、丢弃/协议/重连分类与订阅数。
 
 ---
 

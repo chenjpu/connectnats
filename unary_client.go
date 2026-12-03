@@ -151,10 +151,22 @@ func (c *unaryCall) metricsInfo() StreamMetrics {
 	}
 }
 
-// metricsEndInfo adds the duration of a released call.
+// metricsEndInfo adds the duration of a released call and the furthest stage
+// it reached. Sent counts as soon as PublishMsg accepts the message into the
+// connection's buffer; it is not a server acknowledgement.
 func (c *unaryCall) metricsEndInfo() StreamMetrics {
 	info := c.metricsInfo()
 	info.Duration = time.Since(c.startedAt)
+	c.mu.Lock()
+	switch {
+	case c.received:
+		info.UnaryStage = UnaryStageResponded
+	case c.sent:
+		info.UnaryStage = UnaryStageSent
+	default:
+		info.UnaryStage = UnaryStageCreated
+	}
+	c.mu.Unlock()
 	return info
 }
 

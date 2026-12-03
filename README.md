@@ -162,7 +162,7 @@ connectnats-go/
 ├── keepalive.go        # 共享保活循环：最小堆 + 单 ticker，每 Transport/Service 一个
 ├── stall.go            # WithSendStallTimeout：等待 credit 的超时状态
 ├── log.go              # WithLogger：协议异常/panic 的日志记录
-├── metrics.go          # WithMetrics：成对起止、终止码与 credit 阻塞回调
+├── metrics.go          # WithMetrics：成对起止、终止码、credit 阻塞与一元阶段
 ├── micro.go            # WithMicroDiscovery：$SRV 发现选项、身份与 endpoint 计划
 ├── micro_server.go     # $SRV.> 订阅、PING/INFO/STATS 应答与内部计数
 ├── errors.go           # 错误映射与 scrub
@@ -185,7 +185,7 @@ connectnats-go/
 ├── security_test.go    # subject 注入防护：通配符 / 系统 subject / 错误前缀不建订阅
 ├── observability_test.go # ServerInfo/ClientInfo 字段、脱敏与查找语义
 ├── log_test.go         # WithLogger 的协议异常、丢帧与 panic 记录
-├── metrics_test.go     # WithMetrics 的起止配对、终止码与 credit 阻塞
+├── metrics_test.go     # WithMetrics 的起止配对、终止码、一元阶段与 credit 阻塞
 ├── micro_test.go       # $SRV 应答、计数、错误口径与订阅足迹
 ├── conformance_test.go # 与 connectinprocess 对跑的行为一致性用例
 ├── example_test.go     # NewTransport / Mount / WithMetrics 的可编译示例

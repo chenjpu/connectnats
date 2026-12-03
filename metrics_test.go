@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"github.com/chenjpu/connectnats/internal/natstest"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -211,6 +212,142 @@ func TestMetricsTerminalCode(t *testing.T) {
 	for _, end := range recorder.waitForEnds(t, 2)[:2] {
 		if connect.CodeOf(end.err) != connect.CodeNotFound {
 			t.Errorf("%+v ended with %v, want not_found", end.info, end.err)
+		}
+	}
+}
+
+// waitClientEnd waits for the client's StreamEnded and returns it. The server's
+// callback may arrive later, so the wait is on the client end alone.
+func (r *metricsRecorder) waitClientEnd(t *testing.T) metricsEnd {
+	t.Helper()
+	var end metricsEnd
+	eventually(t, 5*time.Second, "the client StreamEnded", func() bool {
+		_, ended, _ := r.snapshot()
+		for _, candidate := range ended {
+			if !candidate.info.Server {
+				end = candidate
+				return true
+			}
+		}
+		return false
+	})
+	return end
+}
+
+// TestMetricsUnaryStage checks the client-side stage reported for a
+// single-message unary call: a clean response, a request handed to the
+// connection that never got an answer, and a call abandoned before Send.
+func TestMetricsUnaryStage(t *testing.T) {
+	t.Parallel()
+
+	t.Run("responded", func(t *testing.T) {
+		t.Parallel()
+		recorder := newMetricsRecorder()
+		rpc := connect.NewServer()
+		rpc.Register(echoMethod(testPingProcedure, "pong:"))
+		transport := startService(t, rpc, WithMetrics(recorder.metrics()))
+
+		var res wrapperspb.StringValue
+		if err := connect.NewClient(transport).CallUnary(
+			context.Background(),
+			testSpec(),
+			wrapperspb.String("hi"),
+			&res,
+		); err != nil {
+			t.Fatalf("CallUnary: %v", err)
+		}
+		end := recorder.waitClientEnd(t)
+		if end.info.UnaryStage != UnaryStageResponded {
+			t.Fatalf("client UnaryStage = %v, want responded", end.info.UnaryStage)
+		}
+		for _, other := range recorder.waitForEnds(t, 2) {
+			if other.info.Server && other.info.UnaryStage != UnaryStageNone {
+				t.Fatalf("server UnaryStage = %v, want none", other.info.UnaryStage)
+			}
+		}
+	})
+
+	t.Run("sent without a response", func(t *testing.T) {
+		t.Parallel()
+		recorder := newMetricsRecorder()
+		conn, _ := natstest.RunServer(t)
+
+		// Stand in for a server that accepts the request and never answers. A
+		// silent subscriber keeps nats.go from failing the publish with
+		// no-responders, while publishing no response at all.
+		subject, err := subjectForProcedure(testSubjectPrefix, testPingProcedure)
+		if err != nil {
+			t.Fatalf("subjectForProcedure: %v", err)
+		}
+		requests, err := conn.SubscribeSync(subject)
+		if err != nil {
+			t.Fatalf("subscribe request subject: %v", err)
+		}
+		t.Cleanup(func() { _ = requests.Unsubscribe() })
+		if err := conn.Flush(); err != nil {
+			t.Fatalf("flush subscription: %v", err)
+		}
+
+		transport, err := NewTransport(conn, WithMetrics(recorder.metrics()))
+		if err != nil {
+			t.Fatalf("NewTransport: %v", err)
+		}
+		t.Cleanup(func() { _ = transport.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		var res wrapperspb.StringValue
+		err = connect.NewClient(transport).CallUnary(
+			ctx,
+			testSpec(),
+			wrapperspb.String("hi"),
+			&res,
+		)
+		if connect.CodeOf(err) != connect.CodeDeadlineExceeded {
+			t.Fatalf("CallUnary error = %v, want deadline_exceeded", err)
+		}
+		end := recorder.waitClientEnd(t)
+		if end.info.UnaryStage != UnaryStageSent {
+			t.Fatalf("client UnaryStage = %v, want sent", end.info.UnaryStage)
+		}
+	})
+
+	t.Run("created but never sent", func(t *testing.T) {
+		t.Parallel()
+		recorder := newMetricsRecorder()
+		rpc := connect.NewServer()
+		rpc.Register(echoMethod(testPingProcedure, "pong:"))
+		transport := startService(t, rpc, WithMetrics(recorder.metrics()))
+
+		stream, err := transport.NewClientStream(context.Background(), testSpec())
+		if err != nil {
+			t.Fatalf("NewClientStream: %v", err)
+		}
+		if err := stream.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		end := recorder.waitClientEnd(t)
+		if end.info.UnaryStage != UnaryStageCreated {
+			t.Fatalf("client UnaryStage = %v, want created", end.info.UnaryStage)
+		}
+		if connect.CodeOf(end.err) != connect.CodeCanceled {
+			t.Fatalf("client end code = %v, want canceled", connect.CodeOf(end.err))
+		}
+	})
+}
+
+// TestUnaryStageString pins the labels used in logs and metrics output.
+func TestUnaryStageString(t *testing.T) {
+	t.Parallel()
+	for stage, want := range map[UnaryStage]string{
+		UnaryStageNone:      "none",
+		UnaryStageCreated:   "created",
+		UnaryStageSent:      "sent",
+		UnaryStageResponded: "responded",
+		UnaryStage(255):     "unknown",
+	} {
+		if got := stage.String(); got != want {
+			t.Errorf("UnaryStage(%d).String() = %q, want %q", stage, got, want)
 		}
 	}
 }

@@ -38,6 +38,7 @@
 
 - `WithStreamMaxBytes`：接收缓冲的本地上界，客户端与服务端都生效；按压缩后的线上字节计数，不含 header。
 - `StreamMetrics.PendingMessages`/`PendingBytes`：流结束时仍未被应用消费的消息数与 payload 字节数，在 `StreamEnded` 回调中报告。
+- `StreamMetrics.UnaryStage` 与 `UnaryStage` 枚举：客户端单消息一元调用结束时报告已到达的阶段——`Created`（已创建、请求未进入本地发送缓冲）、`Sent`（已交给 nats.go 写缓冲，服务端是否收到未知）、`Responded`（响应已到达，可能携带服务端错误）；服务端与帧式流为零值 `None`。只用于诊断，不改变 `DeadlineExceeded`/`Unavailable` 判定，也不提供 `Published`。
 - 指标补齐到十项（活跃流与流时长由 Started/Ended 推导）：新增 `StreamMetrics.StartedAt`/`Duration`/`OpenLatency`/`SendWait` 时序字段与 `Metrics.StreamReady` 回调；新增 `DroppedMessages`（本流队列溢出）、`ProtocolErrors`（本地帧/header/状态违规，`DataLoss` 与业务错误不计）、`ReconnectFailure`（结束时连接仍在重连的 `Unavailable` 调用）与 `Subscriptions`。
 - `Transport.SubscriptionCount()` 与 `Service.SubscriptionCount()`：报告本侧订阅足迹（Transport 恒为 1；Service 为服务数 + 1，另加每个服务一条 `_cancel.>` 取消订阅），与并发无关，`Close`/`Shutdown` 后为 0。
 - **NATS micro（`$SRV`）发现适配器（opt-in，默认关闭）**：`WithMicroDiscovery` 让 `nats micro ls|info|stats` 等工具看到 `Mount` 挂载的服务，按 `nats.go/micro` 的 `io.nats.micro.v1.*_response` JSON 协议应答 `$SRV.PING`、`$SRV.INFO`、`$SRV.STATS` 及其 `<name>`、`<name>.<id>` 变体。启用时每个 `Service` 增加一条 `$SRV.>` 订阅（足迹 `2S+1 → 2S+2`，不参与 queue group），关闭时零订阅、零行为变化；不改变 v1 线协议，`Transport` 忽略该选项。统计复用 `Metrics.StreamEnded`（一条流 = 一次请求，只统计服务端），与用户 `WithMetrics` 组合而不是替换；`MicroConfig.Version` 必填，`num_errors` 只排除 `Canceled`、`DeadlineExceeded`、`Unavailable`、`DataLoss`，`Internal` 按业务错误计，`last_error` 截断到 1 KiB。见 [`docs/micro-adapter.md`](docs/micro-adapter.md)。

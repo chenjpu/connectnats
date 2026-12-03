@@ -74,6 +74,48 @@ type StreamMetrics struct {
 	// when the message was compressed, and without frame headers.
 	PendingMessages int
 	PendingBytes    int
+	// UnaryStage reports how far a client single-message unary call got before
+	// it released. It is zero in StreamStarted, on server-side callbacks, and
+	// for frame-based streams. The stages are local observations: a sent
+	// request may still be lost before the server sees it.
+	UnaryStage UnaryStage
+}
+
+// UnaryStage names the furthest point a client single-message unary call
+// reached. It is a diagnostic for calls that end without a clear answer, such
+// as a timeout before or after the request was handed to the connection.
+type UnaryStage uint8
+
+const (
+	// UnaryStageNone is the zero value: the callback does not describe a
+	// client single-message unary call.
+	UnaryStageNone UnaryStage = iota
+	// UnaryStageCreated means the call was created, but its request never
+	// entered the local connection's send buffer.
+	UnaryStageCreated
+	// UnaryStageSent means the local connection accepted the request into its
+	// send buffer. The server may or may not have received it; the client
+	// cannot tell. There is deliberately no "published" stage.
+	UnaryStageSent
+	// UnaryStageResponded means a response message reached the client. It may
+	// carry a server error; the terminal code reports the outcome.
+	UnaryStageResponded
+)
+
+// String returns the stage name used in logs and tests.
+func (s UnaryStage) String() string {
+	switch s {
+	case UnaryStageNone:
+		return "none"
+	case UnaryStageCreated:
+		return "created"
+	case UnaryStageSent:
+		return "sent"
+	case UnaryStageResponded:
+		return "responded"
+	default:
+		return "unknown"
+	}
 }
 
 // Metrics observes stream lifecycle counters. Every field is optional: a nil
