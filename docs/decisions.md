@@ -600,6 +600,64 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 ---
 
+## ADR-031 重复的活跃 streamID 被拒绝（契约收紧）
+
+**背景**：服务端一元把**客户端自选**的 streamID 作为 `cancelRoutes` 的键（`unary_server.go:48-75`、`:485`），`Store` 前不查重。两条活跃调用撞键时，后写覆盖先写；先结束的一条在 `unregisterUnary` 里按同一个键删除（`:492`），把后写者的条目一起删掉。结果是取消路由串线或丢失。条目数不变，所以它不造成内存增长，但会让「取消能否到达」变得不可预测。
+
+`protocol.md` §13.3 只声明「streamID 不是凭证，同账号可伪造取消」，讲的是**伪造**；撞键属于服务端注册表的一致性，此前没有覆盖。帧式路径不受影响：`poolRoutes` 的键是服务端生成的 nuid（`server_dispatch.go:115`）。
+
+**决策**：`registerUnary` 改用 `LoadOrStore`，命中已存在的键时返回 false，`dispatchUnary` 以 `InvalidArgument` 拒绝该请求；`protocol.md` §13.3 补一句「同一 streamID 的并发一元调用，后者被拒绝」。不改帧式路径，不改 `_cancel` 的扇出语义。
+
+**证据**（实现前为走读结论，落地时补用例）：两条连接声明同一 streamID；断言第二条 `InvalidArgument`、第一条仍可被取消、`cancelRoutes` 仍为 1 条；变异「去掉 `LoadOrStore`」必须让用例变红。计划见 `pool-registry-audit.md` §5-F。
+
+**后果**：正常客户端用 nuid，不受影响；同一 ID 的并发调用从「静默串线」变成「显式失败」。这是 1.0 冻结前可做的契约收紧；1.0 之后同性质改动只能进 v2.x。
+
+**已否决**：保持覆盖并只写文档（把不可探测的串线留给使用方，且与「先占名额、再建条目」的顺序无关）。
+
+---
+
+## ADR-032 handler 不返回只做可观测边界，不做强制回收
+
+**背景**：四条注册表的释放最终都收敛到「调用 goroutine / handler 返回」（`server_stream.go:227`、`:818`；`unary_server.go:466-473`；`client_stream.go:1146-1165`）。cancel、deadline、keepalive 过期、连接关闭、`Service.Shutdown` 都只取消上下文，不删条目。因此忽略 ctx 的 handler 会永久占用 1 个并发名额 + 1 条 `poolRoutes`/`cancelRoutes`；累积到 `maxConcurrent` 即服务不可用。`Shutdown(ctx)` 到点返回后，条目仍在，且当前没有任何输出说明这一点。
+
+**决策**：不改释放时机。`Shutdown` 超时路径记录残留条目数（`len(streams)`、`unaryLive`、`cancelRoutes` 计数的量级），`stream-lifecycle.md` §4 与 `production-deployment.md` 列明该边界；用例用「忽略 ctx 且阻塞」的 handler 断言 `Shutdown` 返回 ctx 错误时残留为 1，放开 handler 后归零。指标仍在 handler 返回时发 `StreamEnded`，不为僵尸发明新事件。
+
+**证据**（实现前为走读结论）：计划 `pool-registry-audit.md` §5-D。
+
+**后果**：边界从隐含变显式；部署方需要按 `maxConcurrent` 规划 handler 对 ctx 的遵从性。协议与默认值不变。
+
+**已否决**：终止即删路由（handler 之后的 `Send` 会打向不存在的路由，取消可达性与句柄生命周期脱节）；看门狗强删（Go 无法终止 goroutine，强删只掩盖占用）。
+
+---
+
+## ADR-033 `Transport` 的 procedure 缓存上限 4096
+
+**背景**：`transport.go:341-353` 按 procedure 缓存 open subject，只写不删、无上限。V2-P16-V 的前提是「生成客户端的方法集固定」，正常 SDK 用法确实是一个常量集合；但库被当网关用、把外部路径直接当 procedure 名时，这张表会随不同字符串线性增长，且生命周期等于 `Transport`。
+
+**决策**：缓存条目达到 4096 后不再写入，已有条目继续命中；不做淘汰（避免热路径加锁或近似 LRU）。超过上限后每次多一次字符串拼接，不改变行为。
+
+**证据**（实现前为走读结论）：计划 `pool-registry-audit.md` §5-G。
+
+**后果**：正常使用零影响；网关型用法从无界增长变为常驻 ≤ 4096。无协议、无 API 变化。
+
+**已否决**：只写文档约束（库无法替使用方保证）；继续无上限（与「缓存有界」的既有说法自相矛盾）。
+
+---
+
+## ADR-034 keepalive 校验收紧为 `timeout ≥ 2×interval`
+
+**背景**：默认 30 s / 90 s 的余量是 3 倍，足够覆盖一次 ping 丢失加调度抖动。但校验只要求 `timeout > interval`（`connectnats.go:173-175`），`WithKeepalive(30*time.Second, 31*time.Second)` 也能通过：一条健康流只要有一次 ping 因调度延迟跨过 1 s 边界，就会被 `keepalive.go:266-268` 判死。默认值合理不代表合法配置都合理，而这类配置的失败是**误伤**，不是检测到真故障。
+
+**决策**：把校验收紧为 `timeout ≥ 2×interval`；默认值（30/90）不变；`WithKeepalive(0, 0)` 仍然合法。错误信息写清「timeout must be at least twice the interval」。用例：30/31 拒绝、30/60 通过、0/0 通过；现有测试使用的 50/250、50/500 不受影响。
+
+**证据**（实现前为走读结论）：`connectnats.go:169-176` 的校验与 `keepalive.go:250-291` 的过期判断；计划 `pool-registry-audit.md` §4.6 与 §5-E2。
+
+**后果**：拒绝一类病态配置，不改变默认可观测行为；属于 1.0 冻结前可做的校验收紧，1.0 之后同性质改动只能进 v2.x。**仍然无法**在运行期检测单侧关闭 keepalive（协议没有保活能力位），那部分只能靠部署文档。
+
+**已否决**：只写文档（文档拦不住 30/31 通过校验）；要求 `≥ 3×`（会拒绝 20/40 这类「一次丢失 + 抖动」够用的配置，2× 已经覆盖该场景）；在过期判断里加宽限（把确定性交给 timeout，而不是再叠一层状态）。
+
+---
+
 ## 问题与裁决
 
 | 编号 | 问题 | 影响 | 状态 |
@@ -613,6 +671,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 | Q6 | 是否内置 unary 重试拦截器 | 幂等方法在 `Unavailable` 时可自动重试 | **已关闭**：不做；重试留在用户侧，传输层保持 at-most-once |
 | Q7 | 是否引入 `Connect-Retryable` header | 让服务端诚实表达「未派发就已拒绝」 | **搁置**（2026-12-02）：暂不引入；只在「尚未派发」时置位，`handler` 执行过则绝不置位。作为可选 header 属于兼容变更，需要时重新评估 |
 | Q8 | v0.2 兼容矩阵的口径（测试边界、`ready` 版本错误码、未知 header 证据、矩阵位置与范围） | 决定 V2-P1-5 的验收物与发布说法的可信度 | **已裁决**（2026-12-02）：A/E/F/G 关闭（v1.0.0 前不考虑兼容性）；B 保持 `Internal` 并补文档与用例；C 维持 `ready` 版本可选；D 不补测试。详见下方「V2-P1-5 兼容矩阵：待裁决项」与「裁决记录」 |
+| Q9 | 池化路由表的 token 生命周期：未知 token 是否会写入内部 map、客户端自选 streamID 撞键、handler 不返回、procedure 缓存无上限 | 决定四张表的基数上界与「永不释放」的边界；影响 1.0 的安全说法 | **已裁决**（2026-12-04）：撞键拒绝（ADR-031）；僵尸只观测并记录残留（ADR-032）；procedure 缓存上限 4096（ADR-033）。计划与验收见 `pool-registry-audit.md`（V2-P17） |
 
 ### v0.2 范围裁决（2026-12-01）
 

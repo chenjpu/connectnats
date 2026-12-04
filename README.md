@@ -216,6 +216,23 @@ M0–M8 已落地，1.0.0 的发版收尾项见 [docs/development-plan.md](docs/
 - 不实现 NATS micro 的服务注册与端点模型（`micro.AddService`）；只提供默认关闭的 `$SRV` 发现与统计适配器（`WithMicroDiscovery`），不替代 NATS 自身的鉴权、TLS、账号体系。
 - 若账号 ACL 使用 `allow_responses`，默认每个请求只允许 1 个响应；服务端流/双向流需放宽 `max`。流式调用的请求 inbox 由服务端分配，客户端还需要显式 `publish: <inboxPrefix>.>`（或收窄到 `*.req` 子树），因为后续帧不再是对 `open` 的响应。一元调用不需要这两项。
 
+### 硬限制（用前必读）
+
+下面几条不是默认值，而是 v1 的结构性边界。违反时库不兜底，失败方式往往不是报错，而是**挂起**或**容量被占满**：
+
+| 硬限制 | 违反后的表现 | 为什么库内解决不了 |
+|---|---|---|
+| **一元调用必须带 deadline** | 响应丢失时 `Receive` 永久阻塞（`TestUnaryWithoutDeadlineBlocks`）；服务端 handler 也一直占用名额 | 一元没有可往返的帧，无法区分「慢」与「丢」；加看门狗等于把隐藏超时强加给已正确设置 deadline 的调用方 |
+| **handler 必须尊重 ctx 并最终返回** | 每个不返回的 handler 永久占用 1 个并发名额 + 1 条路由；累计到 `WithMaxConcurrentCalls`（默认 1024）后该服务拒绝所有新调用 | Go 无法终止 goroutine；强删路由会让后续 `Send` 串到复用同一 ID 的新调用，并让 goroutine 数失去上界（见 [docs/pool-registry-audit.md](docs/pool-registry-audit.md) §4.7） |
+| **keepalive 必须双侧对称开启** | 一侧 `WithKeepalive(0, 0)` 且调用静默时，另一侧会在 90 s 后把一条健康流判死；进程/VM 挂起超过 timeout 同理 | 协议没有保活能力位，运行期无法知道对端是否开启，只能靠部署约定 |
+| **keepalive 的 `timeout` 不要贴近 `interval`** | 一次调度抖动就足以判死健康流；当前校验只要求 `timeout > interval`，1.0 前收紧为 `timeout ≥ 2×interval`（ADR-034） | 数字合法不等于余量合理；库无法知道部署侧的调度抖动有多大 |
+| **procedure 名不得直接来自不可信输入** | `Transport.subjects` 按名字缓存；ADR-033 定于 1.0 前加上限 4096，超过后不再缓存、退化为每次拼接 | 缓存键由本地调用方提供，库无法区分「业务方法名」与「外部路径」 |
+| **`WithMaxConcurrentCalls` 由一元与帧式共用** | 慢的一元调用会挤占流式的名额，反之亦然；两类调用不会各自独立超卖 | 一个信号量覆盖两类调用，拆开会让总 goroutine/内存上界翻倍 |
+| **`Shutdown(ctx)` 到期会带着残留条目返回** | 返回值是 ctx 错误，不返回的 handler 仍占名额；1.0 前把残留数记入日志，进程退出前不会自动清理 | 与 handler 契约同源：库不能杀 goroutine，只能观测（ADR-032） |
+| **指标回调不得 panic** | 服务端：NATS 回调 goroutine 没有 recover，panic 直接终止进程。客户端：当前预览版在 `attach` 之后 panic 会残留条目，`Close()` 可能阻塞；修复中（任务 I） | 用户 hook 的错误不被库吞掉；服务端选择 fail-fast，客户端将改为清理后原样 re-panic |
+
+90 s 是**帧静默**的上界，不是调用总时长：只要两侧保活开启，业务长时间不发数据也不会被误杀（[docs/pool-registry-audit.md](docs/pool-registry-audit.md) §4.6）。一元没有保活，所以第 1 条没有等价兜底。
+
 ### 尺寸与内存预算（1.0 默认值）
 
 两个上限不是同一个旋钮，默认部署里先撞到的是服务端那个：
