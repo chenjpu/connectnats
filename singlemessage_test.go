@@ -40,13 +40,20 @@ type rawUnaryCall struct {
 
 func newRawUnaryCall(t *testing.T, conn *nats.Conn, procedure string) *rawUnaryCall {
 	t.Helper()
+	return newRawUnaryCallWithStreamID(t, conn, procedure, nuid.Next())
+}
+
+// newRawUnaryCallWithStreamID is newRawUnaryCall with a caller-chosen stream ID.
+// Two calls may share the ID while using different transport tokens, which is
+// what a collision test needs.
+func newRawUnaryCallWithStreamID(t *testing.T, conn *nats.Conn, procedure, streamID string) *rawUnaryCall {
+	t.Helper()
 	subject, err := subjectForProcedure(testSubjectPrefix, procedure)
 	if err != nil {
 		t.Fatalf("subjectForProcedure: %v", err)
 	}
 	// The response inbox shape is part of the contract: the server derives the
 	// call's stream ID from the second token after the inbox prefix.
-	streamID := nuid.Next()
 	respInbox := defaultInboxPrefix + "." + nuid.Next() + "." + streamID + "." + inboxResponseSuffix
 	sub, err := conn.SubscribeSync(respInbox)
 	if err != nil {

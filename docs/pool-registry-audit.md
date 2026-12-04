@@ -6,7 +6,7 @@
 | 基线 | `connectnats-go` `3ce6b0a`（本文所有行号都以此为准） |
 | 目标版本 | A–F、I、J 在 `v1.0.0` 冻结前完成；G/H/K 可延后（K 不做则一元只能靠部署文档约束） |
 | 关联 | [design.md](design.md) §12、[protocol.md](protocol.md) §13.3、[stream-lifecycle.md](stream-lifecycle.md)、[production-deployment.md](production-deployment.md) |
-| 证据链 | `trustlab/specs/connectnats-go.json` 新增 C7–C10（见 §6） |
+| 证据链 | `trustlab/specs/connectnats-go.json` 新增 C7–C11（见 §6） |
 | 性质 | 安全与健壮性审计；不改变默认值，除非 §8 裁决为「改」 |
 
 ## 0. 结论摘要
@@ -216,6 +216,7 @@ Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己
 | C8 | 在 `maxConcurrent` 饱和时，注册表峰值不超过该值，拒绝码为 `ResourceExhausted` | C |
 | C9 | 正常与异常终止后注册表归零；`Shutdown` 超时后的残留数可解释 | D、I |
 | C10 | keepalive 关闭与不对称配置的后果被测试固定，不是隐含行为 | E |
+| C11 | 同一活跃 streamID 的第二个一元调用被拒绝，不覆盖已有取消路由 | F |
 
 约束：
 

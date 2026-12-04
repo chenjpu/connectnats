@@ -773,6 +773,8 @@ server: ← end
 
 **取消不绑定调用者身份**：`streamID` 来自请求的 `Reply`，同一账号内能看到该请求的客户端都能拼出 `<prefix>.<service>._cancel.<streamID>`。服务端把 subject 里的 service token 与调用的注册服务名比对，相等才生效，因此写进另一个服务子树的取消不会误伤该调用（`TestCancelOtherServiceDoesNotCancelCall`）；但 service token 不是凭据——它可以从任何方法 subject 推出，前缀范围可写的发布者照样能伪造。能取消的前提是「能看到请求 + 能写目标服务的 `_cancel.>`」，不需要猜 token，也不需要知道哪个副本持有调用。因此这一层的边界只能由 NATS 账号与 ACL 提供；当前部署是一个应用一个账号、调用方 subscribe 只到自己的 inbox，`Reply` 对其他调用方不可见，这条路径不可达，残余风险是同应用内被攻陷的客户端。取消在响应发出后失效，暴露窗口等于调用持续时间。对端取消不回响应（正常取消时调用者本地已经结束），所以被冒名取消的一方看到的是：服务端 handler 被中止、指标记为 `Canceled`，自己却仍在等，直到自己的 deadline。未知、已完成与跨服务的 streamID 一律静默丢弃，重放不影响后续调用，取消风暴只终止一次（`TestCancelUnknownStreamIDIsIgnored`、`TestCancelReplayAfterCompletionIsIgnored`、`TestCancelStormEndsCallOnce`）。细节、实测与一个未实现的将来选项见 `decisions.md`「Q3 补充：取消的可信边界」。
 
+同一 `streamID` 在同一个服务实例内只允许一个活跃的一元调用：后到的请求在安装路由前被拒绝（`InvalidArgument`），不会覆盖先到的路由，因此上面「未知与已完成一律静默丢弃」的规则不会被撞键变成串话（`TestUnaryStreamIDCollisionIsRejected`）。这条拒绝只覆盖本实例的活跃调用；不同副本之间不共享 `cancelRoutes`，同一 `streamID` 落在不同副本上仍然各自独立。
+
 客户端在本地中止调用时（`Transport.Close`/`Shutdown`、响应池丢失）也会发布同一条取消：帧形态在 `ready` 之后、单消息形态在请求发出之后尽力而为，连接已断时发布失败。服务端因此能在 `Shutdown` 之前停止 handler，而不是等自己的 deadline；连接已断时没有通道，只能等 deadline 或 `Service.Shutdown`（`docs/stream-lifecycle.md` §2、§4）。
 
 **`_cancel` 是保留 token**：它占据方法名的位置，后接 `streamID`。取消 subject 比同服务的方法 subject 多一个 token，且 `._cancel.>` 至少要求 `_cancel` 后还有一段，因此名字恰好为 `_cancel` 的方法与取消 subject 不会互相投递——这一点由 NATS 的精确匹配加通配语义保证，由 `TestCancelSubjectDoesNotOverlapMethodSubjects` 覆盖（§14 条目 26）。具体约束有三条：

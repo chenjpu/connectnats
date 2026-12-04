@@ -473,18 +473,23 @@ func (c *serverUnaryCall) cleanup() {
 }
 
 // registerUnary adds a single-message unary call to the cancel map and to the
-// live count Shutdown waits on. It reports false when the service is already
+// live count Shutdown waits on. It reports an error when the service is already
 // closed, so a dispatch that raced Shutdown cannot start a handler after drain
-// began.
-func (s *Service) registerUnary(call *serverUnaryCall) bool {
+// began, and when another live call already owns the client-chosen stream ID.
+// Overwriting that key would make the original call's cancellation reach the
+// newer call and its release delete the newer entry, so a collision is rejected
+// instead of resolved in favour of the last writer.
+func (s *Service) registerUnary(call *serverUnaryCall) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return false
+		return errorf(connect.CodeUnavailable, "server is not accepting calls")
 	}
-	s.cancelRoutes.Store(call.streamID, call)
+	if _, loaded := s.cancelRoutes.LoadOrStore(call.streamID, call); loaded {
+		return errorf(connect.CodeInvalidArgument, "stream ID %q is already active", call.streamID)
+	}
 	s.unaryLive++
-	return true
+	return nil
 }
 
 // unregisterUnary removes the call and wakes Shutdown when it was the last one.
@@ -641,9 +646,10 @@ func (s *Service) dispatchUnary(service string, msg *nats.Msg) {
 		s.rejectUnaryRequest(msg, procedure, err)
 		return
 	}
-	if !s.registerUnary(call) {
+	if err := s.registerUnary(call); err != nil {
+		call.cancel()
 		s.release()
-		s.rejectUnary(msg.Reply, errorf(connect.CodeUnavailable, "server is not accepting calls"))
+		s.rejectUnary(msg.Reply, err)
 		return
 	}
 	s.opts.streamStarted(call.metricsInfo())
