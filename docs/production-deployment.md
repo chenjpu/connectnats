@@ -112,6 +112,16 @@
 - **header 计入 `max_payload`**：nats.go 按 `len(payload)+len(headers)` 预检。大 metadata 会提前触发上限。
 - **每流未消费上界** = `min(WithWindow × 有效接收上限, WithStreamMaxBytes)`。默认窗口 16，`WithStreamMaxBytes` 关闭；服务端总量上界约为 `WithMaxConcurrentCalls × 每流上界`，默认 1024 时这是上界而非常态。
 - **内存敏感部署**显式收窄 `WithMaxConcurrentCalls` 或设置 `WithStreamMaxBytes`，不要依赖默认值。
+
+按目标预算反算并发上限（`WithStreamMaxBytes` 关闭、`window=16`）：
+
+| 流式 payload 预算 | 有效上限 1 MiB（NATS 默认） | 有效上限 4 MiB |
+|---|---|---|
+| 1 GiB | `WithMaxConcurrentCalls` ≤ 64 | ≤ 16 |
+| 4 GiB | ≤ 256 | ≤ 64 |
+| 16 GiB | ≤ 1024（默认） | ≤ 256 |
+
+算法：`maxConcurrent ≤ 预算 / (window × 有效上限)`。一元每调用占一条消息（≤ 有效上限），与帧式共用同一个信号量。表里不含响应池的瞬时缓冲（`max(WithReadBuffer, 256)` 条）和 nats.go 每订阅 64 MB pending。默认值改动会直接打破 `TestByteEnvelopeSentinel`，届时必须同步重算本表。
 - **订阅足迹**：每个 `Service` 实例 `2S+1`（`S` 个方法 subject + `S` 个 `_cancel.>` + 1 个请求池），启用 `$SRV` 为 `2S+2`；每个 `Transport` 恒为 1。把连接级 `max_subscriptions` 配到至少这个数；客户端与服务端共用一条连接时按两者之和配置。
 - **v1 不分块**：超过 `max_payload` 的消息直接失败，没有 chunk 回退。
 
