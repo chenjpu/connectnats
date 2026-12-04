@@ -89,6 +89,18 @@ var _ clientCall = (*unaryCall)(nil)
 // newUnaryCall builds one single-message unary call and registers its token in
 // the transport's response-inbox pool.
 func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryCall, error) {
+	// A unary call has no frame-level liveness signal, so a missing deadline
+	// is an indefinite hang rather than a slow call. Opt-in only: rejecting by
+	// default would break callers that intentionally wait for the response.
+	if t.opts.unaryDeadlineRequired {
+		if _, ok := ctx.Deadline(); !ok {
+			return nil, errorf(
+				connect.CodeInvalidArgument,
+				"unary call to %q requires a deadline",
+				spec.Procedure,
+			)
+		}
+	}
 	subject, err := t.subjectFor(spec.Procedure)
 	if err != nil {
 		return nil, err

@@ -664,7 +664,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 **决策**：新增 `WithUnaryDeadlineRequired()`，默认关闭。开启后，客户端在一元入口检查 `ctx.Deadline()`；缺失即返回 `InvalidArgument`，消息指出该 Transport 要求 deadline。检查发生在占名额与发布之前，不产生注册表条目。流式调用不受影响；协议不变，服务端不强制（无 header 的旧客户端与「忘了设置」无法区分，服务端拒绝会破坏混跑）。
 
-**证据**（实现前为走读结论）：`unary_client.go:268-273` 只在 ctx 有 deadline 时写超时 header；`unary_server.go:166-169` 才据此建立 handler ctx；`uncertainty_test.go:158` 固定无 deadline 的挂起行为。计划见 `pool-registry-audit.md` §4.7 与任务 K。
+**证据**（实现前为走读结论）：`unary_client.go:268-273` 只在 ctx 有 deadline 时写超时 header；`unary_server.go:166-169` 才据此建立 handler ctx；`uncertainty_test.go:158` 固定无 deadline 的挂起行为。**实现（2026-12-04）**：`connectnats.go` 新增 `unaryDeadlineRequired` 配置字段与 `WithUnaryDeadlineRequired()`，`newUnaryCall` 在 `subjectFor` 与 `reserve` 之前检查 `ctx.Deadline()`；`unary_deadline_test.go` 覆盖拒绝、带 deadline 仍成功、默认关闭三条路径；变异「关掉选项判断」被杀死。证据 C15。计划见 `pool-registry-audit.md` §4.7 与任务 K。
 
 **后果**：默认行为零变化；调用方可以在测试/CI 打开它，把「忘记 deadline」变成启动期或首次调用的显式错误。仍然无法阻止服务端 handler 自己忽略 ctx；那是 ADR-032 的边界。API 名在 1.0 前可改，1.0 后同性质扩展只能进 v2.x。
 

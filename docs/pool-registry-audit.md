@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 已裁决（2026-12-04，ADR-031–035）；批次 1（A/B/C）、批次 2（F/I/D）与批次 3 的 E/G/H 完成，证据见 C7–C14 |
+| 状态 | 已裁决（2026-12-04，ADR-031–035）；批次 1（A/B/C）、批次 2（F/I/D）与批次 3 的 E/G/H/K 完成，证据见 C7–C15 |
 | 基线 | `connectnats-go` `3ce6b0a`（本文所有行号都以此为准） |
 | 目标版本 | A–F、I、J 在 `v1.0.0` 冻结前完成；G/H/K 可延后（K 不做则一元只能靠部署文档约束） |
 | 关联 | [design.md](design.md) §12、[protocol.md](protocol.md) §13.3、[stream-lifecycle.md](stream-lifecycle.md)、[production-deployment.md](production-deployment.md) |
-| 证据链 | `trustlab/specs/connectnats-go.json` 新增 C7–C14（见 §6） |
+| 证据链 | `trustlab/specs/connectnats-go.json` 新增 C7–C15（见 §6） |
 | 性质 | 安全与健壮性审计；不改变默认值，除非 §8 裁决为「改」 |
 
 ## 0. 结论摘要
@@ -222,6 +222,7 @@ Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己
 | C12 | 客户端构造函数在 `attach` 之后、返回之前的 `StreamStarted` panic 不留下路由与名额，`Close` 仍能返回 | I |
 | C13 | `Transport` 的 procedure 缓存条目 ≤ 4096，超限的 procedure 仍能解析并完成调用 | G |
 | C14 | §4.5 发布的字节包络由测试锁定：默认值变化会直接失败，强制重算审计与部署表格 | H |
+| C15 | opt-in 的一元 deadline 严格模式在入口拒绝缺失 deadline 的调用，默认行为不变 | K |
 
 约束：
 
@@ -254,6 +255,8 @@ Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己
 **E 实现（2026-12-04）**：`connectnats.go` 的 `validate` 以 `timeout/2 < interval` 判定并返回「timeout must be at least twice the interval」；`WithKeepalive` 注释同步写明 2× 下限。用例新增两条：`TestKeepaliveIdleStreamSurvivesManyIntervals`（50/250 ms，静默 20 个 interval 只靠 ping 存活）与 `TestKeepaliveOneSidedDisableKillsTheEnabledSide`（服务端 `WithKeepalive(0,0)`、客户端 50/250 ms，客户端按 timeout 判死健康流）。`TestKeepaliveValidatesOptions` 增加 30/31 拒绝与 30/60 通过。变异「去掉过期判断」「放回 `timeout > interval`」均被杀死。证据 C10。
 
 4. **K：提供 opt-in 的一元 deadline 严格模式。** `WithUnaryDeadlineRequired()` 在客户端入口拒绝没有 deadline 的调用，返回 `InvalidArgument`；默认关闭，不改协议、不改现有行为。见 ADR-035。
+
+**K 实现（2026-12-04）**：`connectnats.go` 新增 `unaryDeadlineRequired` 与 `WithUnaryDeadlineRequired()`；`newUnaryCall` 在解析 subject 与占用名额之前检查 `ctx.Deadline()`，缺失即返回 `CodeInvalidArgument`，因此被拒的调用不会留下路由或名额。`unary_deadline_test.go` 覆盖开启后的拒绝 + 同一 Transport 上带 deadline 的调用仍成功，以及默认关闭时无 deadline 的调用不受影响；变异「关掉选项判断」被杀死。证据 C15。
 
 **H 实现（2026-12-04）**：新增 `envelope_test.go` 的 `TestByteEnvelopeSentinel`，把 §4.5 的四个乘积（每流 16 MiB、帧式 16 GiB、一元 1 GiB、响应池 1 GiB）写成断言，并按 NATS 默认 `max_payload = 1 MiB` 取有效接收上限——因为默认部署先撞到的是它，而不是 4 MiB 的 `WithReadMaxBytes`。同时断言 `WithStreamMaxBytes` 默认仍为 0（关闭）。`production-deployment.md` §5 增加按预算反算 `WithMaxConcurrentCalls` 的表。变异「`defaultWindow` 16→8」被杀死。证据 C14。
 

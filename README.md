@@ -87,6 +87,7 @@ WithReadBuffer(1024)         // 仅当 WithWindow(0) 时生效
 WithMaxConcurrentCalls(1024) // 服务端与客户端通用；0 = 不限
 WithSendStallTimeout(0)      // 0 = 关闭
 WithKeepalive(30*time.Second, 90*time.Second)
+WithUnaryDeadlineRequired()  // 默认关闭；开启后无 deadline 的一元调用被拒
 
 // 可观测性与服务发现
 WithLogger(nil)                                   // nil = 不输出日志
@@ -108,7 +109,7 @@ WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，
 
 | 硬限制 | 违反后的表现 | 为什么库内解决不了 |
 |---|---|---|
-| **一元调用必须带 deadline** | 响应丢失时 `Receive` 永久阻塞（`TestUnaryWithoutDeadlineBlocks`）；服务端 handler 也一直占用名额 | 一元没有可往返的帧，无法区分「慢」与「丢」；加看门狗等于把隐藏超时强加给已正确设置 deadline 的调用方 |
+| **一元调用必须带 deadline** | 响应丢失时 `Receive` 永久阻塞（`TestUnaryWithoutDeadlineBlocks`）；服务端 handler 也一直占用名额 | 一元没有可往返的帧，无法区分「慢」与「丢」；库不代加看门狗。**有解决方案**：开 `WithUnaryDeadlineRequired()`（默认关闭），缺失 deadline 的调用直接 `InvalidArgument` |
 | **handler 必须尊重 ctx 并最终返回** | 每个不返回的 handler 永久占用 1 个并发名额 + 1 条路由；累计到 `WithMaxConcurrentCalls`（默认 1024）后该服务拒绝所有新调用 | Go 无法终止 goroutine；强删路由会让后续 `Send` 串到复用同一 ID 的新调用，并让 goroutine 数失去上界（见 [`docs/pool-registry-audit.md`](docs/pool-registry-audit.md) §4.7） |
 | **keepalive 必须双侧对称开启** | 一侧 `WithKeepalive(0, 0)` 且调用静默时，另一侧会在 timeout 后把一条健康流判死；进程/VM 挂起超过 timeout 同理 | 协议没有保活能力位，运行期无法知道对端是否开启，只能靠部署约定 |
 | **keepalive 的 `timeout` 不要贴近 `interval`** | 构造时校验 `timeout ≥ 2×interval`；`WithKeepalive(30s, 31s)` 直接返回错误，默认 30/90 有 3× 余量 | 数字合法不等于余量合理；库无法知道部署侧的调度抖动有多大，只能拒绝明显不够的配置 |

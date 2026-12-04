@@ -77,9 +77,12 @@ type options struct {
 	keepaliveTimeout  time.Duration
 	maxConcurrent     int
 	sendStallTimeout  time.Duration
-	logger            *slog.Logger
-	metrics           Metrics
-	micro             *microConfig
+	// unaryDeadlineRequired makes a unary client reject a call whose context
+	// carries no deadline. Off by default so existing callers keep working.
+	unaryDeadlineRequired bool
+	logger                *slog.Logger
+	metrics               Metrics
+	micro                 *microConfig
 
 	// compressionList is derived once from compressors by newOptions. Every
 	// publish advertises it and every open validates against it, so rebuilding
@@ -402,6 +405,19 @@ func WithKeepalive(interval, timeout time.Duration) Option {
 // zero disables the limit.
 func WithMaxConcurrentCalls(limit int) Option {
 	return optionFunc(func(settings *options) { settings.maxConcurrent = limit })
+}
+
+// WithUnaryDeadlineRequired makes a unary client reject a call whose context has
+// no deadline, with CodeInvalidArgument. Off by default.
+//
+// A single-message unary call has no round trip that could reveal a lost
+// response: without a deadline Receive waits forever, and the server handler
+// keeps a concurrency slot. The transport does not add a watchdog of its own,
+// because that would impose a hidden timeout on callers that already set one.
+// Turn this on when every call site is expected to set a deadline; frame-based
+// streaming calls are unaffected and rely on keepalive instead.
+func WithUnaryDeadlineRequired() Option {
+	return optionFunc(func(settings *options) { settings.unaryDeadlineRequired = true })
 }
 
 // WithLogger sets the logger used for protocol violations, handler panics, and

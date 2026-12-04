@@ -15,7 +15,7 @@
 | 发布权限 | — | `Mount` 只能发现订阅被拒；发布被拒表现为 `DeadlineExceeded`，必须跑真实调用验收 |
 | `max_payload` | 1 MiB | 要收大于 1 MiB 的消息时先调大服务端；本库的 4 MiB 接收上限不会突破它 |
 | `max_subscriptions` | 不限 | 至少覆盖 `2S+1`（`S` 为每个实例挂载的服务数；启用 `$SRV` 为 `2S+2`） |
-| deadline | — | 一元调用必须带 deadline；流式依赖 keepalive（默认 30s/90s） |
+| deadline | — | 一元调用必须带 deadline；流式依赖 keepalive（默认 30s/90s）。要把这条变成硬约束，开 `WithUnaryDeadlineRequired()`，缺失 deadline 的调用直接 `InvalidArgument` |
 | handler 契约 | — | handler 必须尊重 ctx 并最终返回；不返回会永久占用 1 个并发名额，库无法回收 |
 | keepalive 对称 | 30s / 90s | 两侧同时开启；构造时校验 `timeout ≥ 2×interval`（ADR-034）；进程挂起超过 timeout 会断流 |
 | 并发预算 | 1024 | `WithMaxConcurrentCalls` 由一元与帧式共用，按最慢调用估，不要按 QPS 估 |
@@ -156,7 +156,7 @@
 
 ## 8. deadline 与幂等
 
-- **一元调用必须带 deadline**。单消息一元没有可往返的帧：响应丢失时 `Receive` 只会等响应或 ctx，没有 deadline 就永久阻塞。v1 不加看门狗，因为它无法区分「慢」与「丢」；1.0 前只考虑 opt-in 严格检查（缺失 deadline 直接拒绝，默认关闭），不改变现有行为。
+- **一元调用必须带 deadline**。单消息一元没有可往返的帧：响应丢失时 `Receive` 只会等响应或 ctx，没有 deadline 就永久阻塞。v1 不加看门狗，因为它无法区分「慢」与「丢」；若要把「必须带 deadline」变成硬约束，开 `WithUnaryDeadlineRequired()`（ADR-035）：缺失 deadline 的调用在客户端入口被拒，返回 `InvalidArgument`，默认关闭。
 - **handler 必须尊重 ctx 并最终返回**。库无法终止 goroutine，强删路由会让后续 `Send` 串到复用同一 streamID 的新调用，并让 goroutine 数失去上界；不返回的 handler 会一直占 1 个并发名额，直到进程退出。
 - 流式调用有 keepalive 兜底（默认 30s/90s），但业务仍应设置整体 deadline，避免慢消费者无限占用并发槽。
 - 传输层不自动重试，也不提供「可安全重试」标志。是否重试由调用方或拦截器按 `connect.Code` 与 `Spec.IdempotencyLevel` 决定。
