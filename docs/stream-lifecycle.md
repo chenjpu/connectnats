@@ -46,6 +46,8 @@
 
 `cancelRoutes` 没有长度，是此前「路由映射已释放」无法断言的原因。矩阵用测试内的 `syncMapLen` 计数，不改变生产代码。`Transport.pending` 也纳入检查：它正是 `Close` 在 setup 与终止之间等待的对象。
 
+本节只给「结束时必须归零」的断言；逐事件的删除点、分支与异常路径以 `pool-registry-audit.md` §2/§3 为准，两边不重复维护同一张矩阵。
+
 ## 4. 已知缺口
 
 - **单消息一元 + 连接断开**：没有每调用的请求方向通道，客户端连接消失后服务端无法得知。handler 会继续执行到它收到的 deadline，或直到 `Service.Shutdown`；在此期间它可能已经产生了副作用，而调用者看到的是 `Unavailable`。这与 `protocol.md` §13.3 的取消扇出取舍是同一件事，属于已声明行为，不是待修 bug。帧形态在连接仍然存在时可以发布 cancel，但连接断了也只能等 deadline。
