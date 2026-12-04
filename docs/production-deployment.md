@@ -19,7 +19,7 @@
 | handler 契约 | — | handler 必须尊重 ctx 并最终返回；不返回会永久占用 1 个并发名额，库无法回收 |
 | keepalive 对称 | 30s / 90s | 两侧同时开启；构造时校验 `timeout ≥ 2×interval`（ADR-034）；进程挂起超过 timeout 会断流 |
 | 并发预算 | 1024 | `WithMaxConcurrentCalls` 由一元与帧式共用，按最慢调用估，不要按 QPS 估 |
-| procedure 来源 | — | 不得把不可信输入直接当 procedure 名；1.0 前加上限 4096（ADR-033） |
+| procedure 来源 | — | 不得把不可信输入直接当 procedure 名；缓存上限 4096，超限后退化为每次拼接（ADR-033） |
 | 指标回调 | — | 不得 panic：服务端 panic 会终止进程；客户端构造期 panic 会先清理再原样抛出 |
 | 重试 | 不自动重试 | 有副作用的调用必须带业务幂等键；`StreamID` 不能当幂等键 |
 | 退出 | — | 先 `Service.Shutdown(ctx)`，再关闭自己持有的 `*nats.Conn` |

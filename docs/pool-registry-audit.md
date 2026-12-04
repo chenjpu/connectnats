@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 已裁决（2026-12-04，ADR-031–035）；批次 1（A/B/C）、批次 2（F/I/D）与批次 3 的 E 完成，证据见 C7/C8/C9/C10/C11/C12 |
+| 状态 | 已裁决（2026-12-04，ADR-031–035）；批次 1（A/B/C）、批次 2（F/I/D）与批次 3 的 E/G 完成，证据见 C7–C13 |
 | 基线 | `connectnats-go` `3ce6b0a`（本文所有行号都以此为准） |
 | 目标版本 | A–F、I、J 在 `v1.0.0` 冻结前完成；G/H/K 可延后（K 不做则一元只能靠部署文档约束） |
 | 关联 | [design.md](design.md) §12、[protocol.md](protocol.md) §13.3、[stream-lifecycle.md](stream-lifecycle.md)、[production-deployment.md](production-deployment.md) |
@@ -39,7 +39,7 @@
 | `Service.streams` (`server.go:100`) | `*serverStream` 指针 | 同上 `:197` | `finish` (`server_dispatch.go:206`) | 同上 |
 | `Service.cancelRoutes` (`server.go:94`) | **客户端自选**的 streamID（`unary_server.go:48-75`） | `registerUnary` (`unary_server.go:485`) | `unregisterUnary` (`unary_server.go:492`) | 同上 |
 | `Transport.routes` / `streams` | **客户端生成**的 nuid（`client_stream.go:171`、`unary_client.go:100`） | `attach` (`transport.go:505-506`) | `detach` (`transport.go:512-519`) | 本地 `maxConcurrent` |
-| `Transport.subjects` | 本地传入的 procedure 字符串 | `subjectFor` (`transport.go:351`) | **无**（生命周期 = Transport） | **无上限**（见 §4.4） |
+| `Transport.subjects` | 本地传入的 procedure 字符串 | `subjectFor` (`transport.go`) | **无**（生命周期 = Transport） | **上限 4096**（ADR-033；超限后不缓存，见 §4.4） |
 
 服务端的并发名额由 `newCallLimiter(opts.maxConcurrent)` 统一持有（`server.go:181`），一元与帧式**共用同一个信号量**：`acquire()` 在 `register`/`registerUnary` 之前（`server_dispatch.go:104→121`、`unary_server.go:630→644`），失败路径立刻 `release()`。这是「先占名额、再建条目」的硬顺序。
 
@@ -120,7 +120,7 @@
 
 ### 4.4 唯一的无界字符串表
 
-`Transport.subjects`（`transport.go:341-353`）按 procedure 缓存、永不删除、无上限。值来自**本地调用方**，正常使用是一个常量集合。只有把库当网关用、把外部路径直接当 procedure 名时才会增长。计为 P2，见 §5-G / ADR-033。
+`Transport.subjects`（`transport.go` 的 `subjectFor`）按 procedure 缓存、永不删除，条目上限 4096（ADR-033）。值来自**本地调用方**，正常使用是一个常量集合。只有把库当网关用、把外部路径直接当 procedure 名时才会增长；超限后新名字不再缓存，退化为每次拼接，已有条目继续命中。原为 P2 无界项，现已加上限，见 §5-G / ADR-033。
 
 ### 4.5 字节边界（与 map 无关，但同属「挤爆」）
 
@@ -220,6 +220,7 @@ Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己
 | C10 | keepalive 关闭与不对称配置的后果被测试固定，不是隐含行为 | E |
 | C11 | 同一活跃 streamID 的第二个一元调用被拒绝，不覆盖已有取消路由 | F |
 | C12 | 客户端构造函数在 `attach` 之后、返回之前的 `StreamStarted` panic 不留下路由与名额，`Close` 仍能返回 | I |
+| C13 | `Transport` 的 procedure 缓存条目 ≤ 4096，超限的 procedure 仍能解析并完成调用 | G |
 
 约束：
 
@@ -244,6 +245,8 @@ Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己
 
 **实现（2026-12-04）**：超时分支在返回 `ctx.Err()` 前记录一条 `msgShutdownResidue`（`level=ERROR`），字段为 `streams`、`unary_calls`、`cancel_routes`。三个计数按顺序读取，不是原子快照：一次并发释放可能只落在其中一两个上，日志用于解释残留，不是审计账本。测试让一元与帧式 handler 同时忽略 ctx，断言超时返回 `DeadlineExceeded`、三个计数均为 1、释放 handler 后四张表归零且再次 `Shutdown` 返回 nil。证据 C9。
 3. **G procedure 缓存：上限 4096。** 达到上限后不再写缓存，退化为每次拼接。见 ADR-033。
+
+**G 实现（2026-12-04）**：`transport.go` 新增 `subjectCount` 与 `maxSubjectCache = 4096`；`subjectFor` 在 `Load` 未命中且计数未满时用 `LoadOrStore` 写入，只有真正创建条目的 goroutine 递增计数，因此并发同名查找不会多计。已缓存的名字仍直接命中；未达上限前行为不变。测试 `TestProcedureCacheIsBounded` 用 10⁴ 个不同 procedure 断言条目 ≤ 4096，并验证超限名字仍解析出正确 subject、满缓存下真实一元调用仍成功；变异「删掉 cap 判断」被杀死。证据 C13。
 
 **E2 已裁决（ADR-034）**：把 keepalive 校验从 `timeout > interval` 收紧为 `timeout ≥ 2×interval`。默认 30/90 不变；收紧只会拒绝「一次抖动就判死」的配置。§4.6 给出误伤面与理由。
 

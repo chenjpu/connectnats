@@ -19,6 +19,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"connectrpc.com/connect/v2"
 	"github.com/nats-io/nats.go"
@@ -31,6 +32,13 @@ import (
 // WithReadBuffer keeps a small per-stream buffer from turning every GC pause
 // into a pool-level slow-consumer drop.
 const minPoolQueue = 256
+
+// maxSubjectCache bounds Transport's procedure-to-open-subject cache. Generated
+// clients have a fixed method surface, but a transport can also be driven with
+// names taken from outside, and that set has no natural bound. Past this limit
+// new procedures are not cached; lookups keep working by recomputing the
+// subject, only slower.
+const maxSubjectCache = 4096
 
 // Transport is a connect.Transport that sends RPCs over NATS.
 //
@@ -73,8 +81,14 @@ type Transport struct {
 	// subjects caches the open subject of each procedure this transport has
 	// called. Generated clients fix the procedure per RPC, so the key space is
 	// the application's method surface, not traffic, and entries never need
-	// eviction. Invalid procedures are not cached.
+	// eviction. Invalid procedures are not cached. A transport used as a
+	// gateway sees names from outside, so the cache stops admitting entries at
+	// maxSubjectCache; past that point every call recomputes the subject.
 	subjects sync.Map
+	// subjectCount is the number of entries this transport inserted into
+	// subjects. It never exceeds maxSubjectCache and is only touched on the
+	// admission path.
+	subjectCount atomic.Int32
 
 	mu     sync.Mutex
 	closed bool
@@ -336,8 +350,10 @@ func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (con
 // subjectFor returns the open subject for procedure, computing the mapping
 // once and reusing it on later calls. A generated client fixes the procedure
 // per RPC, so the cache is bounded by the application's method surface. A
-// procedure that fails validation is not cached, so an invalid spec keeps
-// reporting the same error rather than a stale entry.
+// transport driven with external names would otherwise grow without bound, so
+// admission stops at maxSubjectCache; past the limit the subject is recomputed
+// on every call. A procedure that fails validation is not cached, so an invalid
+// spec keeps reporting the same error rather than a stale entry.
 func (t *Transport) subjectFor(procedure string) (string, error) {
 	if cached, ok := t.subjects.Load(procedure); ok {
 		if subject, ok := cached.(string); ok {
@@ -348,7 +364,14 @@ func (t *Transport) subjectFor(procedure string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	t.subjects.Store(procedure, subject)
+	if t.subjectCount.Load() < maxSubjectCache {
+		// LoadOrStore makes the count exact: only the goroutine whose store
+		// created the entry admits a new slot, so concurrent lookups of the
+		// same procedure cannot overcount.
+		if _, loaded := t.subjects.LoadOrStore(procedure, subject); !loaded {
+			t.subjectCount.Add(1)
+		}
+	}
 	return subject, nil
 }
 

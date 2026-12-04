@@ -226,7 +226,7 @@ M0–M8 已落地，1.0.0 的发版收尾项见 [docs/development-plan.md](docs/
 | **handler 必须尊重 ctx 并最终返回** | 每个不返回的 handler 永久占用 1 个并发名额 + 1 条路由；累计到 `WithMaxConcurrentCalls`（默认 1024）后该服务拒绝所有新调用 | Go 无法终止 goroutine；强删路由会让后续 `Send` 串到复用同一 ID 的新调用，并让 goroutine 数失去上界（见 [docs/pool-registry-audit.md](docs/pool-registry-audit.md) §4.7） |
 | **keepalive 必须双侧对称开启** | 一侧 `WithKeepalive(0, 0)` 且调用静默时，另一侧会在 90 s 后把一条健康流判死；进程/VM 挂起超过 timeout 同理 | 协议没有保活能力位，运行期无法知道对端是否开启，只能靠部署约定 |
 | **keepalive 的 `timeout` 不要贴近 `interval`** | 构造时校验 `timeout ≥ 2×interval`（ADR-034）；`WithKeepalive(30s, 31s)` 直接返回错误，默认 30/90 有 3× 余量 | 数字合法不等于余量合理；库无法知道部署侧的调度抖动有多大，只能拒绝明显不够的配置 |
-| **procedure 名不得直接来自不可信输入** | `Transport.subjects` 按名字缓存；ADR-033 定于 1.0 前加上限 4096，超过后不再缓存、退化为每次拼接 | 缓存键由本地调用方提供，库无法区分「业务方法名」与「外部路径」 |
+| **procedure 名不得直接来自不可信输入** | `Transport.subjects` 按名字缓存，上限 4096（ADR-033）：超限后不再缓存、退化为每次拼接，已有条目继续命中 | 缓存键由本地调用方提供，库无法区分「业务方法名」与「外部路径」 |
 | **`WithMaxConcurrentCalls` 由一元与帧式共用** | 慢的一元调用会挤占流式的名额，反之亦然；两类调用不会各自独立超卖 | 一个信号量覆盖两类调用，拆开会让总 goroutine/内存上界翻倍 |
 | **`Shutdown(ctx)` 到期会带着残留条目返回** | 返回值是 ctx 错误，不返回的 handler 仍占名额；到期时把残留的流、一元调用与取消路由数记成一条 error 日志，进程退出前不会自动清理 | 与 handler 契约同源：库不能杀 goroutine，只能观测（ADR-032） |
 | **指标回调不得 panic** | 服务端：NATS 回调 goroutine 没有 recover，panic 直接终止进程。客户端：`attach` 之后 `StreamStarted` panic 会先释放路由与名额并补 `StreamEnded`，再把 panic 原样抛给调用方，`Close()` 不会因此阻塞 | 用户 hook 的错误不被库吞掉；服务端选择 fail-fast，客户端选择清理后 re-panic |

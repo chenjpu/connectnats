@@ -636,7 +636,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 **决策**：缓存条目达到 4096 后不再写入，已有条目继续命中；不做淘汰（避免热路径加锁或近似 LRU）。超过上限后每次多一次字符串拼接，不改变行为。
 
-**证据**（实现前为走读结论）：计划 `pool-registry-audit.md` §5-G。
+**证据**：`transport.go` 的 `subjectFor` 在 `subjectCount` 达到 `maxSubjectCache` 后不再写入，靠 `LoadOrStore` 保证计数不重复；`TestProcedureCacheIsBounded` 用 10⁴ 个不同 procedure 断言条目 ≤ 4096、超限后 subject 仍正确、满缓存下真实一元调用仍成功；变异「删掉 cap 判断」被杀死。证据 C13。计划 `pool-registry-audit.md` §5-G。
 
 **后果**：正常使用零影响；网关型用法从无界增长变为常驻 ≤ 4096。无协议、无 API 变化。
 
