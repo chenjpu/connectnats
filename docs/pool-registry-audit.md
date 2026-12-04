@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 已裁决（2026-12-04，ADR-031–034）；K 待裁决；批次 1 待开工 |
+| 状态 | 已裁决（2026-12-04，ADR-031–035）；批次 1 进行中 |
 | 基线 | `connectnats-go` `3ce6b0a`（本文所有行号都以此为准） |
 | 目标版本 | A–F、I、J 在 `v1.0.0` 冻结前完成；G/H/K 可延后（K 不做则一元只能靠部署文档约束） |
 | 关联 | [design.md](design.md) §12、[protocol.md](protocol.md) §13.3、[stream-lifecycle.md](stream-lifecycle.md)、[production-deployment.md](production-deployment.md) |
@@ -204,7 +204,7 @@ Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己
 | H | P2 | 字节包络哨兵：把 §4.5 的乘积写成常量断言 + 部署文档反算表 | 测试 + 文档 | 默认值变化会直接破坏断言 | 调大任一默认值 → 断言红 |
 | I | P1 | 构造函数 panic 安全：`attach` 到 `arm` 之间加 defer 兜底；`serverStream.run` 加 `defer cleanup` | 生产代码 | 指标 hook panic 一次后 `Close()` 仍返回、表归零 | 去掉 defer → `Close` 阻塞，用例红 |
 | J | P2 | 文档收口：`production-deployment.md` 写「一元必须带 deadline」「keepalive 必须双侧对称」「procedure 不得来自不可信输入」 | 文档 | 三条都能在部署清单里被勾选 | — |
-| K | P2 | 一元 deadline 严格模式（opt-in）：入口检查 `ctx.Deadline()`，缺失即 `InvalidArgument`；默认关闭 | 生产代码 + 文档 | 默认行为不变（现有一元无 deadline 挂起用例仍绿）；开启后无 deadline 被拒、带 deadline 正常 | 去掉校验 → 拒绝用例红 |
+| K | P2 | 一元 deadline 严格模式（opt-in）：`WithUnaryDeadlineRequired()` 在入口检查 `ctx.Deadline()`，缺失即 `InvalidArgument`；默认关闭（ADR-035） | 生产代码 + 文档 | 默认行为不变（现有一元无 deadline 挂起用例仍绿）；开启后无 deadline 被拒、带 deadline 正常 | 去掉校验 → 拒绝用例红 |
 
 ## 6. 门禁与证据链
 
@@ -229,9 +229,9 @@ Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己
 |---|---|---|---|
 | 1 | A、B、C | 无 | 无（可立即开始） |
 | 2 | F、I、D | 是，小改 | §8 的 1、2 裁决 |
-| 3 | E、G、H、J、K | E2、G、K 改代码；其余文档/测试 | §8 的 3 裁决、E2 与 K 裁决 |
+| 3 | E、G、H、J、K | E2、G、K 改代码；其余文档/测试 | §8 的 4 项裁决 |
 
-批次 1 只加测试与文档，不改变任何默认值，也不会让现有证据失效（源码锚点不变）。批次 2 起每条单独提交、跑完整门禁（`gofmt`、`go vet`、`golangci-lint`、`go test -race ./...`），并重跑 `trustlab` 证据。
+批次 1 只加测试与文档，不改变任何默认值。新增测试文件同样会改变 `trustlab` 记录的源码树哈希，因此批次 1 的每个提交也要重跑两份证据；批次 2 起每条单独提交、跑完整门禁（`gofmt`、`go vet`、`golangci-lint`、`go test -race ./...`），并重跑 `trustlab` 证据。
 
 ## 8. 裁决（2026-12-04）
 
@@ -241,9 +241,9 @@ Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己
 
 **E2 已裁决（ADR-034）**：把 keepalive 校验从 `timeout > interval` 收紧为 `timeout ≥ 2×interval`。默认 30/90 不变；收紧只会拒绝「一次抖动就判死」的配置。§4.6 给出误伤面与理由。
 
-**待裁决（K）**：一元是否提供 opt-in 的 deadline 严格模式（缺失 deadline 直接拒绝，默认关闭）。路 B（给一元加 keepalive）改协议语义，留到 v2；§4.7 给出对比。
+4. **K：提供 opt-in 的一元 deadline 严格模式。** `WithUnaryDeadlineRequired()` 在客户端入口拒绝没有 deadline 的调用，返回 `InvalidArgument`；默认关闭，不改协议、不改现有行为。见 ADR-035。
 
-三条已定项已记入 `decisions.md`，不再回改；若实现中发现新事实，另开新 ADR 而不改写这三条。
+四条已定项已记入 `decisions.md`，不再回改；若实现中发现新事实，另开新 ADR 而不改写这四条。
 
 ## 9. 与现有文档的关系
 

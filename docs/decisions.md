@@ -658,6 +658,20 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 ---
 
+## ADR-035 一元 deadline 严格模式为 opt-in
+
+**背景**：一元是单消息形态，没有可往返的帧；响应丢失时客户端只能等 ctx 或连接关闭，`TestUnaryWithoutDeadlineBlocks` 已把「无 deadline 永久阻塞」钉为已知行为。生产规则一直是「一元调用必须带 deadline」，但库既不检查也不提醒，违反者只能在事故里发现。
+
+**决策**：新增 `WithUnaryDeadlineRequired()`，默认关闭。开启后，客户端在一元入口检查 `ctx.Deadline()`；缺失即返回 `InvalidArgument`，消息指出该 Transport 要求 deadline。检查发生在占名额与发布之前，不产生注册表条目。流式调用不受影响；协议不变，服务端不强制（无 header 的旧客户端与「忘了设置」无法区分，服务端拒绝会破坏混跑）。
+
+**证据**（实现前为走读结论）：`unary_client.go:268-273` 只在 ctx 有 deadline 时写超时 header；`unary_server.go:166-169` 才据此建立 handler ctx；`uncertainty_test.go:158` 固定无 deadline 的挂起行为。计划见 `pool-registry-audit.md` §4.7 与任务 K。
+
+**后果**：默认行为零变化；调用方可以在测试/CI 打开它，把「忘记 deadline」变成启动期或首次调用的显式错误。仍然无法阻止服务端 handler 自己忽略 ctx；那是 ADR-032 的边界。API 名在 1.0 前可改，1.0 后同性质扩展只能进 v2.x。
+
+**已否决**：默认开启（破坏现有调用方，且与 connect-http「协议支持但不强制」的生态不一致）；服务端按 header 缺失拒绝（混跑时无法区分旧客户端）；给一元加 keepalive（改协议语义，留到 v2；见 `pool-registry-audit.md` §4.7 路 B）。
+
+---
+
 ## 问题与裁决
 
 | 编号 | 问题 | 影响 | 状态 |
@@ -671,7 +685,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 | Q6 | 是否内置 unary 重试拦截器 | 幂等方法在 `Unavailable` 时可自动重试 | **已关闭**：不做；重试留在用户侧，传输层保持 at-most-once |
 | Q7 | 是否引入 `Connect-Retryable` header | 让服务端诚实表达「未派发就已拒绝」 | **搁置**（2026-12-02）：暂不引入；只在「尚未派发」时置位，`handler` 执行过则绝不置位。作为可选 header 属于兼容变更，需要时重新评估 |
 | Q8 | v0.2 兼容矩阵的口径（测试边界、`ready` 版本错误码、未知 header 证据、矩阵位置与范围） | 决定 V2-P1-5 的验收物与发布说法的可信度 | **已裁决**（2026-12-02）：A/E/F/G 关闭（v1.0.0 前不考虑兼容性）；B 保持 `Internal` 并补文档与用例；C 维持 `ready` 版本可选；D 不补测试。详见下方「V2-P1-5 兼容矩阵：待裁决项」与「裁决记录」 |
-| Q9 | 池化路由表的 token 生命周期：未知 token 是否会写入内部 map、客户端自选 streamID 撞键、handler 不返回、procedure 缓存无上限 | 决定四张表的基数上界与「永不释放」的边界；影响 1.0 的安全说法 | **已裁决**（2026-12-04）：撞键拒绝（ADR-031）；僵尸只观测并记录残留（ADR-032）；procedure 缓存上限 4096（ADR-033）。计划与验收见 `pool-registry-audit.md`（V2-P17） |
+| Q9 | 池化路由表的 token 生命周期：未知 token 是否会写入内部 map、客户端自选 streamID 撞键、handler 不返回、procedure 缓存无上限、一元无 deadline | 决定四张表的基数上界与「永不释放」的边界；影响 1.0 的安全说法 | **已裁决**（2026-12-04）：撞键拒绝（ADR-031）；僵尸只观测并记录残留（ADR-032）；procedure 缓存上限 4096（ADR-033）；一元 deadline 严格模式为 opt-in（ADR-035）。计划与验收见 `pool-registry-audit.md`（V2-P17） |
 
 ### v0.2 范围裁决（2026-12-01）
 
