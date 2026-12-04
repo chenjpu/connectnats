@@ -17,10 +17,10 @@
 | `max_subscriptions` | 不限 | 至少覆盖 `2S+1`（`S` 为每个实例挂载的服务数；启用 `$SRV` 为 `2S+2`） |
 | deadline | — | 一元调用必须带 deadline；流式依赖 keepalive（默认 30s/90s） |
 | handler 契约 | — | handler 必须尊重 ctx 并最终返回；不返回会永久占用 1 个并发名额，库无法回收 |
-| keepalive 对称 | 30s / 90s | 两侧同时开启；`timeout ≥ 2×interval`（1.0 前收紧校验，ADR-034）；进程挂起超过 timeout 会断流 |
+| keepalive 对称 | 30s / 90s | 两侧同时开启；构造时校验 `timeout ≥ 2×interval`（ADR-034）；进程挂起超过 timeout 会断流 |
 | 并发预算 | 1024 | `WithMaxConcurrentCalls` 由一元与帧式共用，按最慢调用估，不要按 QPS 估 |
 | procedure 来源 | — | 不得把不可信输入直接当 procedure 名；1.0 前加上限 4096（ADR-033） |
-| 指标回调 | — | 不得 panic：服务端 panic 会终止进程；客户端 panic 当前会残留条目（修复中） |
+| 指标回调 | — | 不得 panic：服务端 panic 会终止进程；客户端构造期 panic 会先清理再原样抛出 |
 | 重试 | 不自动重试 | 有副作用的调用必须带业务幂等键；`StreamID` 不能当幂等键 |
 | 退出 | — | 先 `Service.Shutdown(ctx)`，再关闭自己持有的 `*nats.Conn` |
 | 日志 | 关闭 | 开启 `WithLogger` 后确认不输出凭据；不要在生产开 nats.go 的协议级 trace |
@@ -141,7 +141,7 @@
   - 重连完成后，新的一元调用与流式调用正常。
   - 指标 `ReconnectFailure` 只在「终止码为 `Unavailable` 且流释放时连接仍在重连」时为真，用于区分重连失败与普通业务不可用。
 - **keepalive 必须双侧对称**：`WithKeepalive(0, 0)` 关闭保活后，静默死亡的 peer 只能靠调用 ctx 或 NATS 连接关闭发现；若只有一侧关闭，静默期间另一侧会在 `timeout`（默认 90 s）后把**健康流**判死。协议没有保活能力位，运行期无法检测这种不对称，只能靠部署约定。
-- **`timeout` 至少是 `interval` 的 2 倍**：当前校验只要求 `timeout > interval`，1.0 前收紧为 `≥ 2×`（ADR-034）。默认 30/90 已有 3 倍余量；进程/VM 挂起超过 timeout 的流恢复后需要重建，服务端按设计不发 end。
+- **`timeout` 至少是 `interval` 的 2 倍**：构造时校验 `timeout ≥ 2×interval`（ADR-034），`WithKeepalive(30s, 31s)` 直接返回错误。默认 30/90 已有 3 倍余量；进程/VM 挂起超过 timeout 的流恢复后需要重建，服务端按设计不发 end。
 - `WithKeepalive(0, 0)` 只适合有外部 liveness 保障的环境；一般不要在生产关闭。
 
 ## 8. deadline 与幂等

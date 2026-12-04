@@ -608,7 +608,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 **决策**：`registerUnary` 改用 `LoadOrStore`，命中已存在的键时返回 false，`dispatchUnary` 以 `InvalidArgument` 拒绝该请求；`protocol.md` §13.3 补一句「同一 streamID 的并发一元调用，后者被拒绝」。不改帧式路径，不改 `_cancel` 的扇出语义。
 
-**证据**（实现前为走读结论，落地时补用例）：两条连接声明同一 streamID；断言第二条 `InvalidArgument`、第一条仍可被取消、`cancelRoutes` 仍为 1 条；变异「去掉 `LoadOrStore`」必须让用例变红。计划见 `pool-registry-audit.md` §5-F。
+**证据**：`TestUnaryStreamIDCollisionIsRejected`（`unary_collision_test.go`）固定两条连接同 ID 的行为：第二条 `InvalidArgument`、第一条取消仍可达、`cancelRoutes` 仍为 1 条；`trustlab` 变异「去掉 `LoadOrStore`」被杀死。证据 C11。计划见 `pool-registry-audit.md` §5-F。
 
 **后果**：正常客户端用 nuid，不受影响；同一 ID 的并发调用从「静默串线」变成「显式失败」。这是 1.0 冻结前可做的契约收紧；1.0 之后同性质改动只能进 v2.x。
 
@@ -622,7 +622,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 **决策**：不改释放时机。`Shutdown` 超时路径记录残留条目数（`len(streams)`、`unaryLive`、`cancelRoutes` 计数的量级），`stream-lifecycle.md` §4 与 `production-deployment.md` 列明该边界；用例用「忽略 ctx 且阻塞」的 handler 断言 `Shutdown` 返回 ctx 错误时残留为 1，放开 handler 后归零。指标仍在 handler 返回时发 `StreamEnded`，不为僵尸发明新事件。
 
-**证据**（实现前为走读结论）：计划 `pool-registry-audit.md` §5-D。
+**证据**：`server.go` 的 `logShutdownResidue` 在超时分支返回前记录 `streams`、`unary_calls`、`cancel_routes`；`TestShutdownTimeoutLogsResidualCalls` 让一元与帧式 handler 忽略 ctx，断言 `DeadlineExceeded`、三个计数为 1、释放后归零；变异「删掉记录调用」被杀死。证据 C9。计划 `pool-registry-audit.md` §5-D。
 
 **后果**：边界从隐含变显式；部署方需要按 `maxConcurrent` 规划 handler 对 ctx 的遵从性。协议与默认值不变。
 
@@ -650,7 +650,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 **决策**：把校验收紧为 `timeout ≥ 2×interval`；默认值（30/90）不变；`WithKeepalive(0, 0)` 仍然合法。错误信息写清「timeout must be at least twice the interval」。用例：30/31 拒绝、30/60 通过、0/0 通过；现有测试使用的 50/250、50/500 不受影响。
 
-**证据**（实现前为走读结论）：`connectnats.go:169-176` 的校验与 `keepalive.go:250-291` 的过期判断；计划 `pool-registry-audit.md` §4.6 与 §5-E2。
+**证据**：`connectnats.go` 的 `validate` 现在要求 `timeout ≥ 2×interval`；`keepalive.go` 的 `step` 仍按 `seen + timeout` 判死。用例：`TestKeepaliveValidatesOptions`（30/31 拒绝、30/60 与 0/0 通过）、`TestKeepaliveIdleStreamSurvivesManyIntervals`（空闲 20 个 interval 存活）、`TestKeepaliveOneSidedDisableKillsTheEnabledSide`（单侧关闭时开启侧按 timeout 判死）；`trustlab` 变异「去掉过期判断」与「放回 `timeout > interval`」均被杀死。证据 C10。计划 `pool-registry-audit.md` §4.6 与 §5-E。
 
 **后果**：拒绝一类病态配置，不改变默认可观测行为；属于 1.0 冻结前可做的校验收紧，1.0 之后同性质改动只能进 v2.x。**仍然无法**在运行期检测单侧关闭 keepalive（协议没有保活能力位），那部分只能靠部署文档。
 

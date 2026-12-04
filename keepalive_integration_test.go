@@ -39,6 +39,7 @@ func TestKeepaliveValidatesOptions(t *testing.T) {
 		{name: "timeout only", timeout: 10 * time.Millisecond},
 		{name: "negative interval", interval: -1, timeout: 10 * time.Millisecond},
 		{name: "timeout below interval", interval: 100 * time.Millisecond, timeout: 50 * time.Millisecond},
+		{name: "timeout below twice the interval", interval: 30 * time.Second, timeout: 31 * time.Second},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
@@ -49,6 +50,9 @@ func TestKeepaliveValidatesOptions(t *testing.T) {
 	}
 	if _, err := newOptions([]Option{WithKeepalive(0, 0)}); err != nil {
 		t.Fatalf("WithKeepalive(0, 0) should be valid: %v", err)
+	}
+	if _, err := newOptions([]Option{WithKeepalive(30*time.Second, 60*time.Second)}); err != nil {
+		t.Fatalf("WithKeepalive(30s, 60s) should be valid: %v", err)
 	}
 }
 
@@ -196,5 +200,128 @@ func TestServerKeepaliveExpiresSilentClient(t *testing.T) {
 		if frame.kind == frameEnd {
 			t.Fatal("server published an end frame for a peer it declared dead")
 		}
+	}
+}
+
+// TestKeepaliveOneSidedDisableKillsTheEnabledSide pins the deployment rule that
+// keepalive must be enabled on both peers. The server disables it and stays
+// idle; the client keeps the default behaviour. Because the disabled server
+// never pings, the client's last-seen time stops advancing and the client
+// declares a healthy stream dead. This is not a bug the library can detect at
+// runtime: there is no keepalive capability bit in the handshake.
+func TestKeepaliveOneSidedDisableKillsTheEnabledSide(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	const interval = 50 * time.Millisecond
+	const timeout = 250 * time.Millisecond
+
+	handlerRelease := make(chan struct{})
+	t.Cleanup(func() { close(handlerRelease) })
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: serverStreamSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			// Stay idle: the server sends nothing, not even a ping.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-handlerRelease:
+				return nil
+			}
+		},
+	})
+	service, err := Mount(conn, server, WithKeepalive(0, 0))
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	transport, err := NewTransport(conn, WithKeepalive(interval, timeout))
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+	client := connect.NewClient(transport)
+
+	// The deadline is far beyond the keepalive timeout, so it only fires when
+	// the expiry path is broken; then the code is DeadlineExceeded and the
+	// assertion below still fails fast instead of hanging the gate.
+	ctx, cancel := context.WithTimeout(context.Background(), 8*timeout)
+	defer cancel()
+	stream, err := client.CallServerStream(
+		ctx,
+		serverStreamSpec(),
+		&wrapperspb.StringValue{Value: "silent server"},
+	)
+	if err != nil {
+		t.Fatalf("CallServerStream: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+
+	start := time.Now()
+	var msg wrapperspb.StringValue
+	err = stream.Receive(&msg)
+	elapsed := time.Since(start)
+	natstest.RequireCode(t, err, connect.CodeUnavailable)
+	if elapsed < timeout/2 || elapsed > 5*timeout {
+		t.Fatalf("Receive failed after %v, want roughly the keepalive timeout %v", elapsed, timeout)
+	}
+}
+
+// TestKeepaliveIdleStreamSurvivesManyIntervals is the other half of the
+// false-positive boundary: a stream with no data for twenty ping intervals is
+// not silent, because ping frames refresh the peer's last-seen time. Only a
+// peer that stops sending every frame at all is declared dead.
+func TestKeepaliveIdleStreamSurvivesManyIntervals(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	const interval = 50 * time.Millisecond
+	idle := 20 * interval // four times the timeout: only pings can bridge it
+
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: serverStreamSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			time.Sleep(idle)
+			return stream.Send(&wrapperspb.StringValue{Value: "alive"})
+		},
+	})
+	service, err := Mount(conn, server, WithKeepalive(interval, 5*interval))
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	transport, err := NewTransport(conn, WithKeepalive(interval, 5*interval))
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+
+	client := connect.NewClient(transport)
+	stream, err := client.CallServerStream(
+		context.Background(),
+		serverStreamSpec(),
+		&wrapperspb.StringValue{Value: "idle"},
+	)
+	if err != nil {
+		t.Fatalf("CallServerStream: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+
+	var msg wrapperspb.StringValue
+	if err := stream.Receive(&msg); err != nil {
+		t.Fatalf("idle stream was declared dead: %v", err)
+	}
+	if msg.Value != "alive" {
+		t.Fatalf("response = %q, want %q", msg.Value, "alive")
 	}
 }

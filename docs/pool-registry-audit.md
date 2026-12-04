@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 已裁决（2026-12-04，ADR-031–035）；批次 1（A/B/C）与批次 2（F/I/D）完成，证据见 C7/C8/C9/C11/C12 |
+| 状态 | 已裁决（2026-12-04，ADR-031–035）；批次 1（A/B/C）、批次 2（F/I/D）与批次 3 的 E 完成，证据见 C7/C8/C9/C10/C11/C12 |
 | 基线 | `connectnats-go` `3ce6b0a`（本文所有行号都以此为准） |
 | 目标版本 | A–F、I、J 在 `v1.0.0` 冻结前完成；G/H/K 可延后（K 不做则一元只能靠部署文档约束） |
 | 关联 | [design.md](design.md) §12、[protocol.md](protocol.md) §13.3、[stream-lifecycle.md](stream-lifecycle.md)、[production-deployment.md](production-deployment.md) |
@@ -14,7 +14,7 @@
 1. **网络输入不写入任何内部 map。** 四条写入路径都只由本地代码触发，且都在拿到并发名额之后；入站报文只有 `Load`，未命中即丢弃（`server.go:334`、`transport.go:270`、`unary_server.go:716`）。
 2. **条目数量上界是 `WithMaxConcurrentCalls`（默认 1024），与 token 差异无关。** 攻击者用任意多个不同 token 打进来，结果仍是 1024 个被接受，其余在注册前 `ResourceExhausted`。
 3. **释放条件比想象中窄：帧式与一元、客户端与服务端，最终都收敛到「调用 goroutine / handler 返回」。** 取消、deadline、keepalive 过期、连接关闭、`Shutdown` 都只负责**通知**，不负责**删除条目**。因此「handler 不返回」是唯一一类会真正永久占用条目的情形。
-4. **已发现三条可在异常路径上留条目的具体缺口**（§4.1）：客户端指标回调 panic（`transport.go:228`、`unary_client.go:138`）、忽略 ctx 的 handler、以及一元客户端没有 keepalive。前两条与「恶意 token」无关，但都属于同一张表的兜底问题。
+4. **已确认三类异常路径会留条目**（§4.1）：客户端指标回调 panic（`transport.go:228`、`unary_client.go:138`）、忽略 ctx 的 handler、以及一元客户端没有 keepalive。客户端指标回调 panic 已在批次 2 修复（证据 C12）；handler 不返回与一元无 keepalive 仍属契约/选型问题。
 
 ## 1. 范围
 
@@ -141,7 +141,7 @@
 |---|---|---|
 | 业务长时间静默 | 否 | 被 ping 填满 |
 | 单侧 `WithKeepalive(0, 0)` | 是 | 关闭侧不发 ping，静默时开启侧按 90 s 判死。运行期**无法**检测：`ready` 与帧头都没有保活能力位，只能靠部署约定 |
-| `timeout` 只比 `interval` 大一点（如 30/31 s） | 是（配置） | 校验只要求 `timeout > interval`（`connectnats.go:173-175`），一次调度抖动就够判死 |
+| `timeout` 只比 `interval` 大一点（如 30/31 s） | 是（配置） | 校验现要求 `timeout ≥ 2×interval`（ADR-034），30/31 在构造时被拒绝 |
 | 进程 / VM 挂起 > 90 s（笔记本睡眠、调试暂停） | 是（物理） | 双方各自按 `seen` 过期；恢复后流已死，需要重建。服务端按设计不发 end |
 | 对端 keepalive goroutine 长时间得不到调度 | 是（极端） | 3× 余量通常够；`GOMAXPROCS=1` 加持续满载才有风险 |
 
@@ -150,8 +150,8 @@
 判断依据：NATS 跑在 TCP 上，帧的丢失基本等价于连接已坏（池内丢弃会走 `DataLoss`，不靠 keepalive）；30/90 的 3× 余量足够覆盖调度抖动，比 HTTP/2/gRPC 常见的分钟到小时级更激进，换来更快的死连接回收。真正的改进不是改数字，而是约束配置：
 
 - **E1 文档**：`WithKeepalive` 注释与 `production-deployment.md` 写明「必须双侧同时开启；进程挂起超过 timeout 会断流，恢复后重建」。
-- **E2 校验**：把 `timeout > interval` 收紧为 `timeout ≥ 2×interval`（默认 3× 不变）；用例：30/31 被拒、30/60 通过。已裁决（ADR-034）。
-- **E3 用例**：短配置（50/250 ms）下断言「空闲 20 个 interval 不被杀」与「单侧关闭后对端按 timeout 判死」，把误伤面钉成事实而不是口头结论。
+- **E2 校验**：把 `timeout > interval` 收紧为 `timeout ≥ 2×interval`（默认 3× 不变）；用例：30/31 被拒、30/60 通过。已实现（`connectnats.go` 的 `validate`；`TestKeepaliveValidatesOptions`）。
+- **E3 用例**：短配置（50/250 ms）下断言「空闲 20 个 interval 不被杀」与「单侧关闭后对端按 timeout 判死」，把误伤面钉成事实而不是口头结论。已实现（`TestKeepaliveIdleStreamSurvivesManyIntervals`、`TestKeepaliveOneSidedDisableKillsTheEnabledSide`；证据 C10）。
 - **E4 不改**：不引入「发布错误即宽限」逻辑；错误路径已由连接状态覆盖。
 
 ### 4.7 三类永久占用有没有解决方案
@@ -160,8 +160,8 @@
 
 | # | 泄漏 | 库内能否解决 | 方案与状态 |
 |---|---|---|---|
-| 1 | handler 不返回 | **否** | 只能限定上界 + 观测 + 部署契约；无根治方案 |
-| 2 | 指标回调 panic（`attach` 之后、`arm` 之前） | **是** | `attach` 成功后加 defer 兜底；任务 I，批次 2 |
+| 1 | handler 不返回 | **否** | 只能限定上界 + 观测 + 部署契约；无根治方案（`Shutdown` 超时记录残留，证据 C9） |
+| 2 | 指标回调 panic（`attach` 之后、`arm` 之前） | **是** | 已完成：`attach` 成功后 defer 兜底，清理后原样 re-panic（任务 I，批次 2，证据 C12） |
 | 3 | 一元客户端无 keepalive | **是（需选型）** | opt-in deadline 校验（推荐）或改协议；任务 J/K，B 方案留到 v2 |
 
 三条都发生在**合法调用路径**上，不是入口校验能拦住的：未知 token 已被 §4.2 排除。所以防护点只能是配额、观测和调用契约。
@@ -246,6 +246,8 @@ Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己
 3. **G procedure 缓存：上限 4096。** 达到上限后不再写缓存，退化为每次拼接。见 ADR-033。
 
 **E2 已裁决（ADR-034）**：把 keepalive 校验从 `timeout > interval` 收紧为 `timeout ≥ 2×interval`。默认 30/90 不变；收紧只会拒绝「一次抖动就判死」的配置。§4.6 给出误伤面与理由。
+
+**E 实现（2026-12-04）**：`connectnats.go` 的 `validate` 以 `timeout/2 < interval` 判定并返回「timeout must be at least twice the interval」；`WithKeepalive` 注释同步写明 2× 下限。用例新增两条：`TestKeepaliveIdleStreamSurvivesManyIntervals`（50/250 ms，静默 20 个 interval 只靠 ping 存活）与 `TestKeepaliveOneSidedDisableKillsTheEnabledSide`（服务端 `WithKeepalive(0,0)`、客户端 50/250 ms，客户端按 timeout 判死健康流）。`TestKeepaliveValidatesOptions` 增加 30/31 拒绝与 30/60 通过。变异「去掉过期判断」「放回 `timeout > interval`」均被杀死。证据 C10。
 
 4. **K：提供 opt-in 的一元 deadline 严格模式。** `WithUnaryDeadlineRequired()` 在客户端入口拒绝没有 deadline 的调用，返回 `InvalidArgument`；默认关闭，不改协议、不改现有行为。见 ADR-035。
 

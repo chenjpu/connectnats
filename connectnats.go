@@ -170,8 +170,8 @@ func (o *options) validate() error {
 		if o.keepaliveInterval <= 0 || o.keepaliveTimeout <= 0 {
 			return errors.New("connectnats: keepalive interval and timeout must be positive, or both zero to disable")
 		}
-		if o.keepaliveTimeout <= o.keepaliveInterval {
-			return errors.New("connectnats: keepalive timeout must exceed the interval")
+		if o.keepaliveTimeout/2 < o.keepaliveInterval {
+			return errors.New("connectnats: keepalive timeout must be at least twice the interval")
 		}
 	}
 	if o.maxConcurrent < 0 {
@@ -383,10 +383,12 @@ func WithReadBuffer(size int) Option {
 // WithKeepalive sets how often an idle stream sends a ping and how long it
 // waits before declaring the peer dead. Default 30s/90s.
 //
-// WithKeepalive(0, 0) disables keepalive; a peer that dies silently is then
-// detected only by the call's context or by the NATS connection closing. The
-// keepalive state is shared per Transport and per Service: one heap and at
-// most one goroutine cover every stream.
+// The timeout must be at least twice the interval, so one delayed ping cannot
+// mark a healthy peer dead; the default has a 3x margin. WithKeepalive(0, 0)
+// disables keepalive; a peer that dies silently is then detected only by the
+// call's context or by the NATS connection closing. The keepalive state is
+// shared per Transport and per Service: one heap and at most one goroutine
+// cover every stream.
 func WithKeepalive(interval, timeout time.Duration) Option {
 	return optionFunc(func(settings *options) {
 		settings.keepaliveInterval = interval
