@@ -436,9 +436,27 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		case <-s.drained:
 			return nil
 		default:
+			s.logShutdownResidue()
 			return ctx.Err()
 		}
 	}
+}
+
+// logShutdownResidue reports the calls Shutdown is still waiting on when its
+// context expires. The first two counts are read under mu; cancelRoutes has no
+// length and is ranged separately, so a call that releases while the timeout
+// fires may appear in one count and not the next. The record explains the
+// residue; it is not an audit trail.
+func (s *Service) logShutdownResidue() {
+	s.mu.Lock()
+	streams, unaryCalls := len(s.streams), s.unaryLive
+	s.mu.Unlock()
+	cancelRoutes := 0
+	s.cancelRoutes.Range(func(_, _ any) bool {
+		cancelRoutes++
+		return true
+	})
+	s.opts.logShutdownResidue(streams, unaryCalls, cancelRoutes)
 }
 
 // closeDrainedLocked closes drained once Shutdown has started and no calls

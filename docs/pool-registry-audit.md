@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 已裁决（2026-12-04，ADR-031–035）；批次 1（A/B/C）与批次 2 的 F/I 完成，证据见 C7/C8/C11/C12 |
+| 状态 | 已裁决（2026-12-04，ADR-031–035）；批次 1（A/B/C）与批次 2（F/I/D）完成，证据见 C7/C8/C9/C11/C12 |
 | 基线 | `connectnats-go` `3ce6b0a`（本文所有行号都以此为准） |
 | 目标版本 | A–F、I、J 在 `v1.0.0` 冻结前完成；G/H/K 可延后（K 不做则一元只能靠部署文档约束） |
 | 关联 | [design.md](design.md) §12、[protocol.md](protocol.md) §13.3、[stream-lifecycle.md](stream-lifecycle.md)、[production-deployment.md](production-deployment.md) |
@@ -241,6 +241,8 @@ Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己
 
 1. **F 撞键策略：拒绝重复的活跃 streamID。** `registerUnary` 用 `LoadOrStore`，命中返回 `InvalidArgument`，并在 `protocol.md` §13.3 补一句。见 ADR-031。
 2. **D 僵尸策略：只观测 + 文档。** 不改释放时机；`Shutdown(ctx)` 超时记录残留条目数，测试把「残留可解释」钉成断言。见 ADR-032。
+
+**实现（2026-12-04）**：超时分支在返回 `ctx.Err()` 前记录一条 `msgShutdownResidue`（`level=ERROR`），字段为 `streams`、`unary_calls`、`cancel_routes`。三个计数按顺序读取，不是原子快照：一次并发释放可能只落在其中一两个上，日志用于解释残留，不是审计账本。测试让一元与帧式 handler 同时忽略 ctx，断言超时返回 `DeadlineExceeded`、三个计数均为 1、释放 handler 后四张表归零且再次 `Shutdown` 返回 nil。证据 C9。
 3. **G procedure 缓存：上限 4096。** 达到上限后不再写缓存，退化为每次拼接。见 ADR-033。
 
 **E2 已裁决（ADR-034）**：把 keepalive 校验从 `timeout > interval` 收紧为 `timeout ≥ 2×interval`。默认 30/90 不变；收紧只会拒绝「一次抖动就判死」的配置。§4.6 给出误伤面与理由。

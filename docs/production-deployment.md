@@ -169,7 +169,7 @@
 
 ## 10. 日志与敏感信息
 
-- `WithLogger` 默认关闭。开启后记录协议违规与 handler panic：协议记录含 `stream`、`procedure`、`subject`（open subject）、`code`、`error`；panic 记录含 panic 值与堆栈。
+- `WithLogger` 默认关闭。开启后记录协议违规、handler panic 与 `Shutdown` 超时残留：协议记录含 `stream`、`procedure`、`subject`（open subject）、`code`、`error`；panic 记录含 panic 值与堆栈；超时记录（`msgShutdownResidue`）含 `streams`、`unary_calls`、`cancel_routes` 三个计数，是超时瞬间的近似快照，可能跨越一次并发释放。
 - 预期结果（取消、deadline、对端断开）不记录，避免正常流量刷日志。
 - `ClientInfo.ServerURL` 使用 `ConnectedUrlRedacted()`，密码已脱敏；`PeerAddr` 留空是有意为之，NATS 不暴露发布者地址。
 - 库不会记录连接凭据、JWT、NKey seed，也不会把 inbox 内的实例 token 当作身份。但**不要**把凭据、完整 creds 文件内容或带密码的连接 URI 打进自己的日志。

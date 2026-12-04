@@ -47,7 +47,8 @@
 // and the response trailer in a single frame.
 //
 // Logging is opt-in: the transport is silent unless WithLogger supplies a
-// logger, and then it records only protocol violations and handler panics.
+// logger, and then it records protocol violations, handler panics, and the
+// residual calls of a shutdown that timed out.
 //
 // Discovery for NATS micro tooling is also opt-in: WithMicroDiscovery publishes
 // every mounted service on $SRV.PING, $SRV.INFO, and $SRV.STATS with the

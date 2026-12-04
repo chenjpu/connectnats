@@ -228,8 +228,8 @@ M0–M8 已落地，1.0.0 的发版收尾项见 [docs/development-plan.md](docs/
 | **keepalive 的 `timeout` 不要贴近 `interval`** | 一次调度抖动就足以判死健康流；当前校验只要求 `timeout > interval`，1.0 前收紧为 `timeout ≥ 2×interval`（ADR-034） | 数字合法不等于余量合理；库无法知道部署侧的调度抖动有多大 |
 | **procedure 名不得直接来自不可信输入** | `Transport.subjects` 按名字缓存；ADR-033 定于 1.0 前加上限 4096，超过后不再缓存、退化为每次拼接 | 缓存键由本地调用方提供，库无法区分「业务方法名」与「外部路径」 |
 | **`WithMaxConcurrentCalls` 由一元与帧式共用** | 慢的一元调用会挤占流式的名额，反之亦然；两类调用不会各自独立超卖 | 一个信号量覆盖两类调用，拆开会让总 goroutine/内存上界翻倍 |
-| **`Shutdown(ctx)` 到期会带着残留条目返回** | 返回值是 ctx 错误，不返回的 handler 仍占名额；1.0 前把残留数记入日志，进程退出前不会自动清理 | 与 handler 契约同源：库不能杀 goroutine，只能观测（ADR-032） |
-| **指标回调不得 panic** | 服务端：NATS 回调 goroutine 没有 recover，panic 直接终止进程。客户端：当前预览版在 `attach` 之后 panic 会残留条目，`Close()` 可能阻塞；修复中（任务 I） | 用户 hook 的错误不被库吞掉；服务端选择 fail-fast，客户端将改为清理后原样 re-panic |
+| **`Shutdown(ctx)` 到期会带着残留条目返回** | 返回值是 ctx 错误，不返回的 handler 仍占名额；到期时把残留的流、一元调用与取消路由数记成一条 error 日志，进程退出前不会自动清理 | 与 handler 契约同源：库不能杀 goroutine，只能观测（ADR-032） |
+| **指标回调不得 panic** | 服务端：NATS 回调 goroutine 没有 recover，panic 直接终止进程。客户端：`attach` 之后 `StreamStarted` panic 会先释放路由与名额并补 `StreamEnded`，再把 panic 原样抛给调用方，`Close()` 不会因此阻塞 | 用户 hook 的错误不被库吞掉；服务端选择 fail-fast，客户端选择清理后 re-panic |
 
 90 s 是**帧静默**的上界，不是调用总时长：只要两侧保活开启，业务长时间不发数据也不会被误杀（[docs/pool-registry-audit.md](docs/pool-registry-audit.md) §4.6）。一元没有保活，所以第 1 条没有等价兜底。
 

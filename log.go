@@ -19,11 +19,12 @@ import "connectrpc.com/connect/v2"
 // Log record messages. They are constants so tests and log-based alerts can
 // match them without parsing the attributes.
 const (
-	msgProtocolError = "connectnats: protocol error"
-	msgHandlerPanic  = "connectnats: panic in handler"
-	msgDroppedEnd    = "connectnats: dropping end frame for an invalid reply inbox"
-	msgDroppedStatus = "connectnats: dropping status for an invalid reply inbox"
-	msgMicroError    = "connectnats: dropping micro discovery response"
+	msgProtocolError   = "connectnats: protocol error"
+	msgHandlerPanic    = "connectnats: panic in handler"
+	msgDroppedEnd      = "connectnats: dropping end frame for an invalid reply inbox"
+	msgDroppedStatus   = "connectnats: dropping status for an invalid reply inbox"
+	msgMicroError      = "connectnats: dropping micro discovery response"
+	msgShutdownResidue = "connectnats: shutdown timed out with calls still running"
 )
 
 // logProtocolError records a frame-level protocol violation. The record always
@@ -68,6 +69,23 @@ func (o *options) logMicroError(subject string, err error) {
 		return
 	}
 	o.logger.Warn(msgMicroError, "subject", subject, "error", err.Error())
+}
+
+// logShutdownResidue records what Shutdown could not drain before its context
+// expired: frame streams, single-message unary calls, and cancel routes. A
+// residual call means its handler ignored the canceled context or has not
+// returned yet; the count is the only explanation the library can offer,
+// because it cannot stop the goroutine itself.
+func (o *options) logShutdownResidue(streams, unaryCalls, cancelRoutes int) {
+	if o == nil || o.logger == nil {
+		return
+	}
+	o.logger.Error(
+		msgShutdownResidue,
+		"streams", streams,
+		"unary_calls", unaryCalls,
+		"cancel_routes", cancelRoutes,
+	)
 }
 
 // isProtocolFailure reports whether a local abort code indicates a broken peer

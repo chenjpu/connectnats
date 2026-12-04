@@ -402,15 +402,17 @@ func WithMaxConcurrentCalls(limit int) Option {
 	return optionFunc(func(settings *options) { settings.maxConcurrent = limit })
 }
 
-// WithLogger sets the logger used for protocol violations and handler panics.
-// A nil logger, the default, disables logging: the transport is silent on the
-// happy path and does not log expected outcomes such as cancellation, an
-// expired deadline, or a peer that closed its connection.
+// WithLogger sets the logger used for protocol violations, handler panics, and
+// a shutdown that could not drain its calls. A nil logger, the default, disables
+// logging: the transport is silent on the happy path and does not log expected
+// outcomes such as cancellation, an expired deadline, or a peer that closed its
+// connection.
 //
 // Protocol records carry stream (Connect-Stream), procedure, subject (the open
 // subject), code, and error. Panic records carry the panic value and stack
-// instead of code. The logger must be safe for concurrent use, as the standard
-// library's loggers are.
+// instead of code. A shutdown record carries the residual stream, unary-call,
+// and cancel-route counts. The logger must be safe for concurrent use, as the
+// standard library's loggers are.
 func WithLogger(logger *slog.Logger) Option {
 	return optionFunc(func(settings *options) { settings.logger = logger })
 }
