@@ -25,6 +25,18 @@
 | 退出 | — | 先 `Service.Shutdown(ctx)`，再关闭自己持有的 `*nats.Conn` |
 | 日志 | 关闭 | 开启 `WithLogger` 后确认不输出凭据；不要在生产开 nats.go 的协议级 trace |
 
+### 1.1 五类硬规则的验收动作
+
+上表里五项「配错不会报错、只会挂起或占满」的规则，逐条对应一个上线前动作：
+
+| 硬规则 | 违反后的症状 | 上线前怎么验 |
+|---|---|---|
+| 一元必须带 deadline | 响应丢失时 `Receive` 永久阻塞，服务端 handler 一直占名额 | 静态检查所有一元调用点都从 `context.WithTimeout` 派生；需要硬约束时开 `WithUnaryDeadlineRequired()`，并用一条无 deadline 的调用确认返回 `InvalidArgument` |
+| keepalive 必须双侧对称 | 单侧 `WithKeepalive(0, 0)` 时，静默健康流在 timeout 后被杀 | 两侧配置由同一份部署模板生成；`WithKeepalive(30s, 31s)` 应被构造拒绝（校验 `timeout ≥ 2×interval`） |
+| procedure 不得来自不可信输入 | 缓存被外部路径刷到上限（4096）后不再缓存，调用退化为每次拼接 | 调用点只接受生成的常量 procedure；不要把 HTTP 路径、消息字段直接传入 |
+| handler 必须尊重 ctx 并返回 | 每个不返回的 handler 永久占 1 个并发名额，累计到上限后整服务拒绝新调用 | 代码评审确认 handler 监听 `ctx.Done()`；`Shutdown(ctx)` 超时日志里的残留计数应在预算内为 0 |
+| 指标回调不得 panic | 服务端 panic 终止进程；客户端构造期 panic 会先清理再原样抛出 | 回调内不做可能 panic 的断言/空指针解引用；构造期用一条测试调用覆盖 panic 路径 |
+
 ## 2. 账号与 ACL
 
 ### 2.1 宽松矩阵（先照抄，再考虑收窄）
