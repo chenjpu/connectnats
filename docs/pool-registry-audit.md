@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 已裁决（2026-12-04，ADR-031–035）；批次 1（A/B/C）完成，B/C 证据见 C7/C8 |
+| 状态 | 已裁决（2026-12-04，ADR-031–035）；批次 1（A/B/C）与批次 2 的 F/I 完成，证据见 C7/C8/C11/C12 |
 | 基线 | `connectnats-go` `3ce6b0a`（本文所有行号都以此为准） |
 | 目标版本 | A–F、I、J 在 `v1.0.0` 冻结前完成；G/H/K 可延后（K 不做则一元只能靠部署文档约束） |
 | 关联 | [design.md](design.md) §12、[protocol.md](protocol.md) §13.3、[stream-lifecycle.md](stream-lifecycle.md)、[production-deployment.md](production-deployment.md) |
-| 证据链 | `trustlab/specs/connectnats-go.json` 新增 C7–C11（见 §6） |
+| 证据链 | `trustlab/specs/connectnats-go.json` 新增 C7–C12（见 §6） |
 | 性质 | 安全与健壮性审计；不改变默认值，除非 §8 裁决为「改」 |
 
 ## 0. 结论摘要
@@ -180,7 +180,9 @@ Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己
 
 现状是 `attach`（`transport.go:223` / `unary_client.go:133`）→ `streamStarted`（`:228` / `:138`）→ `arm`（`:235`）；用户 hook 在 `arm` 里 panic 时构造函数没有 defer，`detach` 不执行，条目和名额都留下，且 `Close()` 卡在 `drained` 上。
 
-修法：`attach` 成功后立即 `defer` 一个兜底，panic 时先 `detach` / 走 cleanup（删路由、还名额），再**原样 re-panic**，不吞用户的 bug；同时让 `Close` 在残留条目存在时仍能返回。代价是两处构造函数各几行，正常路径不受影响。验收：hook panic 一次、调用方 recover 后，`Close()` 返回且四张表归零。范围：任务 I，批次 2。
+修法：`attach` 成功后立即 `defer` 一个兜底，panic 时先 `detach` / 走 cleanup（删路由、还名额），再**原样 re-panic**，不吞用户的 bug。`Close` 本身不需要改：残留被消除后 `drained` 自然关闭；保留「真实调用还没结束时 `Close` 会等」的原有语义。代价是两处构造函数各几行，正常路径不受影响。验收：hook panic 一次、调用方 recover 后，`Close()` 返回且四张表归零。范围：任务 I，批次 2。
+
+**实现（2026-12-04）**：`newUnaryCall` 与 `newClientStream` 在 `attach` 成功后设置 `constructed = false` 并在 defer 中调用各自的 `cleanup()`；流式路径先 `arm()`，否则 `cleanup()` 只会记下待释放。`StreamStarted` 抛出的 panic 不被 recover，调用方看到的仍是原始 panic；`StreamEnded` 在展开过程中照常报告一次，保持「每个 Started 一个 Ended」的配对。证据 C12。
 
 **3. 一元无 keepalive：有两条路，默认行为不动。**
 
@@ -217,6 +219,7 @@ Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己
 | C9 | 正常与异常终止后注册表归零；`Shutdown` 超时后的残留数可解释 | D、I |
 | C10 | keepalive 关闭与不对称配置的后果被测试固定，不是隐含行为 | E |
 | C11 | 同一活跃 streamID 的第二个一元调用被拒绝，不覆盖已有取消路由 | F |
+| C12 | 客户端构造函数在 `attach` 之后、返回之前的 `StreamStarted` panic 不留下路由与名额，`Close` 仍能返回 | I |
 
 约束：
 

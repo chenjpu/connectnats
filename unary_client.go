@@ -135,8 +135,21 @@ func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryC
 		t.abandon()
 		return nil, err
 	}
+	// The route and the concurrency slot are live from here on, but the call is
+	// not yet reachable by the caller. A Metrics callback runs on this goroutine
+	// and may panic; without this guard that would leave the route and the slot
+	// behind, and Close would wait on drained forever. Release them and let the
+	// panic continue: a panic in user code is the caller's bug to see, not
+	// something to swallow.
+	constructed := false
+	defer func() {
+		if !constructed {
+			call.cleanup()
+		}
+	}()
 	t.opts.streamStarted(call.metricsInfo())
 	go call.watchContext()
+	constructed = true
 	return call, nil
 }
 

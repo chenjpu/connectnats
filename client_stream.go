@@ -225,6 +225,18 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		t.abandon()
 		return nil, err
 	}
+	// The route and the concurrency slot are live from here on, but the stream
+	// is not yet armed for the caller. A Metrics callback runs on this goroutine
+	// and may panic; without this guard that would leave the route and the slot
+	// behind, and Close would wait on drained forever. Arm before cleaning up:
+	// until arm has run, cleanup only records the request.
+	constructed := false
+	defer func() {
+		if !constructed {
+			stream.arm()
+			stream.cleanup()
+		}
+	}()
 	t.opts.streamStarted(stream.metricsInfo())
 	stream.clock.start(startedAt)
 	// Registering before open is published lets the loop notice a server that
@@ -233,6 +245,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 	go stream.watchContext()
 	go stream.readLoop()
 	stream.arm()
+	constructed = true
 	return stream, nil
 }
 

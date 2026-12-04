@@ -131,6 +131,10 @@ func (s UnaryStage) String() string {
 type Metrics struct {
 	// StreamStarted runs once a stream is accepted by a service or created by
 	// a transport. Every StreamStarted is followed by exactly one StreamEnded.
+	// On the client it runs on the constructing goroutine before the call is
+	// returned; if it panics there, the transport still releases the new call's
+	// route and concurrency slot and reports StreamEnded before re-raising, so
+	// Close does not wait on a call the caller never received.
 	StreamStarted func(StreamMetrics)
 	// StreamReady runs once when the ready handshake completes: the client
 	// accepted the server's ready frame, or the server published its own. The
