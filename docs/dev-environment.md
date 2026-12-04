@@ -72,7 +72,7 @@ wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/e/Opensource/rpc-labs/connectnats-go && e
 前提与说明：
 
 - WSL 里需要 gcc（本机 Ubuntu 的 gcc 15.2 可用）与 `CGO_ENABLED=1`。
-- `GOMODCACHE` 指向 Windows 侧模块缓存（`/mnt/d/go-tpl/pkg/mod`）可以省掉重复下载；go.mod 要求 1.27 时，WSL 会自动下载 linux/amd64 工具链到同一缓存。
+- `GOMODCACHE` 指向 Windows 侧模块缓存（`/mnt/d/go-tpl/pkg/mod`）可以省掉重复下载；go.mod 要求 1.27.4 时，WSL 会自动下载 linux/amd64 工具链到同一缓存。这个补丁号不是随手写的：更低的 1.27.x 带 GO-2026-6859（`net/http`），`govulncheck` 会判失败。
 - 测试用进程内 nats-server，不依赖 Windows 的 `nats-server.exe`，WSL 下无需额外二进制。
 - 首次带 `-race` 编译较慢；之后的增量编译走 WSL 内的构建缓存。
 

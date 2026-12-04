@@ -1,6 +1,6 @@
 module github.com/chenjpu/connectnats
 
-go 1.27
+go 1.27.4
 
 require (
 	connectrpc.com/connect/v2 v2.0.0
