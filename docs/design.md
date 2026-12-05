@@ -32,10 +32,10 @@ connect-go v2 把 handler 与传输解耦：
 
 ### 1.2 目标
 
-1. 支持一元、服务端流、客户端流、双向流；四种流型共用同一套会话与流控机制，bidi 自 v0.2 起不再标记 experimental。
-2. 与 connect 的流语义完全对齐：`io.EOF`、`CloseSend`（请求方向半关闭）、终止错误、header/trailer、一元基数校验、remote error scrub、`CallInfo` 字段。
+1. 支持一元、服务端流、客户端流、双向流；三种流式共用同一套会话与流控机制，一元是单消息（不建会话、无 credit/keepalive），bidi 自 v0.2 起不再标记 experimental。
+2. 与 connect 的流语义完全对齐：`io.EOF`、`CloseSend`（请求方向半关闭）、终止错误、header/trailer、一元基数校验（服务端保证恰好一条响应）、remote error scrub、`CallInfo` 字段。
 3. 多实例：queue group 负载均衡，单条流严格粘性。
-4. 端到端背压：credit 窗口，不依赖 NATS 的 pending 限制。
+4. 端到端背压（流式）：credit 窗口，不依赖 NATS 的 pending 限制。
 5. 可运维：deadline、取消、保活、优雅退出、错误码映射、可观测性。
 6. **不修改 connect 核心**。
 
