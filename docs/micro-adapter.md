@@ -1,6 +1,6 @@
 # NATS micro（`$SRV`）适配器设计草案
 
-> 状态：设计已确认（2026-12-02），按 §8 分三步实现；已随 1.0.0 交付，默认关闭。属于 1.0.0 的 opt-in 能力，不改变 v1 线协议。
+> 状态：设计已确认（2026-12-02），按 §8 分三步实现；预览期已实现，随 1.0.0 发布，默认关闭。属于 1.0.0 的 opt-in 能力，不改变 v1 线协议。
 > 关联：[`decisions.md`](decisions.md) Q8、[`protocol.md`](protocol.md) §13、[`v1.0-release-checklist.md`](v1.0-release-checklist.md)。
 > 前提：选项默认关闭，关闭时零订阅、零行为变化；显式启用后才新增 `$SRV.>` 订阅与 NATS `subscribe` 权限。
 

@@ -62,7 +62,7 @@ connect-go v2 把 handler 与传输解耦：
 | `Server.Specs()` 枚举已注册方法 | `connect.go` | 传输层据此安装路由 |
 | 单方向同一时刻只允许一个活跃 `Send`/`Receive`，两个方向可并发 | `connect.go` | 允许“后台 reader + 前台 Send”的并发模型 |
 | `Server.Call` 用注册时的 `method.Spec` 调 handler | `connect.go` | 传输层的 Spec 主要影响 `CallInfo` 与流形状 |
-| 一元/客户端流的响应基数校验 | `connecthttp/client_stream.go`、`connectinprocess/stream.go` | 客户端 `Receive` 要做到“恰好一条，否则 `Unimplemented`” |
+| 客户端流的响应基数校验 | `connecthttp/client_stream.go`、`connectinprocess/stream.go` | 客户端 `Receive` 要做到“恰好一条，否则 `Unimplemented`”；单消息一元由服务端保证恰好一条响应（§5.7） |
 | 服务端一元请求基数校验 | `connecthttp/server_stream.go` | 服务端 `Receive` 要区分“0 条/多条” |
 | handler 错误上线前必须 scrub | `connecthttp/error.go` 的 `scrubHandlerError` | remote error → `Internal`，普通 error → `Unknown` 且不带 message |
 | `ServerStream` 的第一个 `Send` 刷响应头 | `connect.go` | 响应头随首个响应帧发送，或由 `SendHeaders` 单独发 |
@@ -86,12 +86,14 @@ connect-go v2 把 handler 与传输解耦：
 
 ### 2.3 由此推导出的硬性需求
 
-1. 每个 RPC 必须有独立的双向会话 subject，不能把多帧数据继续发到 procedure subject。
-2. 必须有显式 `ready`，否则客户端在服务端订阅建立前发送的消息会被静默丢弃。
-3. 必须有 `close-send`、`cancel`、`end` 三类控制帧。
+以下六条针对**帧形态**（流式调用）。单消息一元不使用会话 subject、`ready`、`close-send`、credit 或 keepalive，见 §4.5 与 `protocol.md` §10.1。
+
+1. 每个流式 RPC 必须有独立的双向会话 subject，不能把多帧数据继续发到 procedure subject。
+2. 每个帧式流必须有显式 `ready`，否则客户端在服务端订阅建立前发送的消息会被静默丢弃。
+3. 每个帧式流必须有 `close-send`、`cancel`、`end` 三类控制帧。
 4. 必须有每方向序号与丢弃检测，才能把“静默丢消息”暴露成 `DataLoss`。
-5. 每个流方向必须有 reader 协程，否则调用方阻塞在 `Send` 时无法处理对端的 `end`/`cancel`/credit。
-6. 必须有端到端 credit，否则 server-streaming 会把慢客户端打爆，client-streaming 会把慢服务端打爆。
+5. 每个帧式流的每个方向必须有 reader 协程，否则调用方阻塞在 `Send` 时无法处理对端的 `end`/`cancel`/credit。
+6. 每个帧式流必须有端到端 credit，否则 server-streaming 会把慢客户端打爆，client-streaming 会把慢服务端打爆。
 
 ---
 
@@ -121,26 +123,30 @@ connect-go v2 把 handler 与传输解耦：
                    +------------+
 ```
 
+> 上图是**帧式流**的组件与交互。单消息一元只有 `client → <prefix>.<service>.<method> → server → respInbox` 这一条请求/响应，不建立会话，也没有 reader、credit 或 keepalive（§4.5）。
+
 ### 3.2 方案选型
 
 | 方案 | 做法 | 优点 | 问题 | 结论 |
 |---|---|---|---|---|
-| **A. 每 RPC 两 subject 会话** | open 到 procedure subject；两方向各一个 inbox，订阅由两侧池共享 | 流亲和、有序、可半关闭、天然支持 bidi；订阅足迹与并发无关 | 需要自建流控与 demux | **采用** |
-| B. JetStream 持久化 | 请求/响应落到 JetStream stream，consumer 拉取 | at-least-once、可恢复 | ack 开销、per-RPC consumer 很重、动态 inbox 难纳入 stream | v2 扩展 |
+| **A. 每 RPC 两 subject 会话** | 流式：open 到 procedure subject，两方向各一个 inbox，订阅由两侧池共享；一元：单消息到 method subject + respInbox | 流亲和、有序、可半关闭、天然支持 bidi；订阅足迹与并发无关 | 需要自建流控与 demux | **采用** |
+| B. JetStream 持久化 | 请求/响应落到 JetStream stream，consumer 拉取 | at-least-once、可恢复 | ack 开销、per-RPC consumer 很重、动态 inbox 难纳入 stream | v2.x 扩展 |
 | C. NATS micro services | `micro.AddService` + endpoint | 自带发现/统计 | endpoint 是单请求单响应模型，与多帧流不匹配 | 仅用于默认关闭的 `$SRV` 发现/统计适配器（1.0.0） |
 | D. 全部帧走 procedure subject + queue group | 每帧都发到同一 subject | 简单 | 同一流的不同帧可能被不同实例消费，流直接破裂 | 否决 |
 
 ### 3.3 会话模型
 
-一个 RPC = 一个 session：
+一个**帧式** RPC = 一个 session；单消息一元不是 session，不进入本节模型：
 
 ```
-procedure subject  : <prefix>.<service>.<method>              // 仅承载 open
+procedure subject  : <prefix>.<service>.<method>              // open（流式）与单消息一元请求
 pool (C)           : <inboxPrefix>.<transportToken>.*.resp    // 客户端一条订阅
 pool (S)           : <inboxPrefix>.<instanceToken>.*.req      // 服务端每实例一条订阅
 reqInbox           : <inboxPrefix>.<instanceToken>.<routeToken>.req   // C→S：数据 + close-send + cancel + credit + ping
 respInbox          : <inboxPrefix>.<transportToken>.<streamToken>.resp // S→C：ready + headers + msg + end + credit + ping
 ```
+
+一元只使用 `procedure subject`（请求，走 queue group）与 `respInbox`（响应）：没有 `reqInbox`、没有 `ready`，也不参与下面的 demux。
 
 - `open` 是唯一走 queue group 的帧；它决定哪个实例处理该 RPC。
 - 之后所有帧都走该实例专属的两个 `routeToken` / `streamToken`，其他实例没有对应路由，因此不会漂移。
@@ -190,11 +196,13 @@ respInbox:  _INBOX.<transportToken>.<streamToken>.resp
 | `credit` | 双向 | 累计已消费条数，做窗口补充 |
 | `ping` | 双向 | 保活；收到任意帧即刷新 `lastSeen` |
 
-`open` 是唯一可以在 `ready` 之前出现在线路上（且只在 procedure subject 上）的帧。`CallUnary` 与 `CallServerStream` 都在 `Send` 之后立刻 `CloseSend`（`connect.go:244`、`:282`），此时 `ready` 还没到，`close-send` MUST 排队到 `ready` 之后再发布；否则服务端路由尚未写入池，该帧会被 NATS 静默丢弃。
+`open` 是唯一可以在 `ready` 之前出现在线路上（且只在 procedure subject 上）的帧。本节与下表只适用于帧式流；一元是单消息，不使用任何帧（§4.5、`protocol.md` §10.1）。`CallServerStream` 以及 client/bidi 的首次 `Send` 之后会立刻 `CloseSend`（`connect.go:282` 起），此时 `ready` 还没到，`close-send` MUST 排队到 `ready` 之后再发布；否则服务端路由尚未写入池，该帧会被 NATS 静默丢弃。
 
 服务端池订阅在 `Mount` 时建立并 flush，因此每调用的 `ready` 不需要再 flush 任何订阅；`ready` 只需确保路由表已写入（§6.2）。
 
 ### 4.3 Header 命名空间
+
+> 「出现帧」一列按**帧式流**记帧名。单消息一元只有一条请求消息和一条响应消息：请求 header 携带 `Connect-Protocol-Version`、`Connect-Procedure`、`Connect-Stream-Type: unary`、`Connect-Codec`、`Connect-Timeout-Ms` 与用户 metadata；响应 header 携带 code 与 `Connect-Res-*`。一元没有 `Connect-Frame`、`Connect-Stream`、`Connect-Seq`、`Connect-Consumed`、`Connect-Window`（`protocol.md` §10.1）。
 
 | Header | 出现帧 | 语义 |
 |---|---|---|
@@ -208,7 +216,7 @@ respInbox:  _INBOX.<transportToken>.<streamToken>.resp
 | `Connect-Compressed` | open/msg | 该帧 payload 是否已压缩（等价于 connect envelope 的 flags 位） |
 | `Connect-Timeout-Ms` | open | 剩余预算（相对时长，避免时钟偏差） |
 | `Connect-Has-Message` | open | payload 是否是第一条请求消息 |
-| `Connect-Request-Subject` | ready | 服务端分配的 `reqInbox`；open 中出现时被忽略（v2） |
+| `Connect-Request-Subject` | ready | 服务端分配的 `reqInbox`；open 中出现时被忽略（1.0 起；一元没有这个 header） |
 | `Connect-Window` | open/ready | 该方向的接收窗口（消息条数） |
 | `Connect-Seq` | msg | 该方向单调递增序号，从 1 开始 |
 | `Connect-Consumed` | 任意帧 | 该方向累计已消费条数（单调） |
@@ -220,7 +228,7 @@ respInbox:  _INBOX.<transportToken>.<streamToken>.resp
 - 用户 header 与保留 header 通过前缀隔离，用户即使设置 `Connect-Frame` 也只会变成 `Connect-Req-Connect-Frame`。
 - `nats.Header` 大小写敏感，写入/读出都统一 `textproto.CanonicalMIMEHeaderKey`。
 - header 值不能含 `\r`/`\n`；发送前校验，失败返回 `InvalidArgument`。
-- 只有携带消息的帧（带消息的 `open` 与 `msg`）可以设置 `Connect-Compressed`；`ready`、`headers`、`close-send`、`end`、`cancel`、`credit`、`ping` 一律明文，`end` 里的 trailer 也是明文。这样控制帧的解析不依赖方向编码协商结果。
+- 只有携带消息的帧（带消息的 `open` 与 `msg`）以及一元请求/响应消息可以设置 `Connect-Compressed`；`ready`、`headers`、`close-send`、`end`、`cancel`、`credit`、`ping` 一律明文，`end` 里的 trailer 也是明文。这样控制帧的解析不依赖方向编码协商结果。
 - `compressMinBytes` 按未压缩消息大小判断：编码协商成功但消息小于阈值时该帧明文，允许同一流内逐帧混合。`compression_test.go` 的端到端用例覆盖上述边界与两侧阈值。
 
 ### 4.4 状态载荷（end）
@@ -247,30 +255,26 @@ respInbox:  _INBOX.<transportToken>.<streamToken>.resp
 - `metadata` 就是 `CallInfo.ResponseTrailer()`，因此 trailer 不受 header 预算限制，也不需要单独的帧。
 - `error.code` 未知时保留 `message`/`details`，code 落到 `Unknown`（与 connect 的宽松反序列化一致）。
 - 超限降级顺序：先去 `details`，仍超限则去 `metadata` 与 `message`、保留原 `code`。code 是调用方分支的依据，任何一步都不改它；只有 code 的载荷仍放不下时该响应无法发送。
-- 服务端可以在 `ready` 之前就发 `end`（提前终止，如版本不符、codec 不支持、并发超限）；客户端必须接受，此时没有 `ready`。
+- 服务端可以在 `ready` 之前就发 `end`（提前终止，如版本不符、codec 不支持、并发超限）；客户端必须接受，此时没有 `ready`。单消息一元没有 `end` 帧：成功时 trailer 与 `error: null` 由响应消息的 header/正文承载，失败时响应正文就是 end-stream JSON（`protocol.md` §10.1）。
 - 没有订阅者时 nats-server 会回一条 `Status: 503` 状态消息（不是帧），映射为 `Unavailable`。
 
 ### 4.5 四种 RPC 的时序
 
-**一元**
+**一元（单消息）**
 
 ```
 client                                  NATS                                 server
-  （Transport 创建时已 SUB *_INBOX.<transportToken>.*.resp；Mount 时已 SUB *_INBOX.<instanceToken>.*.req）
-  PUB open (Reply=respInbox, HasMsg=1, Window=16)  payload=req ───────────>
-                                                                      （池中注册 route）
-                                       <───────────────────────────────  ready(Request-Subject=reqInbox)
-  PUB close-send (to reqInbox) ────────────────────────────────────────>
-                                                                      Server.Call
-                                       <───────────────────────────────  msg(seq=1, res headers)
-                                       <───────────────────────────────  end(error 缺省, metadata)
+  （Transport 创建时已 SUB *_INBOX.<transportToken>.*.resp 并注册 streamToken 路由）
+  PUB <prefix>.<service>.<method> (Reply=respInbox) payload=req ─────────>
+                                                                    （方法 subject 是 queue group，选中一个实例）
+                                       <──────────────────────────────  一条响应消息（无 Connect-Frame）
   Receive→res, Receive→io.EOF
-  （调用结束：两侧只移除路由，不 UNSUB）
+  （调用结束：移除路由，不 UNSUB）
 ```
 
-`close-send` 在 `ready` 之后才发布。unary 的服务端不必等它（`Spec.StreamType`，未知方法时用客户端声明的 `Connect-Stream-Type`，已经说明只有一条请求），收到第 1 条即可把请求方向视为结束；随后到达的 `close-send` 被忽略。这样四种流型的客户端状态机完全一致，代价只是每次 unary 多一条极小的消息。
+一元没有 `open`、`ready`、`reqInbox`、`close-send`、`credit`、`ping` 或 `end`：请求与响应各一条消息，请求 header 携带版本、过程、codec、流类型、超时与元数据，响应的错误与 trailer 也由这一条消息承载（`protocol.md` §10.1）。服务端在方法 subject 上按 queue group 接单，不需要知道、也没有一条通道去感知客户端的请求方向何时结束。
 
-**服务端流**：同一元，只是服务端连续发 `msg(seq=1..N)`；客户端在 `Receive` 返回后补 credit。
+**服务端流**（帧式）：`open`（`HasMsg=1`）→ `ready` → `msg(seq=1..N)` → `end`；客户端在 `Receive` 返回后补 credit。
 
 **客户端流**
 
@@ -357,7 +361,7 @@ type clientStream struct {
     outbox      []outboundFrame // ready 之前只能发 open，其余帧在此排队
 
     pending         []streamMessage // reader 已收取、尚未交给 Receive 的消息
-    cardinalityDone bool            // 一元/客户端流已做过基数校验
+    cardinalityDone bool            // 客户端流已做过响应基数校验
 
     send    sendWindow
     sendSeq int64
@@ -367,6 +371,8 @@ type clientStream struct {
 ```
 
 > `Transport.NewClientStream` 的签名只有 `(ctx, spec)`，`CallInfo` 不在参数里：MUST 用 `connect.CallInfoForClientContext(ctx)` 取出（与 `connectinprocess/stream.go:196` 相同），然后把 `Spec`、`Protocol`、`Codec`、`RequestEncoding`、`ResponseEncoding`、`TransportInfo` 填进去（`TransportInfo` 是 `*ClientInfo`，见 §11）。ctx 里没有 `CallInfo` 时（用户直接使用 `Transport`）各字段留空，不得 panic。
+
+> §5.3–§5.6 描述**帧式流**（服务端流、客户端流、双向流）的客户端状态机、操作语义与后台 reader。单消息一元不复用这些状态，见 §5.7。
 
 ### 5.3 状态机
 
@@ -387,20 +393,22 @@ type clientStream struct {
 |---|---|
 | `SendHeaders` | 首次调用发布 `open`（无 payload）；之后幂等返回 nil。header 在 open 发布后即视为冻结（connect 约定） |
 | `Send` | 未 open：发布 `open` 并把本条消息放进 payload（`HasMsg=1`）；已 open 未 ready：阻塞等 ready；已 `send-closed`：`io.EOF`；收到远端 `end`：`io.EOF`；本地已 aborted：返回终止错误；窗口满：阻塞等 credit |
-| `CloseSend` | 发一次 `close-send`（未 ready 时排队）；幂等；已 terminal 则 no-op。unary/server-stream 同样会发，服务端忽略即可，保持四种流型一致 |
-| `Receive` | 首次调用也会触发 `open`（connect 契约：第一个 `Send` **或** `Receive` 都会 flush 请求头并开流，`connect.go:437` 起）；取一条 `msg` 解码；到达 `end` 时先把 `metadata` 写入 trailer，再返回 `endErr` 或 `io.EOF`；一元/客户端流做「恰好一条」校验 |
+| `CloseSend` | 发一次 `close-send`（未 ready 时排队）；幂等；已 terminal 则 no-op。server-stream 的调用方同样会发，服务端把 `close-send` 当作请求方向结束 |
+| `Receive` | 首次调用也会触发 `open`（connect 契约：第一个 `Send` **或** `Receive` 都会 flush 请求头并开流，`connect.go:437` 起）；取一条 `msg` 解码；到达 `end` 时先把 `metadata` 写入 trailer，再返回 `endErr` 或 `io.EOF`；客户端流做「恰好一条」校验 |
 | `Close` | 若已 ready 则发 `cancel` + 释放路由 + `cancel()` ctx；未 ready 时进入 §10.5 的宽限期——宽限在后台协程执行，`Close` 立即返回，宽限结束（或先收到 `ready`/`end`）后再发 `cancel` 并回收；幂等；唤醒 pending 调用 |
 | 并发 | `Send` 与 `Receive` 可并发；`Send` 自身串行化；`Close` 可并发于 `Receive` |
 
 > `end` 之后 `Close` 不发 `cancel`：`end` 已经是服务端的终止帧，再发 `cancel` 只会打到已经消失的 `reqInbox`。
 
-**一元/客户端流的响应基数校验**（对齐 connecthttp）：
+**客户端流的响应基数校验**（对齐 connecthttp）：
 
 - 第一条 `Receive` 拿到消息后，再 `Receive`：
   - 又拿到一条 → `CodeUnimplemented, "unary stream has multiple messages"`；
   - EOF → 正常。
 - 第一条就是 EOF → `CodeUnimplemented, "unary stream has zero messages"`。
-- 失败之后：客户端流（`StreamTypeClient`）的每次 `Receive` 都返回同一个错误（connecthttp 的流式客户端行为）；一元流则返回 `io.EOF`（connecthttp 的一元客户端行为）。
+- 失败之后：客户端流（`StreamTypeClient`）的每次 `Receive` 都返回同一个错误（connecthttp 的流式客户端行为）。
+
+单消息一元的响应基数由服务端保证（正好一条；handler 没有 `Send` 时服务端回 `Unimplemented`）。客户端第二次 `Receive` 恒返回 `io.EOF`，不会看到「多条」错误；详情见 §5.7。
 
 **`Send` 的错误返回**：
 
@@ -451,6 +459,17 @@ for:
 
 这条区分是流式传输最容易写错的地方：收到 `end` 时如果直接清空 pending，客户端会丢掉“服务端在 `end` 之前已经发出的最后几条消息”。
 
+### 5.7 单消息一元
+
+单消息一元的客户端不复用 §5.3–§5.6 的帧状态机：它没有 `new/opening/open/send-closed/ended`，也没有 reader 协程、credit 或 keepalive。
+
+- 构造时先检查 ctx 是否带 deadline（开启 `WithUnaryDeadlineRequired()` 时缺失直接 `InvalidArgument`，见 ADR-035），再解析 method subject、占用并发名额，并把 `<streamToken>` 路由注册进 `Transport.routes`；
+- `Send` 只发布一条请求消息：header 携带 `Connect-Protocol-Version`、`Connect-Procedure`、`Connect-Codec`、`Connect-Stream-Type`、`Connect-Timeout-Ms` 与用户元数据，正文是 codec 编码后的请求。请求发到 `<prefix>.<service>.<method>`（queue group），`Reply` 是 `<inboxPrefix>.<transportToken>.<streamToken>.resp`；
+- `Receive` 等待响应池 demux 投递的那一条消息：成功响应解析消息与响应 header/trailer，错误响应从 header 取 code、从正文取 end-stream JSON。第二次 `Receive` 返回 `io.EOF`；
+- `SendHeaders` 与 `CloseSend` 都是一元的 no-op：没有独立的 header 帧，请求方向在请求消息发布时已经结束；
+- 取消：`Close`/ctx 取消时尽力发布一条 `<prefix>.<service>._cancel.<streamToken>`（`protocol.md` §13.3），然后释放路由与名额；
+- 指标：`StreamStarted`/`StreamEnded`，`UnaryStage` 记录 `Created`/`Sent`/`Responded`；服务端回调的 `UnaryStage` 恒为 `None`（§11）。
+
 ---
 
 ## 6. 服务端设计
@@ -469,12 +488,13 @@ func (s *Service) Shutdown(ctx context.Context) error
 - 每个 `Service` 再建立一次实例级请求池 `ChanSubscribe(<inboxPrefix>.<instanceToken>.*.req)`，每调用用服务端生成的 `routeToken` 分发；**订阅足迹与并发无关**（ADR-029）。池在 `Mount` 内 flush 并比较前后 `LastError()`，被 ACL 或 `max_subscriptions` 拒绝时直接让 `Mount` 失败（`PermissionDenied` / `ResourceExhausted`），不在运行期静默挂起；
 - **队列组名按服务加后缀**（`<queueGroup>-<service>`）：NATS 对一条消息只投递给「每个匹配的队列组」中的一个成员，如果两个服务的 subject 子树重叠（如 `acme.ping.>` 与 `acme.ping.v1.>`）而共用同一个队列组，消息会被其中一个订阅抢走，另一个服务即使才是真正的属主也收不到。按服务后缀后，每个重叠服务各收到一份副本，非属主静默丢弃（见 §6.2 第 1 步），既保留同一服务内的负载均衡，又不会互相抢消息；
 - 进程内维护 `map[fullSubject]connect.Spec`；
+- `dispatch` 先看消息是否带 `Connect-Frame`：带帧走 §6.2 的帧式 `open` 路径；不带帧是单消息一元，走 `dispatchUnary`（版本/过程/codec 校验 → 并发名额 → `Server.Call` → 恰好一条响应或错误响应），不生成 `routeToken`、不发 `ready`（`server_dispatch.go:35-39`、`unary_server.go`）；
 - 未知方法：直接交给 `Server.Call`。core 会以 `Spec{Procedure, StreamType: StreamTypeBidi}` 调用 unknown handler（`connect.go:357`），这个 `Spec` 无法被传输层覆盖；因此需要「按客户端声明决定请求方向何时结束」的是**传输层自己的 reader**（见 §6.3），而不是 unknown handler 拿到的 `Spec`；
 - `Mount` 是同步安装：任一订阅失败立即返回错误；`Server.Register` 之后不得再变更注册表。
 
 ### 6.2 dispatch
 
-NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重活或阻塞：
+NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重活或阻塞。以下步骤只针对**帧式 `open`**；单消息一元见本节末尾。
 
 1. 解析 `open`，校验 `Connect-Protocol-Version`、流类型、subject 前缀、service 归属（不一致则静默丢弃）；
 2. 查路由表取 `Spec`（未注册时用 open subject 对应的 `Spec` 占位，`StreamType` 取客户端声明值）；
@@ -486,6 +506,8 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 > 注册必须发生在 `ready` 之前：客户端只会在收到 `ready` 后才向 `reqInbox` 发布，因此「ready 可见」蕴含「路由可见」。
 
 > `Server.Call` 的签名是 `Call(ctx, procedure string, info *CallInfo, stream ServerStream) error`（`connect.go:348`）——不接收 `Spec`，`CallInfo` 由传输层构造。`Procedure` 必须与 `CallInfo.Spec.Procedure` 一致。
+
+**单消息一元**不进入上述步骤：`dispatchUnary` 直接在方法 subject 的 queue group 回调里校验请求 header（版本、`Connect-Procedure`、`Connect-Stream-Type`、codec/编码与 `Reply` 合法性）、占用并发名额、构造 `CallInfo` 并调用 `server.Call`；handler 的 `Send` 或错误被写成那条唯一响应，然后释放名额与 `cancelRoutes` 条目。它没有 `ready`、`routeToken`、`reqInbox`、credit 或 keepalive。
 
 ### 6.3 ServerStream
 
@@ -504,7 +526,7 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 - `ping` → 刷新 `lastSeen`；
 - `cancel` → 取消 handler ctx；
 - `close-send` → 标记 rxEOF；
-- `msg` → 入队；若该 RPC 是 **single-request**（注册表为 `unary`/`server`，或未知方法时客户端声明为 `unary`/`server`）且这是第 1 条，则同时标记 rxEOF，随后的 `close-send` 被忽略；若在 rxEOF 之后仍收到 `msg`，single-request 判 `Unimplemented`（`"unary request has multiple messages"`，与 `connecthttp` 的基数校验用词一致），多请求 RPC 在 `close-send` 之后收到 `msg` 判 `Internal`；
+- `msg` → 入队；若该 RPC 是 **single-request**（注册表为 `unary`/`server`，或未知方法时客户端声明为 `unary`/`server`）且这是第 1 条，则同时标记 rxEOF，随后的 `close-send` 被忽略；若在 rxEOF 之后仍收到 `msg`，single-request 判 `Unimplemented`（`"unary request has multiple messages"`，与 `connecthttp` 的基数校验用词一致），多请求 RPC 在 `close-send` 之后收到 `msg` 判 `Internal`。对 `unary` 来说这是**防御路径**：1.0 的一元客户端不发帧（§4.5/§5.7），只有异常或旧客户端才可能在 unary 方法上开帧；
 - 序号缺口 → `finalize(DataLoss)`；每调用有界队列（容量同客户端公式）满时，demux 关闭该流的 `overflow`，reader 以 `DataLoss` 结束该流；池订阅 `sub.Dropped() > 0` 时无法归因到单个流，所有在飞调用以 `DataLoss` 结束。
 
 > 把 cardinality 判断放在 reader 而不是 `Receive` 里，是因为 handler 可能一次都不调用 `Receive`（服务端流、bidi 的纯发送场景）。`connecthttp` 的 `singleRequest` 同样是 transport 侧的控制位（`connecthttp/server_stream.go:122`）。
@@ -692,6 +714,8 @@ handler 返回 → 发 `end` → 从实例池移除该调用的路由。客户�
 - 默认 `WithKeepalive(30s, 90s)`：30s 无出帧则发 `ping`，90s 无入帧则判定对端死亡；
 - 任一侧死亡（进程崩溃、网络断开且未重连）时，另一侧最多 90s 内释放 handler/流；
 - `WithKeepalive(0, 0)` 关闭；
+- 构造时校验 `timeout ≥ 2×interval`（ADR-034）：`WithKeepalive(30s, 31s)` 直接返回错误；默认 30/90 有 3× 余量。数字合法不等于余量合理，库只能拒绝明显不够的配置；
+- 以上只适用于**帧式流**。一元没有保活；客户端默认要求调用方自己带 deadline。需要硬约束时开 `WithUnaryDeadlineRequired()`（ADR-035，默认关闭）：`newUnaryCall` 在解析 subject 与占用名额之前检查 `ctx.Deadline()`，缺失返回 `InvalidArgument`；
 - 用**一个共享的 keepalive 循环 + 最小堆**管理所有流的 deadline，不要每流起一个 ticker goroutine；循环随第一条流注册启动、随最后一条流注销退出；
 - 客户端 deadline 由 `Connect-Timeout-Ms` 传给服务端；服务端用 `context.WithTimeout` 派生 handler ctx；客户端侧仍以自己的 ctx 为准；
 - 终止原因决定是否发 `end`：deadline 到期由服务端发 `end`（`deadline_exceeded`），客户端则同时受本地 ctx 约束；对端保活判死、peer cancel、协议违规（丢帧/序号缺口/超窗）都是**中止**，不发任何终止帧。
@@ -718,7 +742,7 @@ handler 返回 → 发 `end` → 从实例池移除该调用的路由。客户�
 | 64 | 8.0ms | 124.7k msgs/s | 2.02MB | 20.6k |
 | 0（不限） | 4.6ms | 218.2k msgs/s | 1.97MB | 19.8k |
 
-一元调用的窗口对照（每次调用 1 条消息）：
+一元调用的窗口对照（历史：帧式一元，每次调用 1 条消息；1.0 的单消息一元不使用窗口与 credit，此表仅用于对比池化前的成本）：
 
 | 窗口 | 耗时 | 内存/调用 |
 |---:|---:|---:|
@@ -730,7 +754,7 @@ handler 返回 → 发 `end` → 从实例池移除该调用的路由。客户�
 结论：
 
 - 小窗口的代价主要是 credit 往返：窗口 1 每条消息一次往返，吞吐只有窗口 64 的 1/15；窗口 16 借 `creditDue` 半窗阈值把往返压到约 1/8。
-- 一元 RPC 被 inbox 屏障（Q5a）主导，窗口差异落在噪声内；但 `WithWindow(0)` 会把订阅 channel 扩到 `readBuffer`（默认 1024），每次调用多约 18KB 内存，因此不适合高并发的一元场景。
+- 上表的一元是池化前的帧式形态，成本被 inbox 屏障（Q5a）主导，窗口差异落在噪声内；`WithWindow(0)` 会把订阅 channel 扩到 `readBuffer`（默认 1024），每次调用多约 18KB 内存。1.0 的单消息一元没有 `Connect-Window`，也不建立 per-call channel，因此这些数字不再适用于当前一元路径。
 - 默认 16 是通用折中：内存有界、往返可接受。批量流式（生成大量响应）可提到 64；只有在可信内网、消费端确定跟得上时才用 0，否则溢出会按慢消费者判 `DataLoss`。
 
 ### 8.6 分发路径的串行点（已知限制）
@@ -808,6 +832,8 @@ handler 返回 → 发 `end` → 从实例池移除该调用的路由。客户�
 
 ## 10. 语义对齐清单
 
+> 下表按**帧式流**的 connect 契约逐条对齐。单消息一元只在两处有差异：没有「首个 `Send`/`Receive` 开流」与 header 帧，请求 header 随唯一请求消息发出；`ResponseHeader`/`ResponseTrailer` 直接来自唯一响应消息。一元 handler 未发送或多发响应的服务端行为见 §9.1 的两行（`Unimplemented` / 第二条 `Send` 返回 `io.EOF`）。
+
 | 语义 | 实现 |
 |---|---|
 | `Send` 在服务端结束后返回 `io.EOF` | reader 收到 `end` 时置 terminal 并唤醒 `Send` |
@@ -860,7 +886,7 @@ func ServerInfoForContext(ctx context.Context) (*ServerInfo, bool)
 
 日志是显式开关：默认 `logger` 为 `nil`，库不输出任何日志；`WithLogger(*slog.Logger)` 打开后只记录**协议异常**、**handler panic** 与**流建立失败**（如订阅失败），不记录正常路径，也不记录取消、deadline、连接关闭这类预期结果（滚动重启时 `Unavailable` 不会刷屏）。字段固定为 `stream`（`Connect-Stream`，帧不可信时为空）、`procedure`、`subject`（`open` subject）以及 `code`+`error`；panic 记录改为 `panic`+`stack`。panic 仍然只向对端返回 `Internal`，panic 值不会上线。
 - 传输层不主动注入 trace header，交给 `otelconnect` 拦截器；
-- 建议在 `open` 上记录 `Connect-Stream`，所有服务端日志带上它。
+- 建议在流式 `open` 上记录 `Connect-Stream`，一元则记录请求 header 里的 `Connect-Stream`；所有服务端日志带上它。
 
 指标走显式回调，零值（默认）即关闭：
 
@@ -870,7 +896,7 @@ type StreamMetrics struct {
     Procedure     string
     StreamType    connect.StreamType
     Server        bool // true = Service 侧，false = Transport 侧
-    Subscriptions int  // 本侧当前订阅数：Transport 恒为 1，Service 为服务数 + 1（v3 时每服务再加一条取消订阅）
+    Subscriptions int  // 本侧当前订阅数：Transport 恒为 1；Service 为 1 + 2S（每服务一条方法订阅 + 一条 _cancel.>），启用 $SRV 再 +1
     // StreamStarted 只带 StartedAt；StreamEnded 补齐其余时间字段
     StartedAt   time.Time
     Duration    time.Duration
@@ -905,13 +931,13 @@ type Metrics struct {
 func WithMetrics(Metrics) Option
 ```
 
-- `StreamStarted`/`StreamReady`/`StreamEnded` 的顺序固定为 Started → Ready → Ended，两侧各一次并共享同一个 `StreamID`；活跃流数即 Started 与 Ended 之差，流持续时间取 `StartedAt`/`Duration`，无需额外字段；
+- `StreamStarted`/`StreamReady`/`StreamEnded` 的顺序固定为 Started → Ready → Ended，两侧各一次并共享同一个 `StreamID`；活跃流数即 Started 与 Ended 之差，流持续时间取 `StartedAt`/`Duration`，无需额外字段；单消息一元没有握手，只发 `StreamStarted` 与 `StreamEnded`，不发 `StreamReady`；
 - `StreamReady` 只在握手完成时触发：客户端接受 `ready`、服务端成功发出 `ready`；未完成握手就结束的流没有该回调，其 `StreamEnded.OpenLatency` 为 0。回调携带的延迟与 `StreamEnded.OpenLatency` 是同一个值；
 - `SendWait` 只统计 `Send` 因对端窗口满而阻塞的时间，等 `ready` 不算；它与 `CreditBlocked` 描述同一次等待，前者是累计时长，后者是事件；
 - `DroppedMessages` 只统计本流有界队列溢出的帧；池级 `sub.Dropped()` 无法归属到单个流，因此池丢帧体现为终止码 `DataLoss`，不进入该字段；
 - `ProtocolErrors` 只统计本地帧、header 或状态校验失败（`Internal`/`InvalidArgument`/`Unimplemented`/`ResourceExhausted`）。`DataLoss` 不计入：它既可能来自本流溢出，也可能来自池/网络丢帧，而序号缺口无法与后者区分；handler 业务错误、取消、deadline、连接关闭同样不计；
 - `ReconnectFailure` 按失败调用数计，不按重连次数计：仅当终止码为 `Unavailable` 且流释放时 `nats.Conn.IsReconnecting()` 为真；重连已完成之后才失败的调用不计入；
-- `Subscriptions` 与 `Transport.SubscriptionCount()`/`Service.SubscriptionCount()` 一致：Transport 恒为 1（关闭后 0），Service 为「服务订阅数 + 请求 inbox 池」（`Shutdown` 后 0），与并发无关；
+- `Subscriptions` 与 `Transport.SubscriptionCount()`/`Service.SubscriptionCount()` 一致：Transport 恒为 1（关闭后 0）；Service 为 `1 + 2S`（请求 inbox 池 1 + 每服务一条方法订阅与一条 `_cancel.>`），启用 `$SRV` 为 `2S+2`，`Shutdown` 后 0，与并发无关；
 - `StreamEnded` 的 `*connect.Error` 为 `nil` 表示正常结束，否则用 `connect.CodeOf` 分桶终止码；
 - `PendingMessages`/`PendingBytes` 只在 `StreamEnded` 有意义：报告流结束时仍未交给应用的消息数与线上 payload 字节（压缩后、不含 header）；`StreamStarted` 恒为 0，正常排空的流也为 0；
 - `UnaryStage` 只在客户端单消息一元调用的 `StreamEnded` 中有意义，`StreamStarted` 与其他回调为 `UnaryStageNone`：`Created` 表示调用已创建但请求未进入本地连接发送缓冲，`Sent` 表示 `PublishMsg` 已把请求交给 nats.go 的写缓冲（不是对端确认，故没有也不会有 `Published`），`Responded` 表示响应已到达客户端（可能携带服务端错误，最终结果看终止码）。服务端回调、帧式流与非一元调用恒为 `UnaryStageNone`。它只做诊断，不改变 `DeadlineExceeded` 与 `Unavailable` 的判定；
@@ -925,40 +951,44 @@ func WithMetrics(Metrics) Option
 
 ### 12.1 subject 校验（必须）
 
-服务端收到 `open` 后必须校验（完整 13 步顺序见 [protocol.md](protocol.md) §11，subject 细则见 §2.3）：
+服务端收到帧式 `open` 后必须校验（完整 13 步顺序见 [protocol.md](protocol.md) §11，subject 细则见 §2.3）：
 
 - `msg.Reply`（respInbox）必须以配置的 inbox 前缀开头；
 - 不得包含 `*`、`>`、空白、`/`，不得以 `.` 结尾；
 - 去掉 inbox 前缀后至少要有 3 个非空 token（`<transport>.<stream>.resp`），且最后一个 token 为 `resp`；
-- `open` 里的 `Connect-Request-Subject` 不参与校验，v2 直接忽略；
+- `open` 里的 `Connect-Request-Subject` 不参与校验，1.0 直接忽略（一元没有这个 header）；
 - 服务端生成的 `reqInbox` 形如 `<inboxPrefix>.<instanceToken>.<routeToken>.req`，必然无通配符，且与 `respInbox` 不同；
 - 客户端收到 `ready` 后对 `Connect-Request-Subject` 做结构校验（非空、无通配符、`.req` 结尾、至少 3 个 token），失败即 `Internal`。
 
-否则恶意客户端可以让服务端向 `$SYS.>` 发布。v1 还能让服务端订阅 `>`；v2 的请求 inbox 由服务端自己生成，这个注入面已被移除。
+否则恶意客户端可以让服务端向 `$SYS.>` 发布。历史：v0.1 还能让服务端订阅 `>`；1.0 的请求 inbox 由服务端自己生成，这个注入面已被移除。
 
 以上校验都在 `dispatch` 注册路由之前完成；`security_test.go` 覆盖 `>`、`*`、`$SYS.>`、错误前缀、token 数不足、空 token、方向错误与结尾点，并断言被注入 `Connect-Request-Subject` 的调用仍按服务端分配的路由正常完成、且不增加服务端订阅。respInbox 非法时没有可回复的安全 subject，因此服务端保持静默（`TestServerInjectedReplyInboxIsSilent`）。
 
+单消息一元没有 `open`，校验的是请求消息本身：`Connect-Procedure` 必须与 method subject 的正向计算结果一致，`Connect-Stream-Type` 必须是 `unary`，`Reply` 必须是合法的 `respInbox`。一元不涉及 `reqInbox`，因此没有「客户端选择服务端路由」这一注入面。
+
 ### 12.2 权限
 
-每个流有两条 inbox：`reqInbox`（C→S，v2 由服务端分配）与 `respInbox`（S→C，客户端分配）。两侧都需要 inbox 空间的**双向**权限，而不只是订阅或发布一侧：
+**帧式流**有两条 inbox：`reqInbox`（C→S，1.0 由服务端分配）与 `respInbox`（S→C，客户端分配）。两侧都需要 inbox 空间的**双向**权限，而不只是订阅或发布一侧：
 
 | 主体 | publish | subscribe |
 |---|---|---|
-| 客户端 | `<prefix>.>`（`open`）、`<inboxPrefix>.>`（发往服务端分配的 `reqInbox`） | `<inboxPrefix>.>`（自己的 `respInbox` 池） |
-| 服务端 | `<inboxPrefix>.>`（客户端的 `respInbox`） | `<prefix>.>`（`open`）、`<inboxPrefix>.>`（自己的请求池 `<inboxPrefix>.<instanceToken>.*.req`） |
+| 客户端 | `<prefix>.>`（`open` 与一元请求）、`<inboxPrefix>.>`（发往服务端分配的 `reqInbox`，仅流式） | `<inboxPrefix>.>`（自己的 `respInbox` 池） |
+| 服务端 | `<inboxPrefix>.>`（客户端的 `respInbox`） | `<prefix>.>`（`open` 与一元请求）、`<inboxPrefix>.>`（自己的请求池 `<inboxPrefix>.<instanceToken>.*.req`） |
 
-> 只给「客户端 subscribe / 服务端 publish」是错的：客户端的 `close-send`/`credit`/`cancel` 会发往服务端分配的 `reqInbox`，服务端必须能接收。
+> 只给「客户端 subscribe / 服务端 publish」是错的：流式调用里客户端的 `close-send`/`credit`/`cancel` 会发往服务端分配的 `reqInbox`，服务端必须能接收。
 >
-> v2 的请求 inbox 不再由客户端选择，因此客户端凭据必须显式允许向 `<inboxPrefix>.>` 发布；`allow_responses` 只对本端收到的请求授予「回给该 Reply」的权限，覆盖不到服务端自己生成的请求 subject。
+> 1.0 流式的请求 inbox 不再由客户端选择，因此客户端凭据必须显式允许向 `<inboxPrefix>.>` 发布；`allow_responses` 只对本端收到的请求授予「回给该 Reply」的权限，覆盖不到服务端自己生成的请求 subject。
+>
+> 单消息一元只有 respInbox：客户端 publish 方法 subject、subscribe 自己的 `respInbox`；服务端 subscribe 方法 subject、publish 到 `respInbox`。若服务端用 `allow_responses`，这一条响应正好落在「回给该 Reply」的授权范围内；否则需要显式 `publish: <inboxPrefix>.>`。
 
-若部署能保证 token 结构固定（本仓库两侧都是 4 个非空 token：`<inboxPrefix>.<owner>.<stream>.{req,resp}`），可以按方向收窄：
+若部署能保证**帧式流**的 token 结构固定（本仓库两侧都是 4 个非空 token：`<inboxPrefix>.<owner>.<stream>.{req,resp}`），可以按方向收窄：
 
 - 客户端 `publish: <inboxPrefix>.*.*.req`、`subscribe: <inboxPrefix>.*.*.resp`；
 - 服务端 `subscribe: <inboxPrefix>.*.*.req`、`publish: <inboxPrefix>.*.*.resp`。
 
 注意 `validateRequestSubject` 只要求**至少** 3 个非空 token（`validateInbox` 同样），所以收窄 ACL 隐含「inbox 恰好 4 个 token」的假设；若 `inboxPrefix` 自身含 `.` 或允许自研客户端生成更深的 subject，应先改用上面的宽松规则，否则会被 ACL 拒绝。
 
-- 若使用 `allow_responses`，注意默认 **每个请求只允许 1 条响应**，服务端流/双向流会失败；需要把 `max` 调大。v2 还需要给客户端显式 `publish: <inboxPrefix>.>`（或收窄后的请求子树），因为后续帧不再是对 `open` 的响应；
+- 若使用 `allow_responses`，注意默认 **每个请求只允许 1 条响应**，服务端流/双向流会失败；需要把 `max` 调大。1.0 流式还需要给客户端显式 `publish: <inboxPrefix>.>`（或收窄后的请求子树），因为后续帧不再是对 `open` 的响应；一元不需要这一项（它的响应就是对请求 Reply 的回复）；
 - TLS、账号、NKey/JWT 全部由 NATS 连接层负责；传输层不重复造鉴权。
 
 能同步发现的拒绝只有订阅：`Mount` 与 `NewTransport` 在 flush 后比对 `Conn.LastError()`，被拒绝的请求池、响应池、方法 subject 与 `$SRV.>` 都返回 `PermissionDenied`，不会返回一个收不到调用的服务（`acl_test.go` 的三类用例）。
@@ -969,11 +999,11 @@ micro 适配器除 `$SRV.>` 订阅外，还需要能发布到监控方的 reply 
 
 ### 12.3 资源边界
 
-- `WithMaxConcurrentCalls`：同时限制服务端并发处理数与客户端活跃流数，默认 1024，`0` = 不限；超限立即返回 `ResourceExhausted`，客户端在注册路由前失败；预算开启时最坏内存 ≈ `streamMaxBytes × maxConcurrent`；
+- `WithMaxConcurrentCalls`：同时限制服务端并发处理数与客户端活跃调用数（帧式流与单消息一元共用同一名额），默认 1024，`0` = 不限；超限立即返回 `ResourceExhausted`，客户端在注册路由前失败；预算开启时最坏内存 ≈ `streamMaxBytes × maxConcurrent`；
 - `WithReadMaxBytes`/`WithSendMaxBytes`：单消息上限。接收上限默认 4 MiB，与 connect 的 HTTP 传输一致，按解压后大小判断；发送上限默认 0（交给 NATS 的 `max_payload`），按上线字节判断（压缩后）。超限返回 `ResourceExhausted`。**有效接收上限 = `min(WithReadMaxBytes, conn.MaxPayload())`**：`max_payload` 更小时消息在对端发布前就被拒，本库的上限不会生效；此时 `NewTransport`/`Mount` 在配置了 logger 的情况下打一条 WARN，但不失败（服务端设置可能正要调整）；
 - `WithStreamMaxBytes`：每流**未消费**消息的 payload 字节上限（压缩后、不含 header），默认 0（关闭）；超限 `ResourceExhausted` 并停止读取。默认窗口 16 × 4 MiB 已给出约 64 MiB 上界，显式设置更小的值会在正常流控下失败；`WithWindow(0)` 时必须显式设置，否则配置校验失败；
-- `WithHeaderMaxBytes`：单帧 header 总字节（key 与 value 长度之和）上限，默认 64 KiB，`0` 关闭；服务端在 `open` 与后续请求帧上判定，客户端在响应帧上判定，超限 `ResourceExhausted`。trailer 在 `end` 的 payload 里，不受此预算限制；
-- 每流 pending 队列以消息窗口为上界：`WithWindow × 有效接收上限`；`WithWindow(0)` 时以 `WithStreamMaxBytes` 为唯一上界；服务端总量上界 ≈ `WithMaxConcurrentCalls × 每流上界`，默认 1024 × 16 MiB（服务端 `max_payload` 仍为 1 MiB 时）是**上界而非常态**，实际占用由发送与消费速率决定；
+- `WithHeaderMaxBytes`：单帧 header 总字节（key 与 value 长度之和）上限，默认 64 KiB，`0` 关闭；服务端在 `open`、一元请求与后续请求帧上判定，客户端在响应帧与一元响应上判定，超限 `ResourceExhausted`。trailer 在 `end` 的 payload 里，不受此预算限制；
+- 每流 pending 队列以消息窗口为上界：`WithWindow × 有效接收上限`；`WithWindow(0)` 时以 `WithStreamMaxBytes` 为唯一上界；单消息一元不建 pending 队列（响应最多一条，直接存放），因此不受这条公式约束；服务端总量上界 ≈ `WithMaxConcurrentCalls × 每流上界`，默认 1024 × 16 MiB（服务端 `max_payload` 仍为 1 MiB 时）是**上界而非常态**，实际占用由发送与消费速率决定；
 - 大消息（> `max_payload`）在 v1 明确拒绝：nats.go 在写连接前按 `len(data)+len(headers)` 预检并返回 `ErrMaxPayload`，传输层映射为 `ResourceExhausted`（两侧 `Send` 相同）；`end` 帧超限时按「去 details → 去 metadata/message、保留原 code」降级。
 
 ### 12.4 语义声明
@@ -999,7 +1029,7 @@ micro 适配器除 `$SRV.>` 订阅外，还需要能发布到监控方的 reply 
    - 增加 `Connect-Resume-From` 与 `ack` 帧（新增帧属于破坏性变更，需提升 `Connect-Protocol-Version`，见 protocol.md §13）；
    - 代价是每流 consumer、清理策略（max age）与吞吐下降，建议独立开关。
 3. **单连接多路复用**：客户端响应池与服务端请求池均已完成（ADR-028 / ADR-029）；进一步可按客户端前缀缓存服务端路由，但需要额外的“前缀注册”握手，收益仅是省去每实例一条通配订阅。
-4. **NATS micro 发现**：1.0.0 已提供 `WithMicroDiscovery`（默认关闭），只发布 `$SRV` 元数据与可映射统计，供监控/发现，不参与数据面。发布名默认由 service token 按点换横线得到（`acme.files.v1.FileService` → `acme-files-v1-FileService`），`MicroServiceInfo.Name` 可覆写；重名在 `Mount` 时报错。
+4. **NATS micro 发现**：预览期已实现 `WithMicroDiscovery`（默认关闭），随 1.0.0 发布，只发布 `$SRV` 元数据与可映射统计，供监控/发现，不参与数据面。发布名默认由 service token 按点换横线得到（`acme.files.v1.FileService` → `acme-files-v1-FileService`），`MicroServiceInfo.Name` 可覆写；重名在 `Mount` 时报错。
 5. **字节窗口**：以字节计的 credit/背压尚未实现；当前的 `WithStreamMaxBytes` 只是接收缓冲的本地上界（design.md §12.3），不是端到端流控。
 
 ---
@@ -1010,8 +1040,11 @@ micro 适配器除 `$SRV.>` 订阅外，还需要能发布到监控方的 reply 
 package connectnats
 
 // 客户端
+const ProtocolName = "nats"
 func NewTransport(conn *nats.Conn, options ...Option) (*Transport, error)
 func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (connect.ClientStream, error)
+func (t *Transport) Close() error
+func (t *Transport) Shutdown(ctx context.Context) error
 
 // 服务端
 func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service, error)
@@ -1040,18 +1073,21 @@ func WithCompressMinBytes(int) Option
 func WithReadMaxBytes(int) Option
 func WithSendMaxBytes(int) Option
 func WithHeaderMaxBytes(int) Option
+func WithStreamMaxBytes(int) Option
 func WithWindow(int) Option
 func WithReadBuffer(int) Option
 func WithKeepalive(interval, timeout time.Duration) Option
 func WithMaxConcurrentCalls(int) Option
+func WithUnaryDeadlineRequired() Option
 func WithSendStallTimeout(time.Duration) Option
 func WithLogger(*slog.Logger) Option
 func WithMetrics(Metrics) Option
+func WithMicroDiscovery(MicroConfig) Option
 ```
 
 设计取舍：
 
-- `NewTransport` 返回具体类型 `*Transport, error`（而不是接口），便于类型断言与后续扩展；它满足 `connect.Transport`。`*nats.Conn` 的生命周期由调用方持有，`Transport` 没有 `Close`（ADR-022）。
+- `NewTransport` 返回具体类型 `*Transport, error`（而不是接口），便于类型断言与后续扩展；它满足 `connect.Transport`。`*nats.Conn` 的生命周期由调用方持有；`Transport` 自己的池订阅、在飞流与 keepalive 条目由 `Close`/`Shutdown` 释放（ADR-027，supersede ADR-022 第 2、3 条）。
 - `Option` 与 `connecthttp` 一样，客户端/服务端共用一套，另一侧忽略不相关项。
 - 服务端不接管 `*nats.Conn` 的生命周期。
 
@@ -1092,7 +1128,7 @@ func WithMetrics(Metrics) Option
 | 服务端流 1000 条，window=64 | 7.09ms | 141k msgs/s | 2.01MB | 20.3k |
 | 服务端流 1000 条，window=0 | 3.93ms | 254k msgs/s | 1.98MB | 19.7k |
 
-上表是池化前的基线：当时一元调用的主要成本是每流的 inbox 屏障（订阅 + flush），bidi ping-pong 只包含已开流的一次往返，因此两者相差约 60µs。Q5a/Q5b 之后两侧都不再为单个调用建立订阅，这个差值已缩小到一次路由注册与 `ready` 往返（见 ADR-028 / ADR-029 的基准）。
+上表是池化前的基线：当时一元调用的主要成本是每流的 inbox 屏障（订阅 + flush），bidi ping-pong 只包含已开流的一次往返，因此两者相差约 60µs。Q5a/Q5b 之后两侧都不再为单个调用建立订阅：对帧式流，这个差值缩小到一次路由注册与 `ready` 往返；一元是单消息，没有 `ready`，只剩一次路由注册与一条请求/响应（见 ADR-028 / ADR-029 的基准）。
 
 ---
 
@@ -1117,15 +1153,19 @@ func WithMetrics(Metrics) Option
 
 已定稿与仍待决的取舍集中记录在 [decisions.md](decisions.md) 的「问题与裁决」一节，避免两处漂移：
 
+> **编号说明**：下表与 decisions.md 的「问题与裁决」表是**当前登记表**（Q1–Q9）。decisions.md 正文里另有「Q3 讨论材料 / Q4 裁决 / Q3 补充 / Q4 补充」等小节，用的是**原型期编号**（那里的 Q3 = 一元取消语义、Q4 = 协议版本 3），与登记表同名不同义；原型期编号只作历史记录，当前口径以「Q4 补充」收口后的唯一 v1 为准。
+
 | 编号 | 问题 | 状态 |
 |---|---|---|
 | Q1 | 是否需要 `goaway` 帧（优雅退出时引导客户端重试） | 已关闭：不做，见 ADR-020 |
 | Q2 | 是否在消息窗口之外引入字节窗口 | 已关闭：不做；字节上界由 `WithStreamMaxBytes` 提供（默认关闭） |
 | Q3 | 未知方法的 `Spec.StreamType` 是否允许客户端声明 | 已关闭：core 固定 `Bidi`，改由传输层 reader 按声明值判定（protocol.md §5.3） |
 | Q4 | `Mount` 之后如何支持动态注册（`Service.Reload`） | 已关闭：不做；`Mount` 时静态注册（ADR-014） |
-| Q5a | 客户端是否对响应收件箱做多路复用（每 `Transport` 一条通配订阅） | 已关闭：v0.2 已实现（ADR-028）。实测收益 ≈ 每次调用省 1 RTT：本机 11–33µs，真实集群（RTT 0.25ms）0.40ms、占顺序一元 17–19%，见 decisions.md「Q5a 收益实测」 |
-| Q5b | 服务端是否对请求收件箱做多路复用（每服务一条通配订阅） | 已关闭：v0.2 起实现（ADR-029），1.0 沿用；订阅足迹与并发无关 |
+| Q5a | 客户端是否对响应收件箱做多路复用（每 `Transport` 一条通配订阅） | 已关闭：已实现（ADR-028）。实测收益 ≈ 每次调用省 1 RTT：本机 11–33µs，真实集群（RTT 0.25ms）0.40ms、占顺序一元 17–19%，见 decisions.md「Q5a 收益实测」 |
+| Q5b | 服务端是否对请求收件箱做多路复用（每服务一条通配订阅） | 已关闭：已实现（ADR-029），1.0 沿用；订阅足迹与并发无关 |
 | Q6 | 是否内置 unary 重试拦截器（仅当 `IdempotencyLevel` 允许） | 已关闭：不做；重试留在用户侧 |
 | Q7 | 是否引入 `Connect-Retryable` header（仅未派发时置位） | 搁置（2026-12-02）：暂不引入，不排进 1.0 计划，1.0 后按需重开（decisions.md「v0.2 范围裁决」） |
+| Q8 | 兼容矩阵的口径（测试边界、`ready` 版本错误码、未知 header 证据、矩阵范围） | 已裁决（2026-12-02）：1.0.0 前不做兼容矩阵，版本号只用于快速失败，见 decisions.md「Q8-A」 |
+| Q9 | 池化路由表的 token 生命周期（撞键、handler 不返回、procedure 缓存上限、一元无 deadline） | 已裁决（2026-12-04）：ADR-031–ADR-035；验收见 `pool-registry-audit.md`（V2-P17） |
 
-已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-030。
+已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-035。

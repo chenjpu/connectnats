@@ -29,6 +29,8 @@
 
 上表里五项「配错不会报错、只会挂起或占满」的规则，逐条对应一个上线前动作：
 
+> 这五类是 §1 的十五行里「违反后静默挂起或占满」的子集。README「硬限制（用前必读）」另列三条结构性边界——keepalive 余量（`timeout ≥ 2×interval`）、`WithMaxConcurrentCalls` 由一元与帧式共用、`Shutdown(ctx)` 到期携带残留条目；它们同样有验收动作（见 §7、§8），只是失败方式通常是「明确报错或可观测的残留计数」，不属于本表这一类。
+
 | 硬规则 | 违反后的症状 | 上线前怎么验 |
 |---|---|---|
 | 一元必须带 deadline | 响应丢失时 `Receive` 永久阻塞，服务端 handler 一直占名额 | 静态检查所有一元调用点都从 `context.WithTimeout` 派生；需要硬约束时开 `WithUnaryDeadlineRequired()`，并用一条无 deadline 的调用确认返回 `InvalidArgument` |

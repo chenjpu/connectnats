@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.0（规范性文档，已冻结） |
+| 状态 | 预览期；`v1.0.0` 待发布（规范已冻结，尚未打 tag） |
 | 协议版本 | `1`（`Connect-Protocol-Version: 1`），唯一的线协议版本 |
 | 语义基准 | connect-go v2 的 `connect.Spec` / `connect.ClientStream` / `connect.ServerStream` / `connect.CallInfo` / `connect.Error` |
 | 关联文档 | [design.md](design.md)、[development-plan.md](development-plan.md)、[decisions.md](decisions.md) |

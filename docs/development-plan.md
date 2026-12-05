@@ -29,7 +29,7 @@
 
 | 项 | 约定 |
 |---|---|
-| Go 版本 | `go 1.27`（与 connect-go、otelconnect-go 一致） |
+| Go 版本 | `go 1.27.4`（与 connect-go、otelconnect-go 一致；`1.27.4` 起修复 GO-2026-6859，见 README 与 `docs/dev-environment.md`） |
 | 模块路径 | `github.com/chenjpu/connectnats` |
 | 依赖 | `connectrpc.com/connect/v2`、`github.com/nats-io/nats.go`；测试加 `github.com/nats-io/nats-server/v2`、`go.uber.org/goleak` |
 | 本地开发 | `go.mod` 里 `replace connectrpc.com/connect/v2 => ../connect-go`；发布前移除 |
@@ -436,6 +436,8 @@ go test -run Example ./...        # 文档示例可编译
 
 ## 19. v0.3 迭代（Unary v3）
 
+> **历史编号（2026-12-05 总注记）**：本章及其子节的「版本 2 / 版本 3 / 协议升至 v2 硬切」均为**原型期编号**。1.0 已收口为唯一 v1（一元单消息、流式帧，`Connect-Protocol-Version: 1`），收口过程见 §19.2 与 `decisions.md`「Q4 补充」；历史编号保留原样，不再作为当前口径。
+
 范围与裁决见 `decisions.md` 的 Q4（协议版本 3 硬切）与 Q3（取消按 D′ 推进）两节；线格式见 `protocol.md` §13.1。本节只登记任务 ID 与状态。
 
 | 任务 ID | 内容 | 状态 |
@@ -488,7 +490,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P13-B | `WithMicroDiscovery` / `MicroConfig` / `MicroServiceInfo`、`$SRV.>` 单订阅、PING/INFO 应答、发布名与 version 校验（发布名规则后由 V2-P16-I 修正）、Mount 回滚（`07ad26c`） | 已完成 |
 | V2-P13-C | STATS 应答、按 procedure 的内部计数器、与用户 `Metrics` 组合（不重复回调）（`66f7955`） | 已完成 |
 | V2-P13-D | 端到端测试（`micro_test.go`）、README 与 doc comment、`CHANGELOG` 条目与发布清单证据（本节） | 已完成 |
-| V2-P13-E | 追加裁决：micro 计入 1.0.0——`CHANGELOG` 条目移入 `[0.9.0] / 新增`（预览期标题，1.0.0 时改名）、README 与 `micro-adapter.md` 状态、`decisions.md` Q8 追加裁决、发布清单证据行（本节） | 已完成 |
+| V2-P13-E | 追加裁决：micro 计入 1.0.0——`CHANGELOG` 条目移入 `[0.9.0]（未发布）/ 新增`（预览期标题，1.0.0 时改名）、README 与 `micro-adapter.md` 状态、`decisions.md` Q8 追加裁决、发布清单证据行（本节） | 已完成 |
 
 ### 19.4 复盘跟进（V2-P14，2026-12-02）
 
@@ -530,7 +532,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P16-H | P2 | 真实流量：至少一个内部服务 dogfood 一周，或 24 小时 soak；记录 p99、`DataLoss`/`Unavailable`/`ResourceExhausted`、内存与 goroutine | 报告落到 `docs/` 或发布清单证据列 | 待办（需部署环境） |
 | V2-P16-I | P1 | micro 发布名：初版要求 service 名是单 token，而生成代码的 token 恒含 `.`，标准 protobuf 服务启用适配器即被 `InvalidArgument` 拒绝；改为默认点换横线，`MicroServiceInfo.Name` 可覆写，归一化后重名 `Mount` 拒绝；示例开启发现并补命名建议与排查顺序 | 生成代码零配置可被 `nats micro ls` 看到；重名与非法覆写返回 `InvalidArgument`；文档与示例同步 | 已完成（`TestMicroDerivesDashedServiceName`、`TestMicroRejectsDuplicatePublishedName`、`TestMicroRenamesService`；`micro-adapter.md` §4.3/§4.3.1/§11、README、`example/`、CHANGELOG 与 decisions Q8 已同步；顺带修正 §7/§10 里「应答不需要发布权限」的错误表述） |
 | V2-P16-J | P2 | 本地并发压测证据：10/50/100 并发，四方法等分，每档 100s；记录总/分方法 rps 与 p50/p99，并注明 loopback、单机、非跨机器承诺 | 发布清单 §2 有可比对的数字与口径；不得把单接口与多方法数字横比 | 已完成（7,843,749 次调用 0 错误；数据与观测见 `v1.0-release-checklist.md` §2.1） |
-| V2-P16-K | P1 | 预览期定位：README/`CHANGELOG`/发布清单改为 `v0.9.0` 预览，soak 记为未通过，补 issue 反馈入口；第 3 节发布动作推迟到反馈期后 | 三处文案一致；不打 tag、不建 Release | 已完成（`25d0b33`；soak 行已在 1h 复验后更新为通过） |
+| V2-P16-K | P1 | 预览期定位：README/`CHANGELOG`/发布清单改为 `v0.9.0` 预览，soak 记为未通过，补 issue 反馈入口；第 3 节发布动作推迟到反馈期后 | 三处文案一致；不打 tag、不建 Release | 已完成（`25d0b33`；soak 行已在 1h 复验后更新为通过。2026-12-05 追加裁决：预览期**不打任何 tag**，原先预留的 `v0.9.0` 改为 `[0.9.0]（未发布）` 标题，锚点用 `main` 提交与 `trustlab` 证据） |
 | V2-P16-L | P0 | soak 判据：瞬时 goroutine 数由在飞流支配（每次调用 4–6 个），阈值 8 小于噪声；改为停负载、等在飞调用退完再采样，阈值不放宽 | 静止态两次采样差值 0 或个位数，且与时长无关 | 已完成（`5200b92`；10s 普查 44–66 无趋势；本机 3m 与 8m 均 29 → 29、heap 2 MiB → 2 MiB；1h 已由 run `47007005925` 复验通过，`soak` job 60.8m success） |
 | V2-P16-M | P0 | 取消的负向测试：伪造 streamID、重放、跨服务取消、取消风暴；把 Q3「取消的可信边界」的部署前提写成可断言用例 | 每个负向用例的失败模式有断言；`protocol.md` §13.3 与 `acl_test.go` 一致 | 已完成（`2088b2e`；六类用例见 `cancel_negative_test.go`。补用例时发现并修掉一处真实缺口：`dispatchCancel` 原先不比对 subject 里的 service token，同一 `Service` 挂多个服务时跨服务取消可达；现按调用的注册服务名限定作用域，理由见 `decisions.md`「取消的服务 token 收紧」。`protocol.md` §13.3 与 §14 条目 31 已同步） |
 | V2-P16-N | P1 | 终止与清理不变量：终止原因不被覆盖、cleanup 幂等、metrics 只结束一次、goroutine/路由/池映射释放；新增 `docs/stream-lifecycle.md` | 并发终止矩阵（连接关闭 / deadline / cancel / peer end 同时发生）有测试；`cancelRoutes`（`sync.Map`，`server.go:94`）要可观测——计数或测试钩子，断言 handler 结束与并发终止后归零，否则「路由映射已释放」无法断言 | 已完成（`b8bf6b7`；`termination_matrix_test.go` 覆盖四流型 × deadline/cancel/连接关闭/`Service.Shutdown`/`Transport.Close` 五原因，测试内 `syncMapLen` 对 `cancelRoutes`/`poolRoutes`/`routes` 计数，无需生产钩子；矩阵发现并修复一元 `abort` 不发布取消、一元对端取消记 `Unknown` 两处不一致。`docs/stream-lifecycle.md` 记录矩阵、注册表清单与「单消息一元 + 连接断开只能等 deadline/Shutdown」缺口） |
@@ -552,7 +554,7 @@ go test -run Example ./...        # 文档示例可编译
 
 ### 19.7 1.0 后的分发路径优化（2026-12-03 登记）
 
-不阻塞 v0.9.0 / 1.0.0。单实例的分发吞吐目前由三处单 goroutine 决定：每服务订阅回调、每实例请求池 demux、每 `Transport` 响应池 demux。loopback 数据（24 并发一元约 7–8µs/op，bidi 单次往返约 85µs）没有证明它们已是瓶颈，因此预览期只登记方向，不改结构。机制、触发条件与候选方案见 `design.md` §8.6，裁决见 `decisions.md`「分发串行点登记」。
+不阻塞 1.0.0。单实例的分发吞吐目前由三处单 goroutine 决定：每服务订阅回调、每实例请求池 demux、每 `Transport` 响应池 demux。loopback 数据（24 并发一元约 7–8µs/op，bidi 单次往返约 85µs）没有证明它们已是瓶颈，因此预览期只登记方向，不改结构。机制、触发条件与候选方案见 `design.md` §8.6，裁决见 `decisions.md`「分发串行点登记」。
 
 后续动作的约束：
 

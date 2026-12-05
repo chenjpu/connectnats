@@ -55,7 +55,7 @@
 - **keepalive 过期**：服务端认为对端已死时不发 end frame（对端大概率收不到），handler 由 `keepaliveExpired` 释放。客户端此时看到的是自己的 ctx 或连接状态，不是服务端的 code。该路径不在本矩阵内。**配置必须双侧对称**：一侧 `WithKeepalive(0,0)` 时，静默期间另一侧会按 timeout 判死健康流；协议没有保活能力位，运行期无法检测。
 - **handler 不返回（无库内根治方案）**：所有通知路径只 `cancel()` 上下文，删除由 handler 返回触发。忽略 ctx 的 handler 会永久占 1 个并发名额与 1 条路由，累计到 `maxConcurrent` 后服务不可用；`Shutdown` 到期返回 ctx 错误，并记录 `msgShutdownResidue`（残留的 `streams`、`unary_calls`、`cancel_routes` 数）。Go 无法终止 goroutine，强删路由又会串话并让 goroutine 数失去上界，因此只能靠上界、观测与部署契约（`pool-registry-audit.md` §4.7）。
 - **指标回调 panic（客户端已加固）**：`attach` 之后、`arm` 之前用户 hook panic 时，构造函数现在会释放条目与名额、补一次 `StreamEnded`，再把 panic 原样抛给调用方，`Close()` 不会因此阻塞（`pool-registry-audit.md` 任务 I，证据 C12）。服务端指标回调 panic 仍是进程级问题：NATS 回调 goroutine 没有 recover。
-- **一元无 keepalive（有方案，默认不改）**：流式有 90 s 帧静默上界，一元没有可往返的帧；响应丢失时只能等 ctx 或连接关闭。可选 opt-in 严格 deadline 检查（推荐），或给一元加保活（改协议，留到 v2）。
+- **一元无 keepalive（有方案；严格 deadline 已实现，默认关闭）**：流式有 90 s 帧静默上界，一元没有可往返的帧；响应丢失时只能等 ctx 或连接关闭。方案一是 opt-in 的严格 deadline 检查（`WithUnaryDeadlineRequired()`，ADR-035，默认关闭），方案二是给一元加保活，属于协议不兼容变更，按 v2.x 处理。
 - **broker 重启不等于对端消失**：只有 broker 重启、两端进程与流状态都在且没有序号缺口时，旧流可以继续；对端进程或订阅消失才走 keepalive 超时（`design.md` §8.4）。
 - **对端正常结束**：clean end、错误 end、一元零响应等由 `state_matrix_test.go` 与 conformance 用例覆盖；本文不重复。
 

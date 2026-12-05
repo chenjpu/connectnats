@@ -5,7 +5,7 @@
 [![Go Version](https://img.shields.io/github/go-mod/go-version/chenjpu/connectnats)](https://github.com/chenjpu/connectnats/blob/main/go.mod)
 [![License](https://img.shields.io/github/license/chenjpu/connectnats)](LICENSE)
 
-`connectnats` 是 [connect-go v2](https://connectrpc.com) 的 [NATS](https://nats.io) 传输实现。它把每个 RPC 映射成一条由两个 NATS subject 组成的会话，让 connect 的生成代码、拦截器与 handler 直接跑在 NATS 上，不需要 `net/http`。一元调用是「一条请求、一条响应」的单消息形态，流式调用使用自建帧协议。它与 `connecthttp` 不是同一条线协议：HTTP 客户端不能直连 NATS 挂载的服务，反之亦然，但两者共用 connect 的流契约、拦截器与生成代码。
+`connectnats` 是 [connect-go v2](https://connectrpc.com) 的 [NATS](https://nats.io) 传输实现。它把流式 RPC 映射成一条由两个 NATS subject 组成的会话，一元则是「一条请求、一条响应」的单消息；connect 的生成代码、拦截器与 handler 直接跑在 NATS 上，不需要 `net/http`。流式调用使用自建帧协议。它与 `connecthttp` 不是同一条线协议：HTTP 客户端不能直连 NATS 挂载的服务，反之亦然，但两者共用 connect 的流契约、拦截器与生成代码。
 
 ## 状态
 
@@ -19,10 +19,10 @@ CI 与 nightly 的运行记录见 [Actions](https://github.com/chenjpu/connectna
 
 ## 特性
 
-- **四种 RPC 形状**：一元、服务端流、客户端流、双向流；传输层在帧之上实现 connect 的 `ClientStream` / `ServerStream` 契约，生成代码与拦截器无需感知 NATS。
+- **四种 RPC 形状**：一元、服务端流、客户端流、双向流；一元是单消息，流式在帧之上实现 connect 的 `ClientStream` / `ServerStream` 契约，生成代码与拦截器无需感知 NATS。
 - **单消息一元**：happy path 2 条消息、1 个 RTT。
-- **显式 `ready` 握手**：服务端先注册请求路由再返回 `reqInbox`，消除「无订阅即丢弃」竞态。
-- **端到端背压**：双向 credit 窗口；慢消费者暴露为 `DataLoss`。
+- **显式 `ready` 握手（流式）**：服务端先注册请求路由再返回 `reqInbox`，消除「无订阅即丢弃」竞态。
+- **端到端背压（流式）**：双向 credit 窗口；慢消费者暴露为 `DataLoss`。
 - **池化订阅**：两侧各一条池，订阅足迹与并发数无关。
 - **可观测性 opt-in**：`WithLogger` / `WithMetrics`，或经 `otelconnect` 接入 OpenTelemetry。
 
@@ -119,6 +119,8 @@ WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，
 | **指标回调不得 panic** | 服务端：NATS 回调 goroutine 没有 recover，panic 终止进程。客户端：构造期 panic 先释放路由与名额、补 `StreamEnded`，再原样抛出，`Close()` 不会阻塞 | 用户 hook 的错误不被库吞掉；服务端 fail-fast，客户端清理后 re-panic |
 
 90 s 是**帧静默**的上界，不是调用总时长：只要两侧保活开启，业务长时间不发数据也不会被误杀（[`docs/pool-registry-audit.md`](docs/pool-registry-audit.md) §4.6）。计时只看是否收到任意帧（含 `ping`），与业务数据无关；`ping` 不占 credit。一元没有保活，所以第 1 条没有等价兜底。
+
+上表中「一元 deadline、handler 契约、keepalive 对称、procedure 来源、指标回调」五条，在 [`docs/production-deployment.md`](docs/production-deployment.md) §1.1 逐条给出了上线前的验收动作；其余三条（keepalive 余量、并发共用、`Shutdown` 残留）的验收见同文 §7、§8。
 
 ### 尺寸与内存预算
 

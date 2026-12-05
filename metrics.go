@@ -35,8 +35,9 @@ type StreamMetrics struct {
 	Server bool
 	// Subscriptions is the number of NATS subscriptions the reporting side owns
 	// when the callback runs: one response pool on a Transport, and one request
-	// pool plus one per service on a Service. It is not the process-wide
-	// connection count.
+	// pool plus one method subscription and one cancellation subscription per
+	// service on a Service. Enabling micro discovery adds the single $SRV.>
+	// subscription. It is not the process-wide connection count.
 	Subscriptions int
 	// StartedAt is when the stream was created (client) or accepted (server).
 	// It is set in StreamStarted and repeated in StreamEnded.

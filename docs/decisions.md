@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v0.2 待发布（ADR-001 ~ ADR-030） |
+| 状态 | v1.0.0 待发布（预览期；ADR-001 ~ ADR-035） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -12,7 +12,7 @@
 
 ## ADR-001 每个 RPC 使用两条独立 subject
 
-> **状态**：两条 subject 的会话模型仍然有效；「每个 RPC 两个订阅」的代价已由 ADR-028（客户端响应池）与 ADR-029（服务端请求池）消除。
+> **状态**：两条 subject 的会话模型对**帧式流**仍然有效；「每个 RPC 两个订阅」的代价已由 ADR-028（客户端响应池）与 ADR-029（服务端请求池）消除。1.0 的单消息一元不建立会话，只有 method subject（请求）与调用方 `respInbox`（响应），没有 `reqInbox`，也不使用本节的两 subject 模型。
 
 **背景**：connect 的 RPC 是多帧会话（请求消息、响应消息、半关闭、终止）。NATS 的 queue group 会把同一 subject 的每条消息分给不同订阅者，若所有帧都在 procedure subject 上，一条流会被拆散到多个实例。
 
@@ -546,6 +546,8 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 ## ADR-029 服务端请求 inbox 池化（Q5b，硬切协议 v2）
 
+> **版本号注（2026-12-05）**：「升到 v2」是原型期编号。1.0 已由「Q4 补充」收口为唯一 v1，池化机制（服务端生成 `reqInbox`、实例级池、每流有界队列）不变；此处只保留历史表述。
+
 **背景**：ADR-028 只消掉了客户端一半的订阅足迹。服务端仍为每个 RPC `ChanSubscribe(reqInbox)`，评审 §2.6 的 `max_subscriptions=64` 悬崖仍会出现在服务端连接上（100 并发只有 64 次成功，其余静默挂到 deadline）。请求 inbox 由客户端在 `open` 中指定，服务端无法在保持 v1 语义的同时复用一条订阅。
 
 **决策**：
@@ -681,7 +683,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 | Q3 | 未知方法的 `Spec.StreamType` | 影响 unknown handler 可用的流形状 | **已关闭**：`Server.Call` 对未知方法固定传 `StreamTypeBidi`（`connect.go:357`），传输层无法覆盖；改为在 reader 内按客户端声明的 `Connect-Stream-Type` 判定请求方向结束，见 protocol.md §5.3 |
 | Q4 | `Mount` 后动态注册 | 需要 `Service.Reload` | **已关闭**：不做；`Mount` 时静态注册，需要变更时重建 `Service`（ADR-014） |
 | Q5a | 客户端响应收件箱多路复用（每 `Transport` 一条通配订阅） | 省掉每个调用 `ChanSubscribe(respInbox)` + flush 的屏障；订阅数 N → 1 | **已完成**（ADR-028）；本机实测每次调用省 11–33µs，真实集群（RTT ≈ 0.25ms）实测 0.40ms/调用、占顺序一元 17–19%，见下方两节「Q5a 收益实测」。**不改线协议**（inbox 已含 3 个 token），后向兼容 |
-| Q5b | 服务端请求收件箱多路复用（每实例一条通配订阅 + 进程内 demux） | 同样省掉服务端 `ChanSubscribe(reqInbox)` + flush | **已完成**（ADR-029）：协议升到 v2 硬切；服务端生成 `routeToken` 并在 `ready` 中返回完整 `reqInbox`；实例级池 + 每流有界队列；v0.1 与 v0.2 不互通 |
+| Q5b | 服务端请求收件箱多路复用（每实例一条通配订阅 + 进程内 demux） | 同样省掉服务端 `ChanSubscribe(reqInbox)` + flush | **已完成**（ADR-029）：服务端生成 `routeToken` 并在 `ready` 中返回完整 `reqInbox`；实例级池 + 每流有界队列。此处「协议升到 v2 硬切」是原型期编号，1.0 已收口为唯一 v1，见「Q4 补充」 |
 | Q6 | 是否内置 unary 重试拦截器 | 幂等方法在 `Unavailable` 时可自动重试 | **已关闭**：不做；重试留在用户侧，传输层保持 at-most-once |
 | Q7 | 是否引入 `Connect-Retryable` header | 让服务端诚实表达「未派发就已拒绝」 | **搁置**（2026-12-02）：暂不引入；只在「尚未派发」时置位，`handler` 执行过则绝不置位。作为可选 header 属于兼容变更，需要时重新评估 |
 | Q8 | v0.2 兼容矩阵的口径（测试边界、`ready` 版本错误码、未知 header 证据、矩阵位置与范围） | 决定 V2-P1-5 的验收物与发布说法的可信度 | **已裁决**（2026-12-02）：A/E/F/G 关闭（v1.0.0 前不考虑兼容性）；B 保持 `Internal` 并补文档与用例；C 维持 `ready` 版本可选；D 不补测试。详见下方「V2-P1-5 兼容矩阵：待裁决项」与「裁决记录」 |
@@ -714,7 +716,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 | | Q5a 客户端（respInbox） | Q5b 服务端（reqInbox） |
 |---|---|---|
-| 改线协议 | 不用：inbox 已有两个动态 token，把「每流一个 nuid」改成「每 `Transport` 一个」→ `_INBOX.<transport>.<stream>.resp`，`validateInbox` 规则不变 | 要：请求 inbox 改由服务端分配并在 `ready` 中返回，`open` 不再携带 `Connect-Request-Subject`；协议升到 v2，v1 `open` 直接被拒 |
+| 改线协议 | 不用：inbox 已有两个动态 token，把「每流一个 nuid」改成「每 `Transport` 一个」→ `_INBOX.<transport>.<stream>.resp`，`validateInbox` 规则不变 | 要：请求 inbox 改由服务端分配并在 `ready` 中返回，`open` 不再携带 `Connect-Request-Subject`；原型期写作「协议升到 v2」，1.0 收口为唯一 v1（见「Q4 补充」） |
 | 主要工作 | 按 subject token demux + 每流有界队列 + 每流 `DataLoss` 记账 | 服务端 `routeToken` 生成与注册表、实例级池 demux、每流有界队列、池丢失/溢出语义 |
 | 主要风险 | 共享 channel 把「慢流只害自己」变成「慢流害所有流」——必须 per-stream 有界队列，只 fail 溢出的那条流 | 背压与终止语义整体重写；`Sub.Dropped()` 从「这条流」变成全局；旧客户端完全不可用 |
 | 前置依赖 | 需要明确「谁释放这条 mux 订阅」：今天 `Transport` 没有 `Close`（ADR-022） | 需要新 ADR，并 supersede ADR-013 的「每流一订阅」 |
@@ -785,7 +787,7 @@ go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
 
 ### Q5 裁决（2026-11-30）
 
-**状态**：Q5a = 已完成（ADR-028）；Q5b = 已完成（ADR-029，协议 v2 硬切）。前置 `Transport.Close`/`Shutdown` 已完成（ADR-027）。
+**状态**：Q5a = 已完成（ADR-028）；Q5b = 已完成（ADR-029）。本节写作时的「协议 v2 硬切」是原型期编号，1.0 已收口为唯一 v1（见「Q4 补充」）。前置 `Transport.Close`/`Shutdown` 已完成（ADR-027）。
 
 **关键更正**：本节早前把 Q5a 的收益说成「只是每次省一次往返，不是省 SUB/UNSUB」，这个说法只在订阅数永远不触顶时成立。评审 §2.6 实测：每次调用在每个节点留下 2.00 条兴趣（K=512 → 两节点各 +1024），`max_subscriptions=64` 时 100 并发只有 64 次成功、36 次**静默挂到 deadline**（服务器只回异步 `-ERR`，连接不断，nats.go 把该错误放在连接级 `LastError()`）。所以订阅池不是优化项，是**并发正确性项**：订阅足迹必须与并发无关。
 
@@ -796,7 +798,7 @@ go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
 - demux 只按 subject token 在进程内查表；每流有界队列（`window + controlSlack`，`window == 0` 时为 `readBuffer + controlSlack`），满时非阻塞地让该流以 `DataLoss` 结束（R11）。控制帧与数据帧共用队列，但容量里为控制帧预留了 `controlSlack`，所以溢出只由数据洪峰造成。服务端复用同一公式；Q5b 没有拆独立控制通道。
 - 池订阅在启动时 fail-fast：flush + 前后 `LastError()` 对比，被拒绝的 SUB 映射为 `PermissionDenied`/`ResourceExhausted`，不把运行期悬崖留到调用时。
 
-**顺序**：Q5a（不改线协议，客户端 0 SUB/调用）→ Q5b（`ready` 返回服务端分配的完整 `reqInbox`，服务端 0 SUB/调用；协议升到 v2，硬切，ADR-029 supersede ADR-013 的每流订阅形态）。
+**顺序**：Q5a（不改线协议，客户端 0 SUB/调用）→ Q5b（`ready` 返回服务端分配的完整 `reqInbox`，服务端 0 SUB/调用；此处「协议升到 v2」是原型期编号，ADR-029 supersede ADR-013 的每流订阅形态；1.0 收口为唯一 v1，见「Q4 补充」）。
 
 ### Q3/Q4 前置实测：外部服务端与 connect HTTP 对比（2026-12-02）
 
@@ -852,6 +854,8 @@ HTTP 一列是临时 module 的探针，不在仓库内；另外两列可用上�
 
 ### Q4 裁决（2026-12-02）：协议版本 3 硬切，不做兼容性设计
 
+> **原型期编号（2026-12-05 注）**：本节与后续 Q3/Q4 小节里的 Q3（一元取消语义）、Q4（协议版本 3）是原型期编号，与「问题与裁决」登记表的 Q3（未知方法 StreamType）、Q4（Mount 动态注册）同名不同义。1.0 已由下方「Q4 补充」收口为唯一 v1，本节仅作历史记录。
+
 **结论**：Unary v3 引入的协议版本 3 与 v2 **不互通、不双解析、不做能力协商**。v3 服务端对 `Connect-Protocol-Version != 3` 的 `open` 直接回 `Unimplemented`；v2 服务端对 v3 的 `open` 同样回 `Unimplemented`。本裁决取代 v0.2 第一阶段评审（2026-11-30；原文为外部归档，不随仓库分发）中 V2-P10 的"双解析路径 / 新旧互通测试"部分。
 
 **理由**：
@@ -870,6 +874,8 @@ HTTP 一列是临时 module 的探针，不在仓库内；另外两列可用上�
 **Q3 的状态**：见下一节。方向已定为 D′，待 V2-P9 实测确认。
 
 ### Q3 讨论材料：取消路径的放大维度（2026-12-02）
+
+> **原型期编号（2026-12-05 注）**：这里的 Q3 指一元取消语义，与登记表的 Q3（未知方法 `Spec.StreamType`）不同义；结论以本文「Q3 补充」与 `protocol.md` §13.3 为准。
 
 **性质**：Q3 的第二个独立维度，讨论材料，非裁决。第一个维度（正常成本，`N = 1/r`）见上一节；本节只讨论投递放大与攻击面，不改变协议、默认值或代码。
 
@@ -1073,14 +1079,14 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 | 事实 | 证据 |
 |---|---|
-| v2 服务端对 `Connect-Protocol-Version != 2` 的 `open` 回 `Unimplemented`，该检查早于其他所有 header；v2 已忽略 `Connect-Request-Subject` | `wire.go:216-235`；`TestServerRejectsVersionOneOpen`（`server_pool_test.go:266`）刻意从 v1 `open` 中删掉 request subject，以证明版本检查在前 |
+| 原型期编号：v2 服务端对 `Connect-Protocol-Version != 2` 的 `open` 回 `Unimplemented`，该检查早于其他所有 header；v2 已忽略 `Connect-Request-Subject`。**1.0 收口后版本号为 1（`header.go:54`），检查逻辑不变** | `wire.go:216-235`；`TestServerRejectsVersionOneOpen`（`server_pool_test.go:266`）刻意从旧版 `open` 中删掉 request subject，以证明版本检查在前 |
 | v0.1.0 服务端对 `version != 1` 的 `open` 同样回 `Unimplemented`，也早于它对 `Connect-Request-Subject` 的必需检查（step 7） | `git show 611766f:wire.go` 的 `openPolicy.validateOpen`：版本在 step 3（`:171`），request subject 在 step 7（`:214-219`）。该 tag 已于 2026-12-02 删除，提交仍在 `main` 历史里 |
 | 未知 `Connect-Frame` → `Internal`；`end` 的未知 JSON 字段忽略 | `protocol.md` §13 第 3、5 条；`TestEndStreamUnknownFields`（`status_test.go:119`） |
 | 不做能力协商、双版本并行或 per-call 订阅兼容路径 | 上方「v0.2 范围裁决（2026-12-01）」；ADR-029 |
 
 由此可得：**v1 客户端 → v2 服务端、v2 客户端 → v1 服务端都停在版本检查，终止码都是 `Unimplemented`**，与 reqInbox 形态无关。该结论只作事实记录，不再作为验收项（见下方 2026-12-02 裁决）。
 
-**裁决（2026-12-02，Q8-A）**：当前没有生产使用，v0.1 与 v0.2 之间不存在需要处理的互通问题；**发布 v1.0.0 之前不考虑兼容性**——不维护双版本、不做能力协商、不承诺跨版本互通、不提供兼容矩阵。版本号只保留「快速失败」作用：任何非 `2` 的 `Connect-Protocol-Version` 在 `open` 处以 `Unimplemented` 拒绝（`wire.go:226-235`），不需要为 v1 构造实现或测试。
+**裁决（2026-12-02，Q8-A）**：当前没有生产使用，v0.1 与 v0.2 之间不存在需要处理的互通问题；**发布 v1.0.0 之前不考虑兼容性**——不维护双版本、不做能力协商、不承诺跨版本互通、不提供兼容矩阵。版本号只保留「快速失败」作用：任何非 `1` 的 `Connect-Protocol-Version` 在 `open` 处以 `Unimplemented` 拒绝（`wire.go:227`；原裁决写作「非 2」，1.0 收口后为 1，见「Q4 补充」），不需要为历史形态构造实现或测试。
 
 #### P1-5-A 互通测试的边界 — 已裁决（不做）
 
@@ -1188,7 +1194,7 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
   - 统计复用 `Metrics.StreamEnded`，没有第二套计数器，也没有高基数标签；每条流只在 `StreamEnded` 上按 procedure 累加一次。
   - 订阅足迹增量固定为每 `Service` +1（`2S+1 → 2S+2`），与并发无关，已由 `TestMicro*` 与 `Service.SubscriptionCount()` 验收；`Shutdown` 归零。
   - 四项冻结口径（发布全部 `Mount` 服务、一条流 = 一次请求、`subscribe: $SRV.>` 加应答发布权限、`Version` 必填、`Internal` 计入错误）在实现前已经定死，没有把待定项带进 1.0.0。
-- **因此**：`CHANGELOG.md` 的 `[0.9.0] / 新增`（预览期标题，1.0.0 时改名）与 README 明确记录 micro 能力，并写清默认关闭、`subscribe: $SRV.>` 前提与 `Version` 必填；发布清单 §1 增加对应证据行。若 1.0.0 之后要扩展口径（例如 client-stream / bidi 的独立计数语义、按服务开关发布），按 v2.x 兼容规则处理，不在 1.0.x 内改。
+- **因此**：`CHANGELOG.md` 的 `[0.9.0]（未发布）/ 新增`（预览期标题，1.0.0 时改名）与 README 明确记录 micro 能力，并写清默认关闭、`subscribe: $SRV.>` 前提与 `Version` 必填；发布清单 §1 增加对应证据行。若 1.0.0 之后要扩展口径（例如 client-stream / bidi 的独立计数语义、按服务开关发布），按 v2.x 兼容规则处理，不在 1.0.x 内改。
 - **发布名推导（2026-12-02 裁决）**：`$SRV` 发布名默认取 service token（proto 的 package + service）并把 `.` 换成 `-`，`/acme.files.v1.FileService/Put` 发布为 `acme-files-v1-FileService`；`MicroServiceInfo.Name` 可覆写，用于缩短或消歧。初版要求发布名本身是单 token，但生成代码的 service token 恒含 `.`，等于适配器对标准 protobuf 服务不可用——实测 `Mount` 直接返回 `InvalidArgument`，属于「发布了但用不了」。推导后仍强制单 token 与 Mount 内唯一：两个 token 归一化到同一个发布名（`a.b.Svc` 与 `a-b.Svc`）时 `Mount` 返回 `InvalidArgument`，因为 `$SRV.PING.<name>` 只能有一个应答，否则监控会把两个实现当成同一服务的两条记录。这是放宽输入校验，不改线协议、不改默认值；`TestMicroDerivesDashedServiceName`、`TestMicroRejectsDuplicatePublishedName`、`TestMicroRenamesService` 覆盖。
 
 ### Q4 补充（2026-12-02）：版本号收回为唯一的 1，1.0.0 冻结
