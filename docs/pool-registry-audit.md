@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 已裁决（2026-12-04，ADR-031–035）；批次 1（A/B/C）、批次 2（F/I/D）与批次 3 的 E/G/H/J/K 完成，证据见 C7–C15 |
+| 状态 | 已完成（2026-12-04，ADR-031–035）；批次 1（A/B/C）、批次 2（F/I/D）与批次 3 的 E/G/H/J/K 全部落地，证据见 C7–C15；跨机器/网络分区真值仍属 P16-H 的未验证边界 |
 | 基线 | `connectnats-go` `3ce6b0a`（本文所有行号都以此为准） |
 | 目标版本 | A–F、I、J 在 `v1.0.0` 冻结前完成；G/H/K 可延后（K 不做则一元只能靠部署文档约束） |
 | 关联 | [design.md](design.md) §12、[protocol.md](protocol.md) §13.3、[stream-lifecycle.md](stream-lifecycle.md)、[production-deployment.md](production-deployment.md) |
@@ -229,6 +229,7 @@ Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己
 - 每条主张单独一次提交（spec + gate + mutant + 证据），避免大 diff 与大锚点漂移。
 - F、I、G 改动源码后，源码锚点变化，默认与夜间两份证据都要重跑；重跑前先确认 `go.mod` 与本地 `nats-server` 版本一致（沿用现有门禁脚本）。
 - 夜间规格只在 D 需要长跑时新增主张，其余进 5 分钟合并门禁。
+- 默认规格同时约束变异逃逸率：`max_escape_rate = 0`、`min_valid_mutants = 19`（夜间规格为 6）。新增变异要同步抬下限，删变异会让门禁失败——这是有意的，防止靠删变异把比率做低；确需容忍的等价变异必须在 `known_survivors` 里登记 id 与理由，且仍计入逃逸率。
 
 ## 7. 批次与依赖
 
@@ -270,4 +271,4 @@ Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己
 - `design.md` §12 已给出 ACL 边界与尺寸公式；本任务把公式变成测试，不重复推导。
 - `production-deployment.md` 已有部署清单；本任务补齐 procedure、deadline、keepalive 对称性、handler 契约与指标回调五类硬规则（§1、§7、§8）。
 - `README.md`「硬限制（用前必读）」是面向使用者的同一组结论，保持与本文 §4.7 一致；本文负责代码锚点与推导，README 负责让人不踩。
-- 本文所有结论都来自 `3ce6b0a` 的代码走读；§5 的门禁落地前，它们不是「已验证」，只是「可执行之前的事实陈述」。
+- 本文的代码锚点仍是 `3ce6b0a`；A–K 落地后，C7–C15 由 `trustlab` 默认规格与夜间规格复跑，证据目录带源码/规格锚点与日志摘要。任何后续代码改动都要重跑两份证据；跨机器/网络分区仍不在证据范围内。
