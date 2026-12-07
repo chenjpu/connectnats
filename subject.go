@@ -144,9 +144,9 @@ func validateInbox(inboxPrefix, subject string, dir direction) error {
 		return errorf(connect.CodeInternal, "inbox %q must not end with '.'", subject)
 	}
 	tokens := strings.Split(subject[len(prefix):], ".")
-	// <nuid>.<streamToken>.<direction>
+	// <poolToken>.<streamToken>.<direction>
 	if len(tokens) < 3 {
-		return errorf(connect.CodeInternal, "inbox %q must be %s<nuid>.<stream>.<dir>", subject, prefix)
+		return errorf(connect.CodeInternal, "inbox %q must be %s<pool>.<stream>.<dir>", subject, prefix)
 	}
 	for _, token := range tokens {
 		if token == "" {

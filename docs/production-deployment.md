@@ -89,7 +89,7 @@
 
 ### 2.5 取消边界
 
-取消 subject 是 `<prefix>.<service>._cancel.<streamID>`，`streamID` 从请求的 `Reply` 推导，不携带调用者身份。服务端验 service token，但它只是作用域、不是凭据。
+取消 subject 是 `<prefix>.<service>._cancel.<streamID>`，`streamID` 从请求的 `Reply` 推导，不携带调用者身份。`streamID` 本身是 128 位随机串（ADR-036），猜不到；但这不构成边界——能看到 `Reply` 的旁观者已经拿到了它。服务端验 service token，它只是作用域、不是凭据。
 
 能取消的前提是「看得到请求 + 能写目标服务的 `_cancel.>`」。生产上靠账号与 ACL 约束：
 

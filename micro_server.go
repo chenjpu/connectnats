@@ -43,10 +43,13 @@ const (
 // single $SRV.> subscription and dispatches by token, so the footprint is one
 // subscription regardless of how many services the Mount publishes (ADR-028).
 type microServer struct {
-	opts       *options
-	instanceID string
-	plan       *microPlan
-	recorder   *microRecorder
+	opts *options
+	// id is what PING, INFO, and STATS report as the service id. It is drawn
+	// independently of the routing instanceID so monitoring traffic cannot
+	// reveal a token that names a request inbox.
+	id       string
+	plan     *microPlan
+	recorder *microRecorder
 }
 
 // dispatch is the NATS callback for the $SRV.> subscription.
@@ -70,7 +73,7 @@ func (m *microServer) dispatch(msg *nats.Msg) {
 	case microPingVerb:
 		encode = func(service *microService) ([]byte, error) {
 			return json.Marshal(micro.Ping{
-				ServiceIdentity: service.identity(m.instanceID),
+				ServiceIdentity: service.identity(m.id),
 				Type:            micro.PingResponseType,
 			})
 		}
@@ -81,7 +84,7 @@ func (m *microServer) dispatch(msg *nats.Msg) {
 				endpoints = append(endpoints, endpoint.info)
 			}
 			return json.Marshal(micro.Info{
-				ServiceIdentity: service.identity(m.instanceID),
+				ServiceIdentity: service.identity(m.id),
 				Type:            micro.InfoResponseType,
 				Description:     service.description,
 				Endpoints:       endpoints,
@@ -121,7 +124,7 @@ func (m *microServer) targets(tokens []string) []*microService {
 			return []*microService{service}
 		}
 	case 4:
-		if service, ok := m.plan.byName[tokens[2]]; ok && tokens[3] == m.instanceID {
+		if service, ok := m.plan.byName[tokens[2]]; ok && tokens[3] == m.id {
 			return []*microService{service}
 		}
 	}
@@ -214,7 +217,7 @@ func (m *microServer) stats(service *microService) micro.Stats {
 		endpoints = append(endpoints, stats)
 	}
 	return micro.Stats{
-		ServiceIdentity: service.identity(m.instanceID),
+		ServiceIdentity: service.identity(m.id),
 		Type:            micro.StatsResponseType,
 		Started:         m.recorder.started,
 		Endpoints:       endpoints,

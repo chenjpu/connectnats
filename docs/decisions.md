@@ -674,6 +674,20 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 ---
 
+## ADR-036 所有路由标识改用 `crypto/rand.Text()`
+
+**背景**：外部评审 S1 指出，`routeToken`、`instanceToken`、客户端 `streamID`、客户端池前缀与 micro 实例 id 全部来自同一个 `nuid` 生成器（`server_dispatch.go:115`、`server.go:175`、`client_stream.go:177`、`unary_client.go:113`、`transport.go:148`）。NUID 的形状是「每进程一个随机前缀 + 固定步长递增的序列」：同一进程的所有 ID 共享前缀，序列步长来自 `math/rand`，合法调用者只要打开两条自己的流就能从 `ready` 里取到样本，还原步长并推算别人下一个 token。`decisions.md` 原文（「随机前缀约 96 位，暴破不可行」）只对外部旁观者成立，对同为合法调用者的攻击者不成立；前缀在它自己的 `ready` 里已经给出。此外 micro 回复里的 `id` 与路由实例 token 同源，等于白送一个序列样本。
+
+**决策**：新增 `randomToken()`（`token.go`），实现为 `crypto/rand.Text()`：128 位 CSPRNG，编码成 26 个 base32 字符，全部是合法 subject token 字符。五个路由来源全部改用它；micro 的 `id` 单独生成（`Service.microID`），与路由用的 `instanceID` 不同源。CSPRNG 失败直接 panic——没有不可预测标识，inbox 隔离就不成立，静默降级会重新打开这个洞。
+
+**证据**：`TestTokenShape`（长度与字符集）、`TestTokenNoCollision`（4096 次抽样无重复）、`TestTokensNotPredictableFromSamples`（端到端取客户端流 token、服务端 route token、多个池前缀、实例 token 与 discovery id，断言任意两个不共享 12 字符前缀——这正是「共享前缀 + 递增序列」的签名，改回 `nuid.Next()` 即失败）、`TestMicroIDIsNotARoutingToken`（discovery id 不出现在池前缀里）。trustlab gate `token-random` 锚定源码路径，claim C18。
+
+**后果**：协议 v1 不变，只是把「22 字符以上不可预测随机串」落成具体实现（26 字符）；inbox 语法、ACL 规则、订阅数都不变。代价是每次建流多一次 `crypto/rand` 读取（本机纳秒级，未单独计入基准）。1.0 之后任何「让 token 可复现」的优化都算破坏安全前提，不能进。
+
+**已否决**：只换服务端 `routeToken`（客户端 `streamID` 仍可预测，一元取消键仍能被推算）；保留 nuid 但加进程级随机盐（仍是递增序列，观察到两条样本即可还原）；把 CSPRNG 失败降级为 `time.Now` 派生值（可预测，且失败时恰恰最不该降级）。
+
+---
+
 ## 问题与裁决
 
 | 编号 | 问题 | 影响 | 状态 |
@@ -1047,7 +1061,9 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 2. `dispatchCancel` 只用 `streamID` 查 `cancelRoutes`，不校验 subject 里的服务 token；`cancelRoutes` 按实例共享，所以同一连接挂载多个服务时，向服务 A 的取消子树发布可以命中服务 B 的调用。
 3. 取消只在调用仍存活时生效（`!sent && !aborted`）；响应发出之后到达的取消被丢弃。暴露窗口就是调用持续时间。
 
-**攻击者需要什么**：能连上同一个 NATS 服务器、能 subscribe 服务 subject（读到 `Reply`）、能 publish `_cancel.>`。不需要猜 `streamID`——nuid 的随机前缀约 96 位，暴破不可行，观察才是路径；也不需要知道哪个副本持有调用，广播会到达所有副本。
+**攻击者需要什么**：能连上同一个 NATS 服务器、能 subscribe 服务 subject（读到 `Reply`）、能 publish `_cancel.>`。不需要猜 `streamID`——请求的 `Reply` 直接把它交出来，暴破从来不是路径；也不需要知道哪个副本持有调用，广播会到达所有副本。
+
+> 2026-12-07 更正：这段话原先写「nuid 的随机前缀约 96 位，暴破不可行，观察才是路径」。核对 `nuid@v1.0.1` 后，前缀的实际熵约 71 bit，且同一进程的 ID 共享前缀、序列按固定步长递增，所以「观察」不只是看到自己的 `Reply`，合法调用者从两条自己的流就能推出别人的 token。ADR-036 已把所有路由标识改成 `crypto/rand.Text()`，这条推算路径随之消失；但本节的结论不变——取消不绑定调用者身份，能看到 `Reply` 就能重放，真正的边界仍然是账号与 ACL。
 
 **影响**：服务端的 handler 被中止，这次调用在服务端指标里记为 `Canceled`。**受害者客户端收不到任何消息**：对端取消不发响应（v2 与 v3 都是这个约定，理由是正常取消时调用者本地已经结束，`server_stream.go` 的注释就是「the client is gone」）。v2 里这个假设基本成立——取消目标只经 `ready` 交给调用者，旁观者拿不到 `routeToken`；v3 里取消键随请求广播，假设可能不成立，于是被冒名取消的一方只能等自己的 deadline，没有 deadline 就一直等。重复发送不改变结果（首次之后幂等），但每条仍会被所有副本各处理一次，放大只体现在 CPU。除「工作被中断」外不泄露内容：取消消息不读 body，服务端也不回任何东西。
 

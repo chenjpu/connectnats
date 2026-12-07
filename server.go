@@ -25,7 +25,6 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nuid"
 )
 
 // ProtocolName is the value this transport reports in
@@ -70,9 +69,13 @@ type Service struct {
 	// ready. In the frame form the server owns the request inbox, so credit, cancel,
 	// and close-send can only reach the instance that accepted the open.
 	//
-	// instanceID is the same instanceToken; the micro discovery adapter reports
-	// it as the service id, and started is the Mount time it reports in STATS.
+	// instanceID roots poolPrefix, so it is a routing token: every request
+	// inbox this instance hands out starts with it. microID is a separate token
+	// the discovery adapter publishes as the service id; keeping the two apart
+	// means reading $SRV responses never reveals a routing token. started is the
+	// Mount time the adapter reports in STATS.
 	instanceID string
+	microID    string
 	started    time.Time
 	poolPrefix string
 	poolSub    *nats.Subscription
@@ -164,15 +167,19 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 	sort.Strings(services)
 
 	var plan *microPlan
+	var microID string
 	if opts.micro != nil {
 		plan, err = newMicroPlan(opts, byService)
 		if err != nil {
 			return nil, err
 		}
+		// The id a monitor sees must not be the token an inbox is addressed
+		// with, so discovery gets its own random value.
+		microID = randomToken()
 	}
 
 	started := time.Now().UTC()
-	instanceID := nuid.Next()
+	instanceID := randomToken()
 	var recorder *microRecorder
 	if plan != nil {
 		recorder = newMicroRecorder(plan, started)
@@ -192,6 +199,7 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		sem:        newCallLimiter(opts.maxConcurrent),
 		keepalive:  newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout, opts.streamIdleTimeout),
 		instanceID: instanceID,
+		microID:    microID,
 		started:    started,
 		poolPrefix: opts.inboxPrefix + "." + instanceID + ".",
 		poolFrames: make(chan *nats.Msg, poolQueueCapacity(opts)),
@@ -241,10 +249,10 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 	// reply per instance. The callback only reads the immutable plan.
 	if plan != nil {
 		control := &microServer{
-			opts:       opts,
-			instanceID: instanceID,
-			plan:       plan,
-			recorder:   recorder,
+			opts:     opts,
+			id:       microID,
+			plan:     plan,
+			recorder: recorder,
 		}
 		microSub, microErr := conn.Subscribe(microControlPrefix+".>", control.dispatch)
 		if microErr != nil {

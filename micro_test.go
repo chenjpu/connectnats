@@ -211,7 +211,7 @@ func TestMicroPing(t *testing.T) {
 	for _, subject := range []string{
 		"$SRV.PING",
 		"$SRV.PING." + microTestService,
-		"$SRV.PING." + microTestService + "." + service.instanceID,
+		"$SRV.PING." + microTestService + "." + service.microID,
 	} {
 		raw := microRequest(t, conn, subject)
 		var ping micro.Ping
@@ -224,8 +224,8 @@ func TestMicroPing(t *testing.T) {
 		if ping.Name != microTestService {
 			t.Errorf("%s name = %q, want %q", subject, ping.Name, microTestService)
 		}
-		if ping.ID != service.instanceID {
-			t.Errorf("%s id = %q, want %q", subject, ping.ID, service.instanceID)
+		if ping.ID != service.microID {
+			t.Errorf("%s id = %q, want %q", subject, ping.ID, service.microID)
 		}
 		if ping.Version != "1.2.3" {
 			t.Errorf("%s version = %q, want 1.2.3", subject, ping.Version)
@@ -425,7 +425,7 @@ func TestMicroIgnoresForeignNames(t *testing.T) {
 		"$SRV.STATS.other",
 		"$SRV.NOPE",
 		"$SRV.NOPE." + microTestService,
-		"$SRV.PING." + microTestService + "." + service.instanceID + ".extra",
+		"$SRV.PING." + microTestService + "." + service.microID + ".extra",
 	} {
 		if _, err := conn.Request(subject, nil, microMissTimeout); !errors.Is(err, nats.ErrTimeout) {
 			t.Errorf("%s = %v, want a timeout", subject, err)
@@ -516,8 +516,8 @@ func TestMicroDerivesDashedServiceName(t *testing.T) {
 	if ping.Name != want {
 		t.Errorf("PING name = %q, want %q", ping.Name, want)
 	}
-	if ping.ID != service.instanceID {
-		t.Errorf("PING id = %q, want %q", ping.ID, service.instanceID)
+	if ping.ID != service.microID {
+		t.Errorf("PING id = %q, want %q", ping.ID, service.microID)
 	}
 
 	var info micro.Info

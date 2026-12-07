@@ -60,7 +60,7 @@ respInbox    : <inboxPrefix>.<transportToken>.<streamToken>.resp
 - `instanceToken` 为每个服务端 `Service` 一个的 22 字符以上不可预测随机串，在 `Service` 生命周期内不变。
 - `routeToken` 为每个 RPC 一个的 22 字符以上不可预测随机串，**由服务端生成**。客户端不能选择或碰撞它，因此一次 `open` 无法把后续帧路由到另一个调用。
 - `transportToken` 为每个客户端 `Transport` 一个的 22 字符以上不可预测随机串，在 `Transport` 生命周期内不变。它把同一个 `Transport` 的全部响应 inbox 聚到 `<inboxPrefix>.<transportToken>.*.resp` 下，使客户端只需一条通配订阅（§2.2）。
-- `streamToken` 为每个 RPC 一个的 22 字符以上不可预测随机串（推荐 NUID 或 16 字节 base32）。
+- `streamToken` 为每个 RPC 一个的 22 字符以上不可预测随机串。实现固定为 `crypto/rand.Text()`：128 位 CSPRNG，26 个 base32 字符；同一生成器也用于 `instanceToken`、`routeToken` 与 `transportToken`，互相独立（ADR-036）。
 
 > `reqInbox` 由服务端生成，服务端实例级池订阅 `<inboxPrefix>.<instanceToken>.*.req` 加每调用一个 `routeToken`，因此订阅足迹与并发无关（§2.2）。客户端在 `open` 里给出的 `Connect-Request-Subject` 被忽略：请求路由不能再由对端选择，否则一次 `open` 就能把后续帧投到另一个调用的通道上。一元调用没有请求方向的后续帧，也就不需要 `reqInbox`（§13.1）。
 
@@ -782,6 +782,8 @@ server: ← end
 - 方法名以 `_cancel/` 开头（例如 `/svc/_cancel/status`）时，subject 会落进取消子树：每一条取消广播都会同时被当作一次该方法的调用。`Mount` 直接以 `InvalidArgument` 拒绝这种注册（`TestMountReservesTheCancelSubtree`）；名字恰好是 `_cancel` 的方法仍然合法。
 - Proto 侧挡不住这条：`protoc` 接受以 `_` 开头的标识符（实测 `rpc _cancel` 编过，描述符与生成代码都保留 `_cancel`），但 `buf lint` 的 STANDARD 规则要求 PascalCase 并报错。规范工具链会劝退、`protoc` 不会、手写 `connect.Spec` 更不会，所以校验只能落在 `Mount`。
 - 服务名中不得出现 `._cancel.` 这一段（服务名允许含点）。它不会影响路由，但会让取消 subject 出现两个 `_cancel` 标记；当前实现取最后一个标记，因此只是可读性问题。
+
+**标识不可预测**：本节的 `streamID` 就是 `respInbox` 的 `streamToken`（一元）或服务端生成的 `routeToken`（流式），两者都是 `crypto/rand.Text()` 的 128 位随机串（§2.1、ADR-036）。因此“猜下一个 token”不是路径：旁观者要么直接读到请求的 `Reply`，要么无从上手。这并不改变本节的结论——取消不绑定调用者身份，能看到 `Reply` 且能写目标服务 `_cancel.>` 的发布者照样可以伪造，边界仍在 NATS 账号与 ACL。
 
 1.0.0 固定为上表第 2 行（一元 = 服务级取消广播），理由是去掉 `ready` 屏障正是单消息一元的收益来源；消息数与饱和吞吐的门槛（≥1.6×、顺序延迟不回归）与实测见 `decisions.md` 的「Q3 实测结论」一节。
 

@@ -19,7 +19,6 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nuid"
 )
 
 // dispatch handles one open frame delivered on the subscription for service.
@@ -112,7 +111,7 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 	// The server owns the request inbox: the client learns the full subject
 	// from ready. The token is server-generated so a client cannot choose (or
 	// collide with) another call's routing key.
-	routeToken := nuid.Next()
+	routeToken := randomToken()
 	reqInbox := s.poolPrefix + routeToken + "." + inboxRequestSuffix
 	stream := newServerStream(
 		s, req, spec, singleRequest, requestCoding, responseCoding,

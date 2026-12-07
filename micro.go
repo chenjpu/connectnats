@@ -282,14 +282,14 @@ func validateMicroServiceName(name string) error {
 // identity returns the fields shared by PING, INFO, and STATS. nats.go/micro
 // normalizes a nil service metadata map to {}, and monitors compare that shape,
 // so the adapter does the same instead of emitting null.
-func (s *microService) identity(instanceID string) micro.ServiceIdentity {
+func (s *microService) identity(id string) micro.ServiceIdentity {
 	metadata := maps.Clone(s.metadata)
 	if metadata == nil {
 		metadata = map[string]string{}
 	}
 	return micro.ServiceIdentity{
 		Name:     s.name,
-		ID:       instanceID,
+		ID:       id,
 		Version:  s.version,
 		Metadata: metadata,
 	}

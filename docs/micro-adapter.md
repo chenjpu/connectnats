@@ -111,7 +111,7 @@ $SRV.<verb>.<name>.<id>        → 仅当 name 与 id 都匹配时应答
 | 字段 | 来源 |
 |---|---|
 | `name` | `Mount` 的 service token（`splitProcedure` 的第一段） |
-| `id` | `Service` 的实例 token（现有 NUID，22 字符以上） |
+| `id` | 每次 `Mount` 单独生成的 26 字符随机串（`crypto/rand.Text()`），与路由用的实例 token 不同源；monitor 读到的 id 不能用来拼 inbox（ADR-036） |
 | `version` | 选项提供；未提供则 `Mount` 返回配置错误 |
 | `metadata` | 选项提供，按服务可覆盖 |
 | `description` | 选项提供，按服务可覆盖 |

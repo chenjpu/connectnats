@@ -65,7 +65,7 @@ func TestMicroWireShapePing(t *testing.T) {
 	got := microRequest(t, conn, "$SRV.PING."+microTestService)
 	want := fmt.Sprintf(
 		`{"name":"%s","id":"%s","version":"1.2.3","metadata":{"team":"rpc"},"type":"%s"}`,
-		microTestService, service.instanceID, micro.PingResponseType,
+		microTestService, service.microID, micro.PingResponseType,
 	)
 	if string(got) != want {
 		t.Errorf("PING payload = %s\nwant            %s", got, want)
@@ -80,7 +80,7 @@ func TestMicroWireShapePingEmptyMetadata(t *testing.T) {
 	got := microRequest(t, conn, "$SRV.PING."+microTestService)
 	want := fmt.Sprintf(
 		`{"name":"%s","id":"%s","version":"1.2.3","metadata":{},"type":"%s"}`,
-		microTestService, service.instanceID, micro.PingResponseType,
+		microTestService, service.microID, micro.PingResponseType,
 	)
 	if string(got) != want {
 		t.Errorf("PING payload = %s\nwant            %s", got, want)
@@ -110,7 +110,7 @@ func TestMicroWireShapeInfo(t *testing.T) {
 	}
 	want := fmt.Sprintf(
 		`{"name":"%s","id":"%s","version":"1.2.3","metadata":{},"type":"%s","description":"test service","endpoints":[%s]}`,
-		microTestService, service.instanceID, micro.InfoResponseType, endpoints.String(),
+		microTestService, service.microID, micro.InfoResponseType, endpoints.String(),
 	)
 	if string(got) != want {
 		t.Errorf("INFO payload = %s\nwant            %s", got, want)

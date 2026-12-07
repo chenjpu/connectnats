@@ -37,7 +37,7 @@
 | R-P0-03 | 中 | 序号/发送计数在可失败步骤前推进：`encodeMetadata`/`publishLocked` 失败后 seq 已消耗，重试被判 `DataLoss` | 自查 | `server_stream.go:568-619`、`client_stream.go:358-368` | A | 已修 |
 | R-P0-04 | 高 | `Mount` 期间数据竞态：先建订阅，后无锁写 `subs`/`poolSub`/`opts.metrics`，回调并发读 | 外部 C1 | `server.go:186-245`、`server_dispatch.go:126`、`server.go:376-384` | B-1 | 已修 |
 | R-P0-05 | 中 | credit 发布失败后不回滚，发送方可能永久停滞；ping 未无条件携带累计 consumed | 外部 C2 | `client_stream.go:544-580/668/713-726`、`server_stream.go:494-500/696-710`、`flow.go:105-115` | D | 待办 |
-| R-P0-06 | 高 | 路由 token 可预测：`routeToken`/`instanceID`/`streamID`/池前缀全部来自同一 `nuid` 生成器，合法调用者可从 `ready` 取样本还原步长 | 外部 S1 | `server_dispatch.go:115`、`server.go:174`、`client_stream.go:171`、`unary_client.go:112`、`transport.go:144` | C | 待办 |
+| R-P0-06 | 高 | 路由 token 可预测：`routeToken`/`instanceID`/`streamID`/池前缀全部来自同一 `nuid` 生成器，合法调用者可从 `ready` 取样本还原步长 | 外部 S1 | `server_dispatch.go:115`、`server.go:175`、`client_stream.go:177`、`unary_client.go:113`、`transport.go:148` | C | 已修 |
 
 ### 2.2 P1（1.0 范围内修，或先文档写死）
 
@@ -138,7 +138,9 @@
 |---|---|---|
 | C-1 R-P0-06 | 新增 `randomToken()`（`crypto/rand.Text()`，26 字符 base32），替换 `routeToken`/`instanceID`/`streamID`/池前缀；micro `id` 单独生成 | `TestTokensNotPredictableFromSamples`、`TestTokenShape`、`TestTokenNoCollision` |
 | C-2 R-P1-06（id 部分） | micro `id` 与路由 token 不同源 | micro 用例断言 `id` 不出现在路由 subject |
-| C-3 文档 | `protocol.md §13.3`、`production-deployment.md §2.5`、`decisions.md` 威胁结论改为「nuid 前缀共享 + 步长可推」 | 锚点复核；协议 v1 不变 |
+| C-3 文档 | `protocol.md §2.1/§13.3`、`production-deployment.md §2.5`、`decisions.md` 威胁结论更正为「nuid 前缀共享 + 步长可推」，并新增 ADR-036 | 锚点复核；协议 v1 不变 |
+
+状态：已修（2026-12-07）。`randomToken()` 的实现是 `crypto/rand.Text()`（标准库，无新依赖）；micro `id` 拆成 `Service.microID`，`instanceID` 只留在路由路径。如实记录：不可预测性无法用行为测试证明，`TestTokensNotPredictableFromSamples` 能自动判定的只是「共享前缀 + 递增序列」这个旧形状，真正的保证由 gate `token-random` 锚定 `token.go` 的源码路径（claim C18）。
 
 提交：`fix: draw routing tokens from crypto/rand`
 
@@ -205,7 +207,7 @@
 | D | `ping-always-consumed` | `client_stream.go`/`server_stream.go` | `TestPingCarriesConsumedWhenWindowLimited` | → 27 |
 | E | `ready-inbox-prefix-check` | `client_stream.go` | 伪造前缀 `ready` 用例 | → 28 |
 
-- token 随机性无法用文本变异表达，改用 **gate + claim**：`TestTokensNotPredictableFromSamples` 进默认规格，claim 记入 `C16`。
+- token 随机性无法用文本变异表达，改用 **gate + claim**：`TestTokenShape`/`TestTokenNoCollision`/`TestTokensNotPredictableFromSamples`/`TestMicroIDIsNotARoutingToken` 进默认规格，gate `token-random` 锚定 `token.go`，claim 记入 `C18`。
 - `Mount` 的竞态是顺序性质（`opts` 在首个可投递订阅前定稿、pool 先于方法订阅、`subs`/`poolSub` 在 `mu` 下），单条文本变异无法表达；改用 gate `mount-race`（`TestMountConcurrentOpenRace` 在 `-race` 下运行）+ claim `C17` 锚定，理由与 token 随机性相同。
 - 新增 claim：`C16` 回调一次性、`C17` Mount 安全、`C18` token 不可预测、`C19` credit 不丢失、`C20` 输入有界、`C21` 调用与空闲有界。
 - B-2 的两个新选项由 gate `lifetime-bounds` + claim `C21` 锚定，不加变异；因此下表 D→26/27、E→28 的编号不变。

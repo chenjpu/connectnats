@@ -25,7 +25,6 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nuid"
 )
 
 const (
@@ -110,7 +109,7 @@ func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryC
 		return nil, err
 	}
 	service, _, _ := splitProcedure(spec.Procedure)
-	streamID := nuid.Next()
+	streamID := randomToken()
 	call := &unaryCall{
 		t:             t,
 		opts:          t.opts,

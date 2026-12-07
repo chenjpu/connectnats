@@ -32,6 +32,8 @@
 - **客户端响应池也读取 `subscription.Dropped()`**：服务端请求池早已在计数增长时把在飞调用以 `DataLoss` 结束，客户端响应池此前完全没有读，属于同一 nats.go 行为的两端不对称。现在两侧共用同一条累计计数规则和同一段订阅建立代码；丢弃只作废在飞调用，池继续服务新调用。与 `DeadlineExceeded` 的区分、以及「安静的池不轮询」这一限制写入 `docs/observability.md` §8。
 - **终止矩阵补齐，并发现两处真实不一致**：`termination_matrix_test.go` 覆盖四种流型 × 五种本地终止原因（deadline / cancel / 连接关闭 / `Service.Shutdown` / `Transport.Close`），每个格子断言调用者 code、双端 `StreamStarted`/`StreamEnded` 各一次、handler 的退出时机，以及 `Shutdown` + `Close` 后一元计数、帧流、取消路由、池路由与订阅全部归零。矩阵暴露：(1) 一元调用被 `Transport.Close`/`Shutdown` 中止时只做本地清理、不发布 `_cancel`，handler 会跑到 deadline 或 `Service.Shutdown`，而帧形态会通知对端——现在 `unaryCall.abort` 发布同一条 best-effort 取消；(2) 一元对端取消的 `StreamEnded` 经 `connectErrorOf(context.Canceled)` 变成 `Unknown`，现在记 `Canceled`。不改变线格式与默认值；矩阵、注册表清单与已声明缺口（单消息一元 + 连接断开只能等 deadline/`Shutdown`）见 [`docs/stream-lifecycle.md`](docs/stream-lifecycle.md)。
 
+- **所有路由标识改用 `crypto/rand.Text()`**：`instanceToken`、`routeToken`、客户端 `streamID`、每 `Transport` 的池前缀与 micro 实例 id 不再来自 `nuid`。NUID 是「每进程一个随机前缀 + 固定步长递增序列」，合法调用者打开两条自己的流就能从 `ready` 采样并推算别人的下一个 token；micro 回复的 `id` 还与路由 token 同源。现在每个标识都是 128 位 CSPRNG 编码的 26 字符 base32，micro `id` 单独生成。线协议不变（仍是「22 字符以上不可预测随机串」），inbox 语法与 ACL 规则不变；CSPRNG 失败直接 panic，不降级。详见 ADR-036。
+
 ### 新增
 
 - `connectnats.ProtocolName`：`CallInfo.Protocol` 的公开常量（值 `nats`），按协议分支的拦截器与指标不再需要硬编码字符串。

@@ -35,10 +35,10 @@
 
 | 注册表 | 键的来源 | 唯一写入点 | 删除点 | 数量上界 |
 |---|---|---|---|---|
-| `Service.poolRoutes` (`server.go:90`) | **服务端生成**的 nuid（`server_dispatch.go:115`） | `register` (`server_dispatch.go:198`) | `server_stream.go:841` | ≤ 活跃流数 ≤ `maxConcurrent` |
+| `Service.poolRoutes` (`server.go:90`) | **服务端生成**的 `randomToken()`（`server_dispatch.go:115`） | `register` (`server_dispatch.go:198`) | `server_stream.go:841` | ≤ 活跃流数 ≤ `maxConcurrent` |
 | `Service.streams` (`server.go:100`) | `*serverStream` 指针 | 同上 `:197` | `finish` (`server_dispatch.go:206`) | 同上 |
-| `Service.cancelRoutes` (`server.go:94`) | **客户端自选**的 streamID（`unary_server.go:48-75`） | `registerUnary` (`unary_server.go:485`) | `unregisterUnary` (`unary_server.go:492`) | 同上 |
-| `Transport.routes` / `streams` | **客户端生成**的 nuid（`client_stream.go:171`、`unary_client.go:100`） | `attach` (`transport.go:505-506`) | `detach` (`transport.go:512-519`) | 本地 `maxConcurrent` |
+| `Service.cancelRoutes` (`server.go:94`) | **客户端生成**的 streamID（`unary_client.go:113`） | `registerUnary` (`unary_server.go:485`) | `unregisterUnary` (`unary_server.go:492`) | 同上 |
+| `Transport.routes` / `streams` | **客户端生成**的 `randomToken()`（`client_stream.go:177`、`unary_client.go:113`） | `attach` (`transport.go:505-506`) | `detach` (`transport.go:512-519`) | 本地 `maxConcurrent` |
 | `Transport.subjects` | 本地传入的 procedure 字符串 | `subjectFor` (`transport.go`) | **无**（生命周期 = Transport） | **上限 4096**（ADR-033；超限后不缓存，见 §4.4） |
 
 服务端的并发名额由 `newCallLimiter(opts.maxConcurrent)` 统一持有（`server.go:181`），一元与帧式**共用同一个信号量**：`acquire()` 在 `register`/`registerUnary` 之前（`server_dispatch.go:104→121`、`unary_server.go:630→644`），失败路径立刻 `release()`。这是「先占名额、再建条目」的硬顺序。
@@ -172,7 +172,7 @@
 Go 没有终止 goroutine 的原语，唯一能让 handler 结束的是它自己返回。看似可行的替代是「到期后由库强制删除路由、释放名额」，但它有三个无法同时满足的代价：
 
 - **误伤**：库分不清「handler 在做长尾工作」和「handler 已死循环」，强删会把正常的长调用一起判死。
-- **串话**：一元响应 subject 由客户端侧的 streamID 派生；删除后 handler 若再 `Send`，而该 ID 又被新调用复用，响应会投递给错误的调用方。帧式按服务端 nuid 分发，风险小一些，但两套路径不应有两种语义。
+- **串话**：一元响应 subject 由客户端侧的 streamID 派生；删除后 handler 若再 `Send`，而该 ID 又被新调用复用，响应会投递给错误的调用方。本库的 streamID 已是随机串（ADR-036），碰撞可以忽略，但一元 ID 仍由客户端提供，恶意客户端可以故意复用；帧式按服务端生成的 route token 分发，没有这个入口。两套路径不应有两种语义。
 - **更糟的上界**：释放名额后真实 goroutine 数不再受 `maxConcurrent` 约束，泄漏从「1024 个条目」变成「无界 goroutine」，后者更难收拾。
 
 因此只做三件不改变语义的事：**上界**（名额与条目都停在 `maxConcurrent`，最多耗尽一个服务，C3 门禁）、**观测**（`Shutdown(ctx)` 超时记录残留数，任务 D / ADR-032）、**契约**（handler 必须尊重 ctx，部署清单硬规则，任务 J）。这一条接受为已知边界，不设「待修复」。

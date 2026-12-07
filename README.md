@@ -167,8 +167,8 @@ core NATS 是 at-most-once，传输层无法判断业务是否已执行。调用
 - **一元是单消息形态**：handler 不 `Send` 时服务端报 `Unimplemented`；`Send` 第二条被丢弃并返回 `io.EOF`，客户端看到第一条成功响应。connecthttp 是在客户端发现多条响应时才报 `Unimplemented`，这里无法回写该判定。
 - **负载均衡按调用分**：一元逐次经 queue group，流一旦 `open` 就粘在接单实例；无订阅者时 nats-server 回 `503`，映射为 `Unavailable`。
 - **拦截器不要假设 HTTP 字段**：`CallInfo.Protocol` 是 `nats`，`PeerAddr` 为空，`TransportInfo` 是 `*ClientInfo` / `*ServerInfo`；详见 [`docs/design.md`](docs/design.md)。
-- 不实现 NATS micro 的服务注册与端点模型（`micro.AddService`）；只提供默认关闭的 `$SRV` 发现与统计适配器（`WithMicroDiscovery`），不替代 NATS 自身的鉴权、TLS 与账号体系。
-- **取消依赖 ACL**：调用方需 `publish: <prefix>.<service>._cancel.>`；方法名不得以 `_cancel/` 开头（`Mount` 以 `InvalidArgument` 拒绝）；取消不绑定调用者身份，边界见 [`docs/production-deployment.md`](docs/production-deployment.md) §2.5。
+- 不实现 NATS micro 的服务注册与端点模型（`micro.AddService`）；只提供默认关闭的 `$SRV` 发现与统计适配器（`WithMicroDiscovery`），不替代 NATS 自身的鉴权、TLS 与账号体系。`$SRV` 回复里的 `id` 是独立生成的随机串，与路由用的实例 token 不同源，monitor 读不到可拼 inbox 的标识。
+- **取消依赖 ACL**：调用方需 `publish: <prefix>.<service>._cancel.>`；方法名不得以 `_cancel/` 开头（`Mount` 以 `InvalidArgument` 拒绝）；取消不绑定调用者身份，边界见 [`docs/production-deployment.md`](docs/production-deployment.md) §2.5。所有 inbox 标识（实例、路由、流、池前缀）都由 `crypto/rand.Text()` 生成，旁观者猜不到下一个，但这是防瞎猜而不是防重放：能看到请求 `Reply` 的人已经拿到了取消键。
 - 账号 ACL 用 `allow_responses` 时默认每个请求只允许 1 个响应，服务端流/双向流需放宽 `max`。流式调用的请求 inbox 由服务端分配，客户端还需 `publish: <inboxPrefix>.>`（或收窄到 `*.req` 子树），因为后续帧不再是对 `open` 的响应；一元调用不需要这两项。
 
 ## 可观测性

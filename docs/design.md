@@ -207,7 +207,7 @@ respInbox:  _INBOX.<transportToken>.<streamToken>.resp
 | Header | 出现帧 | 语义 |
 |---|---|---|
 | `Connect-Protocol-Version` | 单消息请求（必需）/open（必需）/ready（可选回显） | Connect-over-NATS 协议版本，本文为 `1` |
-| `Connect-Stream` | open | 流 ID（NUID/随机串） |
+| `Connect-Stream` | open | 流 ID（26 字符 base32 随机串，`crypto/rand.Text()`） |
 | `Connect-Procedure` | open | 完整 procedure（冗余，便于排障） |
 | `Connect-Stream-Type` | open | `unary/server/client/bidi`；注册表冲突时以注册表为准，未知方法时供传输层 reader 判定请求方向何时结束（protocol.md §5.3） |
 | `Connect-Codec` | open/ready | `proto` / `json` |

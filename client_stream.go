@@ -25,7 +25,6 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nuid"
 )
 
 const (
@@ -174,7 +173,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 	if err := t.reserve(); err != nil {
 		return nil, err
 	}
-	streamID := nuid.Next()
+	streamID := randomToken()
 	startedAt := time.Now()
 	capacity := t.opts.window + controlSlack
 	if t.opts.window == 0 {

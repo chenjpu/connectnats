@@ -571,7 +571,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P18-A | P0 | 一次性语义与失败路径：`StreamEnded` 移出 `cleanupOnce.Do`；一元 `Send`/`abortWith` 单响应守卫；序号与发送计数改为发布成功后再提交 | 回调内 `Close()` 不死锁；`respInbox` 至多一条响应；编码/发布失败后重试不触发 `DataLoss`；新增 4 个变异全杀 | 已修 |
 | V2-P18-B-1 | P0 | `Mount` 竞态（opts 不可变、先建池订阅、赋值加锁）；`subjectCount` 上限原子化；opening 取消立即还名额 | Mount 期间并发 open 跑 `-race`；并发 procedure ≤ 4096；`maxConcurrent=1` 连续取消不返回 `ResourceExhausted` | 已修 |
 | V2-P18-B-2 | P1 | 新增 `WithMaxCallDuration` / `WithStreamIdleTimeout`（默认关闭）；keepalive 释放 peer 引用、改单调时间、ping 用 `TryLock` | 只发 ping 的流在 idle 超时内回收；时钟跳变不误杀；堆条目不长期持有流对象 | 已修 |
-| V2-P18-C | P0 | 路由 token 与实例/micro 标识改 `crypto/rand.Text()`；同步 `protocol.md §13.3`、`production-deployment.md §2.5`、`decisions.md` 威胁结论 | 由样本推不出第三个 token；协议 v1 不变；新增 gate 与 claim | 待办 |
+| V2-P18-C | P0 | 路由 token 与实例/micro 标识改 `crypto/rand.Text()`；micro `id` 与路由 token 不同源；同步 `protocol.md §2.1/§13.3`、`production-deployment.md §2.5`、`decisions.md`（ADR-036 + 威胁结论更正） | 同一前缀不再复现（旧 nuid 形状即失败）；协议 v1 不变；gate `token-random` + claim `C18` | 已修 |
 | V2-P18-D | P0 | credit 发布失败回滚、ping 无条件携带累计 consumed、丢帧恢复用例 | 丢一次 credit 发布后流可恢复；`lastCredited` 只反映已成功发布的值 | 待办 |
 | V2-P18-E | P1 | `ready.reqInbox` 前缀校验、timeout/window 上界、回调 `recover` 与计数、一元请求体置空、fuzz 扩充 | 伪造前缀被拒；极值负向用例；回调 panic 不崩进程 | 待办 |
 | V2-P18-F | P2 | 评审状态头与稳定 ID、ADR（tag/版本/`Shutdown`/配额）、README 已知限制、发布清单已知问题、供应链文件 | 文档互链一致；ADR 与代码同批；陈旧注释 grep 为空 | 待办 |

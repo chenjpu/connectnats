@@ -23,7 +23,6 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nuid"
 )
 
 // minPoolQueue is the smallest response-inbox pool buffer. The demux goroutine
@@ -145,7 +144,7 @@ func NewTransport(conn *nats.Conn, options ...Option) (*Transport, error) {
 		opts:       opts,
 		keepalive:  newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout, 0),
 		sem:        newCallLimiter(opts.maxConcurrent),
-		poolPrefix: opts.inboxPrefix + "." + nuid.Next() + ".",
+		poolPrefix: opts.inboxPrefix + "." + randomToken() + ".",
 		poolFrames: make(chan *nats.Msg, poolQueueCapacity(opts)),
 		poolGone:   make(chan struct{}),
 		poolDone:   make(chan struct{}),
