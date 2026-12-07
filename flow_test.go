@@ -534,7 +534,7 @@ func TestFlowControlDetectsDroppedFrames(t *testing.T) {
 	}
 	eventually(t, 5*time.Second, "the response queue to overflow", func() bool {
 		select {
-		case <-state.overflow:
+		case <-state.queue.overflow:
 			return true
 		default:
 			return false

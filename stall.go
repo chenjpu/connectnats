@@ -17,6 +17,8 @@ package connectnats
 import (
 	"sync"
 	"time"
+
+	"connectrpc.com/connect/v2"
 )
 
 // sendStall bounds how long a Send may wait for credit
@@ -73,4 +75,36 @@ func (st *sendStall) resetLocked() {
 		st.timer.Stop()
 		st.timer = nil
 	}
+}
+
+// awaitCredit blocks until the peer's receive window has room for one more
+// message. With a positive timeout, a window that stays full for the whole
+// timeout returns CodeResourceExhausted naming peer instead of waiting on the
+// peer indefinitely; the call context still ends the wait first if it expires.
+// The caller must hold mu, and mu is held again on return.
+func awaitCredit(mu *sync.Mutex, cond *sync.Cond, stall *sendStall, timeout time.Duration, peer string) error {
+	if timeout <= 0 {
+		cond.Wait()
+		return nil
+	}
+	stall.armLocked(timeout, mu, cond)
+	if stall.expiredLocked() {
+		return stalledError(peer, timeout)
+	}
+	cond.Wait()
+	if stall.expiredLocked() {
+		return stalledError(peer, timeout)
+	}
+	return nil
+}
+
+// stalledError is the error a Send reports once the stall timeout passes with
+// the peer's window still full.
+func stalledError(peer string, timeout time.Duration) error {
+	return errorf(
+		connect.CodeResourceExhausted,
+		"send stalled: %s window full for %v",
+		peer,
+		timeout,
+	)
 }

@@ -116,6 +116,18 @@ func (w *recvWindow) markCredited(value int64) {
 	}
 }
 
+// stampOutstandingCredit writes the cumulative credit that has not been
+// advertised yet onto frame and reports the value to commit once the publish
+// succeeds. A failed publish must leave the credit outstanding, so the caller
+// records it only afterwards (protocol.md §8.3).
+func (w *recvWindow) stampOutstandingCredit(frame *frame) (int64, bool) {
+	if !w.outstandingCredit() {
+		return 0, false
+	}
+	setHeaderInt(frame.header, headerConsumed, w.dequeued)
+	return w.dequeued, true
+}
+
 // streamBudget bounds the payload bytes one stream buffers before the
 // application consumes them. A zero limit disables the check.
 type streamBudget struct {

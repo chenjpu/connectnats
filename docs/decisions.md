@@ -731,6 +731,29 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 ---
 
+## ADR-039 客户端/服务端流式控制流只共享机械部分，状态机保持对偶
+
+**背景**：外部评审 C8 指出 `sendLocked`、`waitCreditLocked`、`stallErrorLocked`、`receiveOne`、`publishLocked` 在两端几乎逐行相同，建议抽一个 `flowEndpoint` 共享结构。本轮先量后改：`dupl`（默认 150 tokens）对这两个文件 0 命中；阈值降到 40 tokens 只有 2 块、共 23 行；按同名函数对齐是 27 对、906 行，归一化接收者类型后加权约 552 行当量（约两文件 1834 代码行的 30%），而相似度 ≥86% 的「近逐字」只有 120 行（6.5%）。重复的主体不是复制粘贴，而是「同一套协议步骤 + 两套方向状态」。
+
+**决策**：
+
+1. 只抽三处纯机械重复：
+   - `awaitCredit(mu, cond, stall, timeout, peer)`（`stall.go`）：合并两端 `waitCreditLocked` + `stallErrorLocked`，错误文案由 `peer` 参数区分（`server`/`client`），输出逐字不变。
+   - `recvWindow.stampOutstandingCredit(frame)`（`flow.go`）：把「按 `outstandingCredit` 决定是否写 `Connect-Consumed`」从两端 `publishLocked` 提出；记账仍只在发布成功后提交（ADR-037 的语义不变）。
+   - `frameQueue`（`frame_queue.go`）：`frames`/`overflow`/`overflowOnce`/`dropped` 与逐字相同的 `deliver`。两侧只留一行转发，队列满即 `DataLoss`、overflow 只关一次这些规则只有一份实现。
+2. **不合并** `sendLocked`、`receiveOne`、`handleInbound`、`publishRawLocked` 与构造函数：差异是两个方向的真实状态（`opened/ready/peerEnded` vs `endSent/terminating/headersFlushed`、可映射的 NATS 错误集合不同）。合并只能靠 `isServer` 分支或接口回调，会把对偶路径变成带隐藏模式的分支，并让 P18 变异失去「改一处只影响一侧」的定位能力。
+3. **不引入** `flowEndpoint` 大结构体：它会把 pending 队列、窗口、stall、credit 发布和锁语义揉进一个对象，而两端对「谁持锁、何时放锁调回调」的约束不同（客户端 `creditBlocked` 放锁后回调；服务端还有 `terminating` 抢占）。1.0 前不做这类所有权重构。
+
+**证据**：改动后 `gofmt`、`go vet`、`golangci-lint`（0 issue）、`go test -race ./...` 全绿，测试断言与错误文案未改；`dupl` 60 tokens 对两端已 0 命中，40 tokens 只剩 `mergeConsumed`（7+7 行纯函数）；近逐字行 120 → 42（约 2.4%），同名对 27 → 25、加权当量 552 → 474、两文件代码行 1834 → 1747。`frame_queue.go` 没有新增专用测试：它的行为由既有队列溢出用例经 `queue.frames` / `queue.overflow` 覆盖；trustlab 变异 `credit-rollback` 的 `find` 文本随 `publishLocked` 同步更新，并由本轮默认证据复验。
+
+**做不到的部分**：这是结构度量，不是性能改进——没有基准，也不声称分配或延迟有变化；`dupl` 只能发现逐字重复，量不出「语义对偶」，30% 是人工对齐的估计；`frameQueue` 的并发正确性仍靠 `-race` 与既有用例，没有形式化证明。
+
+**后果**：`stall.go`、`flow.go`、`frame_queue.go` 成为两端共享点，改它们的语义会同时影响客户端与服务端——这是刻意的，因为它们本来就是同一条协议规则；协议状态机仍分散在两个文件里，读一侧不必先跳到抽象层。后续若继续收敛，只考虑 `metricsEndInfo` 这类纯组装重复，不再碰发送/接收主循环。
+
+**已否决**：用 `isServer` 布尔参数合并 `sendLocked`；把 `pending` 队列也搬进 `frameQueue`（它同时承载窗口与字节预算语义，搬走会让 `receiveOne` 更难读）；给 `publishLocked` 加 `func() error` 回调参数（每帧一次闭包分配，热路径不值得）；在 1.0 前拆分 `sendMu`/`mu`（属评审 C6，需要独立基准与故障注入）。
+
+---
+
 ## 问题与裁决
 
 | 编号 | 问题 | 影响 | 状态 |

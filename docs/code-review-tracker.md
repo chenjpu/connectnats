@@ -61,7 +61,7 @@
 | ID | 问题 | 来源 | 处置 | 状态 |
 |---|---|---|---|---|
 | R-P2-01 | `Transport.Close` 可能无限等待；`poolRejection` 同类型旧错误会误判；丢包检测只在下一消息到达时；`NewTransport` flush 忽略调用方 ctx；双状态来源与注释矛盾 | 外部 C7 | 文档写明限制 + 测试钉住现状；加超时/`NewTransportContext` 留 1.0 后 | 待办 |
-| R-P2-02 | 流控逻辑两端复制、`clientStream` 状态机分散、长函数 | 外部 C8 | 1.0 后与 C6 一起重构；本轮只登记 | 1.0 后 |
+| R-P2-02 | 流控逻辑两端复制、`clientStream` 状态机分散、长函数 | 外部 C8 | 已抽出 `awaitCredit`（`stall.go`）、`recvWindow.stampOutstandingCredit`（`flow.go`）、`frameQueue`（`frame_queue.go`）三处机械重复；`sendLocked`/`receiveOne`/`handleInbound` 的对偶状态机刻意保留（ADR-039）；长函数留 1.0 后 | 部分修 |
 | R-P2-03 | 每次一元调用多一个 `watchContext` goroutine | 外部 P1 | 1.0 后可换 `context.AfterFunc`，先基准 | 1.0 后 |
 | R-P2-04 | `runPool` 每条消息读 `Dropped()`（订阅锁争用） | 外部 P2 | 先 profile 证明，未证明前不改 | 1.0 后 |
 | R-P2-05 | 单连接吞吐瓶颈更可能是 nats.go 读协程，而非 `runPool` | 外部 P3 | 文档补「一个 Transport = 一条连接 + 一个读协程」+ 饱和基准 | 待办 |

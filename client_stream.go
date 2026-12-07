@@ -20,7 +20,6 @@ import (
 	"errors"
 	"io"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -78,15 +77,10 @@ type clientStream struct {
 	requestCoding  string
 	responseCoding string
 
-	frames chan *nats.Msg
-
-	// overflow wakes the reader when the pool demux could not fit a frame into
-	// frames. The stream then fails with DataLoss instead of blocking the
-	// demux, which would stall every other call on the transport.
-	overflow     chan struct{}
-	overflowOnce sync.Once
-	// dropped counts the frames the demux discarded because frames was full.
-	dropped atomic.Int64
+	// queue carries the response-inbox frames routed to this call. The pool
+	// demux delivers without blocking, so a slow consumer fails this call
+	// rather than the whole transport.
+	queue *frameQueue
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -197,8 +191,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		compressor:     t.opts.compressor(t.opts.sendCompression),
 		requestCoding:  t.opts.sendCompression,
 		responseCoding: encodingIdentity,
-		frames:         make(chan *nats.Msg, capacity),
-		overflow:       make(chan struct{}),
+		queue:          newFrameQueue(capacity),
 		recv:           recvWindow{limit: t.opts.window},
 		budget:         streamBudget{limit: t.opts.streamMaxBytes},
 		seq:            newSeqGate(1),
@@ -258,25 +251,13 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 	return stream, nil
 }
 
-// deliver hands one pool frame to the reader without blocking. A full queue is
-// a slow consumer on this stream alone: it wakes the reader, which fails the
-// call with DataLoss, while the demux moves on to the next stream.
 // id returns the stream token used as the routing key in the pool.
 func (s *clientStream) id() string { return s.streamID }
 
-func (s *clientStream) deliver(msg *nats.Msg) {
-	select {
-	case <-s.overflow:
-		return
-	default:
-	}
-	select {
-	case s.frames <- msg:
-	default:
-		s.dropped.Add(1)
-		s.overflowOnce.Do(func() { close(s.overflow) })
-	}
-}
+// deliver hands one pool frame to the reader without blocking. A full queue is
+// a slow consumer on this stream alone: it wakes the reader, which fails the
+// call with DataLoss, while the demux moves on to the next stream.
+func (s *clientStream) deliver(msg *nats.Msg) { s.queue.deliver(msg) }
 
 // SendHeaders publishes the open frame without a message. The first Send or
 // Receive does this implicitly; it is idempotent.
@@ -357,7 +338,7 @@ func (s *clientStream) sendLocked(payload []byte, stats connect.MessageStats) er
 			continue
 		}
 		waitStart := time.Now()
-		err := s.waitCreditLocked()
+		err := awaitCredit(&s.mu, s.cond, &s.stall, s.opts.sendStallTimeout, "server")
 		s.sendWait += time.Since(waitStart)
 		if err != nil {
 			s.stall.resetLocked()
@@ -380,38 +361,6 @@ func (s *clientStream) sendLocked(payload []byte, stats connect.MessageStats) er
 	s.send.recordSent()
 	s.recordSendLocked(stats)
 	return nil
-}
-
-// waitCreditLocked blocks until the server's receive window has room for one
-// more message. With WithSendStallTimeout set, a window that stays full for the
-// whole timeout makes it return CodeResourceExhausted instead of waiting for the
-// peer indefinitely; the call context still ends the wait first if it expires.
-// The caller must hold mu.
-func (s *clientStream) waitCreditLocked() error {
-	timeout := s.opts.sendStallTimeout
-	if timeout <= 0 {
-		s.cond.Wait()
-		return nil
-	}
-	s.stall.armLocked(timeout, &s.mu, s.cond)
-	if s.stall.expiredLocked() {
-		return s.stallErrorLocked()
-	}
-	s.cond.Wait()
-	if s.stall.expiredLocked() {
-		return s.stallErrorLocked()
-	}
-	return nil
-}
-
-// stallErrorLocked is the error a blocked Send reports once the stall timeout
-// passes. The caller must hold mu.
-func (s *clientStream) stallErrorLocked() error {
-	return errorf(
-		connect.CodeResourceExhausted,
-		"send stalled: server window full for %v",
-		s.opts.sendStallTimeout,
-	)
 }
 
 // CloseSend closes the request direction. It is idempotent and returns before
@@ -678,11 +627,7 @@ func (s *clientStream) publishOpenLocked(hasMessage bool, payload []byte, compre
 // next outbound frame (or a keepalive ping) carries it again. The caller must
 // hold mu.
 func (s *clientStream) publishLocked(frame *frame, payload []byte) error {
-	credit := s.recv.dequeued
-	piggyback := s.recv.outstandingCredit()
-	if piggyback {
-		setHeaderInt(frame.header, headerConsumed, credit)
-	}
+	credit, piggyback := s.recv.stampOutstandingCredit(frame)
 	if err := s.publishRawLocked(s.reqInbox, "", frame, payload); err != nil {
 		return err
 	}
@@ -770,13 +715,13 @@ func (s *clientStream) readLoop() {
 		select {
 		case <-s.finished:
 			return
-		case <-s.overflow:
+		case <-s.queue.overflow:
 			s.abort(errorf(
 				connect.CodeDataLoss,
 				"response queue overflowed: the peer sent faster than the caller drained",
 			))
 			return
-		case msg := <-s.frames:
+		case msg := <-s.queue.frames:
 			if !s.handleInbound(msg) {
 				return
 			}
@@ -1264,7 +1209,7 @@ func (s *clientStream) metricsEndInfo() StreamMetrics {
 	info.Duration = time.Since(s.startedAt)
 	info.OpenLatency = openLatency
 	info.SendWait = sendWait
-	info.DroppedMessages = int(s.dropped.Load())
+	info.DroppedMessages = int(s.queue.dropped.Load())
 	info.ProtocolErrors = protocolErrors
 	return info
 }

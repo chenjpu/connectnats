@@ -107,7 +107,7 @@ func TestMetricsDroppedMessages(t *testing.T) {
 	close(release)
 	eventually(t, 5*time.Second, "the flood to fill the queue", func() bool {
 		select {
-		case <-state.overflow:
+		case <-state.queue.overflow:
 			return true
 		default:
 			return false

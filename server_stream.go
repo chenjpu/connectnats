@@ -67,14 +67,10 @@ type serverStream struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// frames carries the request-inbox messages routed to this call. The pool
-	// demux goroutine writes with a non-blocking send; a full queue closes
-	// overflow and the reader reports DataLoss for this call alone.
-	frames       chan *nats.Msg
-	overflow     chan struct{}
-	overflowOnce sync.Once
-	// dropped counts the frames the demux discarded because frames was full.
-	dropped atomic.Int64
+	// queue carries the request-inbox frames routed to this call. The pool
+	// demux delivers without blocking, so a slow consumer fails this call
+	// rather than the whole transport.
+	queue *frameQueue
 	// lateFrames counts frames that arrived after the end frame was published
 	// or after termination was claimed. They are dropped without touching the
 	// pending counts, the receive window, or any other metric.
@@ -168,8 +164,7 @@ func newServerStream(
 		singleRequest: singleRequest,
 		ctx:           ctx,
 		cancel:        cancel,
-		frames:        make(chan *nats.Msg, serverQueueCapacity(service.opts)),
-		overflow:      make(chan struct{}),
+		queue:         newFrameQueue(serverQueueCapacity(service.opts)),
 		seq:           newSeqGate(1),
 		recv:          recvWindow{limit: service.opts.window},
 		budget:        streamBudget{limit: service.opts.streamMaxBytes},
@@ -302,13 +297,13 @@ func (s *serverStream) readLoop() {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-s.overflow:
+		case <-s.queue.overflow:
 			s.terminate(errorf(
 				connect.CodeDataLoss,
 				"request queue overflowed: the peer sent faster than the handler drained",
 			))
 			return
-		case msg := <-s.frames:
+		case msg := <-s.queue.frames:
 			if !s.handleInbound(msg) {
 				return
 			}
@@ -318,19 +313,7 @@ func (s *serverStream) readLoop() {
 
 // deliver routes one pool message to this call without blocking. A full queue
 // marks the call for DataLoss; the pool and every other call keep working.
-func (s *serverStream) deliver(msg *nats.Msg) {
-	select {
-	case <-s.overflow:
-		return
-	default:
-	}
-	select {
-	case s.frames <- msg:
-	default:
-		s.dropped.Add(1)
-		s.overflowOnce.Do(func() { close(s.overflow) })
-	}
-}
+func (s *serverStream) deliver(msg *nats.Msg) { s.queue.deliver(msg) }
 
 // handleInbound processes one frame from the request inbox and reports whether
 // the reader should keep going.
@@ -632,7 +615,7 @@ func (s *serverStream) sendLocked(payload []byte, stats connect.MessageStats) er
 			continue
 		}
 		waitStart := time.Now()
-		err := s.waitCreditLocked()
+		err := awaitCredit(&s.mu, s.cond, &s.stall, s.opts.sendStallTimeout, "client")
 		s.sendWait += time.Since(waitStart)
 		if err != nil {
 			s.stall.resetLocked()
@@ -689,38 +672,6 @@ func (s *serverStream) writeBlockerLocked() error {
 	return nil
 }
 
-// waitCreditLocked blocks until the client's receive window has room for one
-// more message. With WithSendStallTimeout set, a window that stays full for the
-// whole timeout makes it return CodeResourceExhausted instead of blocking the
-// handler indefinitely; the call context still ends the wait first if it
-// expires. The caller must hold mu.
-func (s *serverStream) waitCreditLocked() error {
-	timeout := s.opts.sendStallTimeout
-	if timeout <= 0 {
-		s.cond.Wait()
-		return nil
-	}
-	s.stall.armLocked(timeout, &s.mu, s.cond)
-	if s.stall.expiredLocked() {
-		return s.stallErrorLocked()
-	}
-	s.cond.Wait()
-	if s.stall.expiredLocked() {
-		return s.stallErrorLocked()
-	}
-	return nil
-}
-
-// stallErrorLocked is the error a blocked Send reports once the stall timeout
-// passes. The caller must hold mu.
-func (s *serverStream) stallErrorLocked() error {
-	return errorf(
-		connect.CodeResourceExhausted,
-		"send stalled: client window full for %v",
-		s.opts.sendStallTimeout,
-	)
-}
-
 // sendReady publishes the first server-to-client frame.
 func (s *serverStream) sendReady() error {
 	s.mu.Lock()
@@ -765,11 +716,7 @@ func (s *serverStream) sendCredit(consumed int64) {
 // not been advertised yet (protocol.md §8.3). The value is recorded only after
 // the publish succeeds. The caller must hold mu.
 func (s *serverStream) publishLocked(subject string, frame *frame, payload []byte) error {
-	credit := s.recv.dequeued
-	piggyback := s.recv.outstandingCredit()
-	if piggyback {
-		setHeaderInt(frame.header, headerConsumed, credit)
-	}
+	credit, piggyback := s.recv.stampOutstandingCredit(frame)
 	if err := s.publishRawLocked(subject, frame, payload); err != nil {
 		return err
 	}
@@ -978,7 +925,7 @@ func (s *serverStream) metricsEndInfo() StreamMetrics {
 	info.Duration = time.Since(s.startedAt)
 	info.OpenLatency = openLatency
 	info.SendWait = sendWait
-	info.DroppedMessages = int(s.dropped.Load())
+	info.DroppedMessages = int(s.queue.dropped.Load())
 	info.ProtocolErrors = protocolErrors
 	return info
 }

@@ -192,7 +192,8 @@ unary*.go                                         一元：常量、客户端、
 client_stream.go                                  流式客户端
 server*.go                                        Mount/Service/Shutdown、分派、流式服务端
 wire.go / header.go                               帧编解码、header 常量与校验
-subject.go / flow.go / stall.go / keepalive.go    subject 映射、序号与 credit、发送停滞、保活
+subject.go / flow.go / stall.go / frame_queue.go    subject 映射、序号与 credit、发送停滞、帧队列
+keepalive.go                                      共享保活循环
 micro*.go                                         $SRV 发现适配器（opt-in）
 log.go / metrics.go                               可观测性钩子
 errors.go / observability.go                     错误与 CallInfo
