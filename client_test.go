@@ -25,6 +25,7 @@ import (
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connectproto"
 	"github.com/chenjpu/connectnats/internal/natstest"
+	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -519,5 +520,58 @@ func TestClientStreamCancelDuringOpening(t *testing.T) {
 	cancel()
 	if err := stream.Receive(&wrapperspb.StringValue{}); connect.CodeOf(err) != connect.CodeCanceled {
 		t.Errorf("Receive = %v, want canceled", err)
+	}
+}
+
+// TestClientRejectsReadyOutsideInboxPrefix is E-1: a server that names a
+// request inbox outside the client's own inbox namespace is aborting the call,
+// not receiving a single frame. Before the check, a forged ready could redirect
+// user messages into any subject that merely ended in .req.
+func TestClientRejectsReadyOutsideInboxPrefix(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	subject, err := subjectForProcedure(testSubjectPrefix, testBidiProcedure)
+	if err != nil {
+		t.Fatalf("subjectForProcedure: %v", err)
+	}
+	opens := make(chan *nats.Msg, 1)
+	openSub, err := conn.ChanSubscribe(subject, opens)
+	if err != nil {
+		t.Fatalf("subscribe open subject: %v", err)
+	}
+	t.Cleanup(func() { _ = openSub.Unsubscribe() })
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("flush open subscription: %v", err)
+	}
+
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	go func() {
+		var open *nats.Msg
+		select {
+		case open = <-opens:
+		case <-done:
+			return
+		}
+		headers := readyFrameHeaders(16)
+		setHeader(headers, headerRequestSubject, "$SYS.connectnats.forged.req")
+		_ = conn.PublishMsg(&nats.Msg{Subject: open.Reply, Header: nats.Header(headers)})
+	}()
+
+	transport, err := NewTransport(conn)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	stream, err := connect.NewClient(transport).CallClientStream(context.Background(), bidiSpec())
+	if err != nil {
+		t.Fatalf("CallClientStream: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+
+	var msg wrapperspb.StringValue
+	err = stream.Receive(&msg)
+	natstest.RequireCode(t, err, connect.CodeInternal)
+	if sendErr := stream.Send(&wrapperspb.StringValue{Value: "late"}); connect.CodeOf(sendErr) != connect.CodeInternal {
+		t.Fatalf("Send after a forged ready = %v, want Internal", sendErr)
 	}
 }

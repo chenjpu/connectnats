@@ -129,6 +129,11 @@ var _ connect.ServerStream = (*serverUnaryCall)(nil)
 // newServerUnaryCall decodes the request headers of one single-message request
 // and prepares the call. It never blocks.
 func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats.Msg) (*serverUnaryCall, error) {
+	// The reply subject is peer input and becomes a publish target, so it goes
+	// through the same inbox check as the reject path before any handler runs.
+	if err := validateInbox(s.opts.inboxPrefix, msg.Reply, serverToClient); err != nil {
+		return nil, err
+	}
 	header, err := canonicalizeHeaders(msg.Header)
 	if err != nil {
 		return nil, err
@@ -163,15 +168,26 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 		return nil, err
 	}
 	decompressor := s.opts.compressor(requestCoding)
+	millis, hasTimeout, err := headerInt(header, headerTimeoutMs)
+	if err != nil {
+		return nil, err
+	}
 	var (
 		ctx    context.Context
 		cancel context.CancelFunc
 	)
-	if millis, ok, err := headerInt(header, headerTimeoutMs); err != nil {
-		return nil, err
-	} else if ok && millis > 0 {
+	switch {
+	case millis > maxTimeoutMillis:
+		return nil, errorf(
+			connect.CodeInvalidArgument,
+			"%s %d exceeds the implementation limit %d",
+			headerTimeoutMs,
+			millis,
+			maxTimeoutMillis,
+		)
+	case hasTimeout && millis > 0:
 		ctx, cancel = context.WithTimeout(context.Background(), time.Duration(millis)*time.Millisecond)
-	} else {
+	default:
 		ctx, cancel = context.WithCancel(context.Background())
 	}
 	streamID, err := streamIDFromResponseInbox(s.opts.inboxPrefix, msg.Reply)
@@ -342,6 +358,9 @@ func (c *serverUnaryCall) Receive(msg any) error {
 		return err
 	}
 	request := c.request
+	// Release the request payload as soon as it is taken: a large single-message
+	// request would otherwise stay reachable through the call until it ends.
+	c.request = nil
 	c.received = true
 	c.mu.Unlock()
 

@@ -573,7 +573,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P18-B-2 | P1 | 新增 `WithMaxCallDuration` / `WithStreamIdleTimeout`（默认关闭）；keepalive 释放 peer 引用、改单调时间、ping 用 `TryLock` | 只发 ping 的流在 idle 超时内回收；时钟跳变不误杀；堆条目不长期持有流对象 | 已修 |
 | V2-P18-C | P0 | 路由 token 与实例/micro 标识改 `crypto/rand.Text()`；micro `id` 与路由 token 不同源；同步 `protocol.md §2.1/§13.3`、`production-deployment.md §2.5`、`decisions.md`（ADR-036 + 威胁结论更正） | 同一前缀不再复现（旧 nuid 形状即失败）；协议 v1 不变；gate `token-random` + claim `C18` | 已修 |
 | V2-P18-D | P0 | credit 记账后置到发布成功之后（独立帧与 piggyback 两条路径）；`window > 0` 时 ping 无条件携带累计 consumed；同步 `protocol.md §8.3/§9`、`design.md §7.4`、`decisions.md`（ADR-037） | 发布失败后 `lastCredited` 不推进、下一帧补带同一值；ping 在值已告知过时仍携带；真实网络丢帧未注入（如实标注）；gate `credit-no-loss` + claim `C19` | 已修 |
-| V2-P18-E | P1 | `ready.reqInbox` 前缀校验、timeout/window 上界、回调 `recover` 与计数、一元请求体置空、fuzz 扩充 | 伪造前缀被拒；极值负向用例；回调 panic 不崩进程 | 待办 |
+| V2-P18-E | P1 | `ready.reqInbox` 用本地前缀校验、timeout/window 上界、Metrics 回调 panic 隔离 + 日志/计数、一元成功路径 `validateInbox`、一元请求体置空、迟到帧拦截与终结帧失败 WARN、micro 回复结构过滤、fuzz 扩充 | 伪造前缀被拒；超界窗口/超时被拒；回调 panic 不崩进程且记日志；fuzz 无 crash；gate `input-bounds` + claim `C20` | 已修 |
 | V2-P18-F | P2 | 评审状态头与稳定 ID、ADR（tag/版本/`Shutdown`/配额）、README 已知限制、发布清单已知问题、供应链文件 | 文档互链一致；ADR 与代码同批；陈旧注释 grep 为空 | 待办 |
 | V2-P18-G | P2 | 1.0 后：锁分离与流控结构收敛、`context.AfterFunc`、header 分配、缓冲池化、测试依赖拆模块 | 每项有触发条件与登记；不阻塞 1.0 | 1.0 后 |
 

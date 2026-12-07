@@ -180,7 +180,7 @@ func TestMetricsClientOpenLatency(t *testing.T) {
 	setHeader(ready, headerCodec, connect.CodecNameProto)
 	setHeader(ready, headerContentEncoding, encodingIdentity)
 	setHeaderInt(ready, headerWindow, 16)
-	setHeader(ready, headerRequestSubject, nats.NewInbox()+".req")
+	setHeader(ready, headerRequestSubject, nats.NewInbox()+".srv.req")
 	if err := conn.PublishMsg(&nats.Msg{
 		Subject: open.Reply,
 		Header:  nats.Header(ready),

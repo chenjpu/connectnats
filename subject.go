@@ -127,8 +127,9 @@ func validateSubjectPrefix(prefix string) error {
 // validateInbox checks that subject is a well-formed inbox for the given
 // direction under inboxPrefix. The server validates the response inbox before
 // publishing to it, so a lax check would let a peer make the server publish
-// into "$SYS.>" or a wildcard. The frame form generates the request inbox on the
-// server, so only response inboxes cross the trust boundary.
+// into "$SYS.>" or a wildcard. The client validates the server-owned request
+// inbox it receives in ready, so a forged ready cannot redirect its publishes
+// outside its own inbox namespace. Both sides are covered by the same rules.
 func validateInbox(inboxPrefix, subject string, dir direction) error {
 	if subject == "" {
 		return errorf(connect.CodeInternal, "inbox subject must not be empty")
@@ -159,33 +160,6 @@ func validateInbox(inboxPrefix, subject string, dir direction) error {
 	}
 	if got := tokens[len(tokens)-1]; got != want {
 		return errorf(connect.CodeInternal, "inbox %q must end with %q, got %q", subject, want, got)
-	}
-	return nil
-}
-
-// validateRequestSubject checks the request inbox a server returns in ready.
-// The client does not know the server's inbox prefix, so this is a structural
-// check: a non-empty, wildcard-free subject with at least three tokens that
-// ends in ".req". ACLs remain the boundary against publishing into a subtree
-// the client's credentials may not write to.
-func validateRequestSubject(subject string) error {
-	if subject == "" {
-		return errorf(connect.CodeInternal, "request inbox must not be empty")
-	}
-	if strings.ContainsAny(subject, " \t\r\n*>") {
-		return errorf(connect.CodeInternal, "request inbox %q must not contain whitespace or wildcards", subject)
-	}
-	if strings.HasSuffix(subject, ".") || !strings.HasSuffix(subject, "."+inboxRequestSuffix) {
-		return errorf(connect.CodeInternal, "request inbox %q must end with %q", subject, "."+inboxRequestSuffix)
-	}
-	tokens := strings.Split(subject, ".")
-	if len(tokens) < 3 {
-		return errorf(connect.CodeInternal, "request inbox %q must have at least three tokens", subject)
-	}
-	for _, token := range tokens {
-		if token == "" {
-			return errorf(connect.CodeInternal, "request inbox %q contains an empty token", subject)
-		}
 	}
 	return nil
 }

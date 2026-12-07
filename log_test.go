@@ -204,3 +204,125 @@ func TestLoggerRecordsClientProtocolError(t *testing.T) {
 		"code=internal",
 	)
 }
+
+// TestUnaryRejectsWildcardReplyInbox is E-3: the success path now runs the same
+// inbox validation as the reject path. A wildcard reply is dropped with a
+// protocol log instead of reaching the handler and failing silently at publish.
+func TestUnaryRejectsWildcardReplyInbox(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	logs := &syncBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	service, err := Mount(conn, server, WithLogger(logger))
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.publish(
+		call.subject,
+		defaultInboxPrefix+".a.*.resp",
+		call.headers(),
+		marshalString(t, &wrapperspb.StringValue{Value: "hi"}),
+	)
+	call.expectSilence()
+	eventually(t, 5*time.Second, "the wildcard reply to be logged", func() bool {
+		return strings.Contains(logs.String(), msgProtocolError)
+	})
+	requireLogged(t, logs.String(),
+		`msg="`+msgProtocolError+`"`,
+		"subject="+testOpenSubject,
+		"code=internal",
+	)
+}
+
+// TestCallbackPanicIsContained is E-4 on the server: a StreamStarted panic used
+// to escape the NATS callback goroutine and kill the process. It is now logged,
+// counted, and the call still completes.
+func TestCallbackPanicIsContained(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	logs := &syncBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	service, err := Mount(conn, server,
+		WithLogger(logger),
+		WithMetrics(Metrics{
+			StreamStarted: func(StreamMetrics) { panic("metrics callback panicked") },
+		}),
+	)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hi", nil)
+	response := call.expectSuccess()
+	if got := string(response.data); !strings.Contains(got, "pong:hi") {
+		t.Fatalf("response = %q, want pong:hi", got)
+	}
+	eventually(t, 5*time.Second, "the callback panic to be logged", func() bool {
+		return strings.Contains(logs.String(), msgCallbackPanic)
+	})
+	requireLogged(t, logs.String(),
+		`msg="`+msgCallbackPanic+`"`,
+		"callback=metrics.StreamStarted",
+		"panic=\"metrics callback panicked\"",
+		"stack=",
+	)
+	if got := service.opts.callbackPanics.Load(); got != 1 {
+		t.Fatalf("callbackPanics = %d, want 1", got)
+	}
+}
+
+// TestCallbackPanicInStreamEndedIsContained is E-4 on a library goroutine: the
+// client's StreamEnded runs from cleanup, so without recovery it would take the
+// process down (or skip the rest of cleanup) instead of finishing the call.
+func TestCallbackPanicInStreamEndedIsContained(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	service, err := Mount(conn, server)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	transport, err := NewTransport(conn, WithMetrics(Metrics{
+		StreamEnded: func(StreamMetrics, *connect.Error) { panic("ended callback panicked") },
+	}))
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() {
+		closed := make(chan struct{})
+		go func() { _ = transport.Close(); close(closed) }()
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Error("Close did not return after a contained callback panic")
+		}
+	})
+
+	var response wrapperspb.StringValue
+	if err := connect.NewClient(transport).CallUnary(
+		context.Background(),
+		testSpec(),
+		&wrapperspb.StringValue{Value: "hi"},
+		&response,
+	); err != nil {
+		t.Fatalf("CallUnary: %v", err)
+	}
+	if response.Value != "pong:hi" {
+		t.Fatalf("response = %q, want pong:hi", response.Value)
+	}
+	eventually(t, 5*time.Second, "the StreamEnded panic to be counted", func() bool {
+		return transport.opts.callbackPanics.Load() == 1
+	})
+}

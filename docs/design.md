@@ -961,7 +961,7 @@ func WithMetrics(Metrics) Option
 - 去掉 inbox 前缀后至少要有 3 个非空 token（`<transport>.<stream>.resp`），且最后一个 token 为 `resp`；
 - `open` 里的 `Connect-Request-Subject` 不参与校验，1.0 直接忽略（一元没有这个 header）；
 - 服务端生成的 `reqInbox` 形如 `<inboxPrefix>.<instanceToken>.<routeToken>.req`，必然无通配符，且与 `respInbox` 不同；
-- 客户端收到 `ready` 后对 `Connect-Request-Subject` 做结构校验（非空、无通配符、`.req` 结尾、至少 3 个 token），失败即 `Internal`。
+- 客户端收到 `ready` 后用自己配置的 `inboxPrefix` 对 `Connect-Request-Subject` 做与 `validateInbox` 同构的校验（前缀内、无通配符/空白、`<pool>.<stream>.req` 至少 3 个非空 token），失败即 `Internal`；因此两端必须配置相同前缀。
 
 否则恶意客户端可以让服务端向 `$SYS.>` 发布。历史：v0.1 还能让服务端订阅 `>`；1.0 的请求 inbox 由服务端自己生成，这个注入面已被移除。
 
@@ -989,7 +989,7 @@ func WithMetrics(Metrics) Option
 - 客户端 `publish: <inboxPrefix>.*.*.req`、`subscribe: <inboxPrefix>.*.*.resp`；
 - 服务端 `subscribe: <inboxPrefix>.*.*.req`、`publish: <inboxPrefix>.*.*.resp`。
 
-注意 `validateRequestSubject` 只要求**至少** 3 个非空 token（`validateInbox` 同样），所以收窄 ACL 隐含「inbox 恰好 4 个 token」的假设；若 `inboxPrefix` 自身含 `.` 或允许自研客户端生成更深的 subject，应先改用上面的宽松规则，否则会被 ACL 拒绝。
+注意 `validateInbox` 要求前缀之后**至少** 3 个非空 token（`<pool>.<stream>.<dir>`），所以收窄 ACL 隐含「inbox 恰好 4 个非空 token」的假设；若 `inboxPrefix` 自身含 `.` 或允许自研客户端生成更深的 subject，应先改用上面的宽松规则，否则会被 ACL 拒绝。客户端也用同一前缀校验 `ready` 的 `reqInbox`，因此两侧前缀必须一致。
 
 - 若使用 `allow_responses`，注意默认 **每个请求只允许 1 条响应**，服务端流/双向流会失败；需要把 `max` 调大。1.0 流式还需要给客户端显式 `publish: <inboxPrefix>.>`（或收窄后的请求子树），因为后续帧不再是对 `open` 的响应；一元不需要这一项（它的响应就是对请求 Reply 的回复）；
 - TLS、账号、NKey/JWT 全部由 NATS 连接层负责；传输层不重复造鉴权。

@@ -707,6 +707,30 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 ---
 
+## ADR-038 边界与防御：回调 panic 隔离在 hook 处，ready 用本地前缀校验，入站数值取实现上限
+
+**背景**：外部评审 S4–S7、P10 与自查 R-P1-12 指出六类边界问题。① 客户端只按形状校验 `ready.reqInbox`，不知道也不检查它是否落在自己的 inbox 前缀内，伪造的 `ready` 可把用户消息导向 `$SYS.>` 等前缀外 subject。② `Connect-Window` 直接转 `int`、`Connect-Timeout-Ms` 直接乘 `time.Millisecond`，超界会截断/溢出。③ 一元成功路径只解析 `respInbox` 的 streamID，不跑完整 `validateInbox`，与错误路径不对称。④ 用户 Metrics 回调在 NATS 回调 goroutine 或库自有 goroutine 上执行，没有 `recover`，一个 panic 要么终止进程，要么让调用悬停。⑤ 一元 `Receive` 解码后仍持有 `c.request`，大请求体随调用存活到结束。⑥ `end` 已发布后仍可能有已入队帧到达，推进一个不会再被读取的调用的窗口与 pending；`headers`/`end` 发布失败被静默丢弃。另外 micro 发现回复从未校验 `msg.Reply`，一条 PING 即可让服务端把 JSON 发布进 `$SYS`。
+
+**决策**：
+
+1. **ready 用本地前缀校验**：客户端调用 `validateInbox(opts.inboxPrefix, ready.reqInbox, clientToServer)`，要求落在自己配置的前缀下且形如 `<inboxPrefix>.<pool>.<stream>.req`；删除只查形状的 `validateRequestSubject`。代价是两端必须配置相同的 `inboxPrefix`（默认 `_INBOX`；服务端本来就要求如此，见 `production-deployment.md §4`）。这与 `respInbox` 的前缀校验对称。
+2. **入站数值上限**：`Connect-Window` 限幅 `math.MaxInt32`，`Connect-Timeout-Ms` 限幅 `math.MaxInt64 / 1ms`（约 292 年）。`open`/一元请求超界返回 `InvalidArgument`，`ready` 返回 `Internal`，错误回显上限；客户端生成 `Connect-Timeout-Ms` 时同样 clamp，避免本地 deadline 溢出。上限是**实现安全界**，不改变协议允许的范围。
+3. **一元成功路径对称校验**：`newServerUnaryCall` 在派发 handler 前跑 `validateInbox(..., serverToClient)`，异常 `Reply` 与流式 `open` 一样被丢弃并记协议日志，不进入 handler。
+4. **panic 隔离在用户回调边界**：四个 Metrics helper（`streamStarted`/`streamReady`/`streamEnded`/`creditBlocked`）用 `defer recoverCallback(...)`，记录 `callback`、`panic`（值）与 `stack`，并累加内部 `callbackPanics`；调用继续。不在 NATS 入口或整段 goroutine 上 `recover`：入口级会把库自身的 bug 也吞掉并可能留下半注册状态，goroutine 级会让调用永远不结束。**唯一例外**是客户端构造器的 `streamStartedFromConstructor`：调用方还没拿到可用的 call，清理半成品后 panic 必须回到调用方（既有 `metrics_panic_test.go` 契约）。
+5. **一元 `Receive` 置空 `c.request`**：取走请求后立即置 nil，减少大消息的存活期；`received` 仍用于二读保护。
+6. **迟到帧与终结帧失败**：`handleInbound` 入口在 `endSent || terminating != nil` 时丢弃并计数 `lateFrames`，不触碰接收窗口/pending；`finalize`/`abortWith`/`timeout` 的 `flushHeadersLocked`/`publishEndLocked` 失败记 WARN（`connectnats: failed to publish a control frame`）并计数 `publishFailures`。计数不对外暴露，1.0 只冻结日志字段。
+7. **micro 回复结构过滤**：`validMicroReply` 要求至少两 token、无空白/通配符、拒绝 `$` 根命名空间（`$SYS`/`$JS` 等），同时接受监控的 `_INBOX.<nuid>`。这是结构边界，不是鉴权；写权限仍由 NATS ACL 决定。
+
+**证据**：`TestClientRejectsReadyOutsideInboxPrefix`、`TestValidateReadyRejectsBadRequestSubject`（含前缀外、`$SYS`、斜杠）、`TestValidateReadyRejectsWindowAboveLimit`、`TestValidateOpenFailures`（超窗口/超时负向用例）、`TestUnaryTimeoutAboveLimitIsRejected`、`TestUnaryRejectsWildcardReplyInbox`、`TestCallbackPanicIsContained`、`TestCallbackPanicInStreamEndedIsContained`、`TestMetricsPanicDuringConstructionReleasesTheSlot`、`TestUnaryReceiveClearsRequestPayload`、`TestLateFrameAfterEndIsDropped`、`TestEndPublishFailureIsLoggedAndCounted`、`TestMicroReplyInSystemNamespaceIsDropped`；`FuzzProtocolValidation` 覆盖 `validateInbox`/`validateMicroReply`/`streamIDFromResponseInbox`/`decodeMetadata`/`validateOpen`/`validateReady`。trustlab gate `input-bounds`，claim C20；`TestValidateOpenFailures` 由既有 `protocol` gate 一并覆盖。
+
+**做不到的部分**：入站上限只证明「拒绝超界值」，不证明对端不会构造其它语义攻击；micro 过滤无法替代 ACL；回调 panic 隔离只覆盖 Metrics hook，handler 的 panic 仍由 connect 核心处理（本库不接管）。真实跨机器分区与恶意 NATS 服务器不在本轮验证范围（P16-H）。
+
+**后果**：客户端与服务端必须使用同一 `inboxPrefix`，否则可能在握手期以 `Internal` 失败；自研对端发送超出上限的窗口/超时会收到明确错误；回调 panic 不再终止服务端进程，但会留下 ERROR 日志与内部计数；README、`protocol.md §4.2/§12.4`、`production-deployment.md §1/§4` 同步写明这些边界。
+
+**已否决**：在每个 NATS 回调入口统一 `recover`（吞掉库 bug、半注册风险）；在整段调用 goroutine 上 `recover`（调用悬停）；让 micro 回复只做「非空」检查（无法阻止写入 `$SYS`）；把 `Connect-Window` 上限做成可配置项（1.0 没有运维需求，增加 API 面）；对迟到帧数/发布失败数公开 API（先以日志为接口，避免过早冻结）。
+
+---
+
 ## 问题与裁决
 
 | 编号 | 问题 | 影响 | 状态 |
@@ -726,7 +750,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 - **版本号**：`v0.2.0`。当前没有生产使用，不先发 rc。
 - **Unary v3**：延后到 v0.3；v0.2 不新增协议版本，四种流型保持现状。
-- **客户端校验**：保持对 `ready` 中 `Connect-Request-Subject` 的强制结构校验（`validateRequestSubject`）：非空、无空白/通配符、以 `.req` 结尾、至少 3 个 token、无空 token；失败以 `Internal` 终止。证据见 `TestClientRejectsFramesBeforeReady` 的 `ready without request subject` 与 `ready with wildcard request subject` 子用例。
+- **客户端校验**：保持对 `ready` 中 `Connect-Request-Subject` 的强制结构校验（`validateRequestSubject`）：非空、无空白/通配符、以 `.req` 结尾、至少 3 个 token、无空 token；失败以 `Internal` 终止。证据见 `TestClientRejectsFramesBeforeReady` 的 `ready without request subject` 与 `ready with wildcard request subject` 子用例。**2026-12-07 由 ADR-038 取代**：客户端改用自己配置的 `inboxPrefix` 做与 `validateInbox` 同构的校验，`validateRequestSubject` 已删除。
 - **输入文档**：`docs/v0.2-iteration-input.md`、`docs/v0.2-protocol-simplification-rfc.md`、`docs/v0.2-rfc-gap-analysis.md` 保持未跟踪，不入库。2026-12-02（V2-P14-D）已移到仓库外归档：`E:\Opensource\rpc-labs\_archive\v0.2-rfc-inputs\`（含 README），仓库内对它们的路径引用按「外部输入」理解；归档不改变「不入库」的裁决。
 - **Q7**：搁置（2026-12-02 裁决），暂不引入 `Connect-Retryable`；不排进 v0.2 或 v0.3 计划，需要时重新评估。
 

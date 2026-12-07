@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -98,6 +99,10 @@ type options struct {
 	// when compression is disabled. nats.go serializes a header synchronously
 	// and only reads the values, so every publish can assign this one slice.
 	acceptEncoding []string
+	// callbackPanics counts panics recovered from user-supplied Metrics
+	// callbacks. It is internal on purpose: the log record is the operator
+	// interface, and 1.0 does not freeze a counter method.
+	callbackPanics atomic.Int64
 }
 
 // newOptions applies opts on top of the defaults and validates the result.

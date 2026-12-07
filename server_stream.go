@@ -75,6 +75,14 @@ type serverStream struct {
 	overflowOnce sync.Once
 	// dropped counts the frames the demux discarded because frames was full.
 	dropped atomic.Int64
+	// lateFrames counts frames that arrived after the end frame was published
+	// or after termination was claimed. They are dropped without touching the
+	// pending counts, the receive window, or any other metric.
+	lateFrames atomic.Int64
+	// publishFailures counts control frames (headers, end) whose publish
+	// failed. The call still ends; the count and the log record explain why the
+	// peer saw no terminal frame.
+	publishFailures atomic.Int64
 
 	mu   sync.Mutex
 	cond *sync.Cond
@@ -275,13 +283,15 @@ func (s *serverStream) watchContext() {
 // locally; the handler's blocked calls report the context error.
 func (s *serverStream) timeout() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.endSent || s.terminating != nil {
+		s.mu.Unlock()
 		return
 	}
 	s.terminating = context.DeadlineExceeded
-	_ = s.publishEndLocked(errorf(connect.CodeDeadlineExceeded, "call deadline expired"), nil)
+	publishErr := s.publishEndLocked(errorf(connect.CodeDeadlineExceeded, "call deadline expired"), nil)
 	s.cond.Broadcast()
+	s.mu.Unlock()
+	s.logControlPublishFailure("end", publishErr)
 }
 
 // readLoop consumes the per-call request queue. It keeps running while the
@@ -326,6 +336,14 @@ func (s *serverStream) deliver(msg *nats.Msg) {
 // the reader should keep going.
 func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 	s.clock.markSeen()
+	// A frame that arrives after the end frame was published, or after another
+	// path claimed termination, belongs to a finished call. Processing it could
+	// still move the receive window or the pending-bytes check for a call that
+	// will never read again, so it is dropped before any of those touch it.
+	if s.late() {
+		s.lateFrames.Add(1)
+		return false
+	}
 	frame, err := parseFrame(msg.Header, msg.Data)
 	if err != nil {
 		s.terminate(err)
@@ -379,6 +397,15 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 		s.terminate(errorf(connect.CodeInternal, "unexpected %s frame on the request inbox", frame.kind))
 		return false
 	}
+}
+
+// late reports whether the call already published its end frame or is
+// terminating. The check is the gate for every inbound frame, so a late frame
+// cannot alter a call that is already over.
+func (s *serverStream) late() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.endSent || s.terminating != nil
 }
 
 // mergeConsumed advances the send window from a Connect-Consumed value and
@@ -823,20 +850,23 @@ func (s *serverStream) peerCanceled() {
 // cancel and overwrite the code the caller sees in Metrics.
 func (s *serverStream) abortWith(err *connect.Error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.endSent || s.terminating != nil {
+		s.mu.Unlock()
 		return
 	}
 	s.terminating = err
-	_ = s.publishEndLocked(err, nil)
+	publishErr := s.publishEndLocked(err, nil)
 	s.cancel()
 	s.cond.Broadcast()
+	s.mu.Unlock()
+	s.logControlPublishFailure("end", publishErr)
 }
 
 // finalize publishes the end frame exactly once and tears the stream down.
 func (s *serverStream) finalize(handlerErr error) {
 	s.finishOnce.Do(func() {
 		s.mu.Lock()
+		var headerErr, endErr error
 		if !s.aborted && !s.endSent {
 			final := scrubHandlerError(handlerErr)
 			if s.terminating != nil {
@@ -848,13 +878,26 @@ func (s *serverStream) finalize(handlerErr error) {
 			// headers; they travel in a headers frame before the end frame,
 			// since end carries only the trailers (protocol.md §5).
 			if !s.headersFlushed && s.info.ResponseHeader().Len() > 0 {
-				_ = s.flushHeadersLocked()
+				headerErr = s.flushHeadersLocked()
 			}
-			_ = s.publishEndLocked(final, s.info.ResponseTrailer())
+			endErr = s.publishEndLocked(final, s.info.ResponseTrailer())
 		}
 		s.mu.Unlock()
+		s.logControlPublishFailure("headers", headerErr)
+		s.logControlPublishFailure("end", endErr)
 		s.cleanup()
 	})
+}
+
+// logControlPublishFailure records a terminal or headers frame that never
+// reached the peer. The end frame has no retry: the call is over either way, so
+// the failure is logged and counted rather than returned.
+func (s *serverStream) logControlPublishFailure(kind string, err error) {
+	if err == nil {
+		return
+	}
+	s.publishFailures.Add(1)
+	s.opts.logControlPublishFailure(s.streamID, s.spec.Procedure, kind, err)
 }
 
 // publishEndLocked publishes the terminal frame.

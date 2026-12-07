@@ -246,7 +246,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 			stream.cleanup()
 		}
 	}()
-	t.opts.streamStarted(stream.metricsInfo())
+	t.opts.streamStartedFromConstructor(stream.metricsInfo())
 	stream.clock.start(startedAt)
 	// Registering before open is published lets the loop notice a server that
 	// never answers; the ping itself waits for ready (protocol.md §4.1).
@@ -838,7 +838,7 @@ func (s *clientStream) handleInbound(msg *nats.Msg) bool {
 // handleReady processes the server's handshake frame and releases the queued
 // close-send, credit, and ping frames.
 func (s *clientStream) handleReady(frame *frame) bool {
-	ready, err := validateReady(frame)
+	ready, err := validateReady(frame, s.opts.inboxPrefix)
 	if err != nil {
 		s.abort(err)
 		return false

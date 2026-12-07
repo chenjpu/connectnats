@@ -11,7 +11,7 @@
 | 账号 | — | 一个应用一套 NATS 账号；调用方与服务端可以是不同用户，但不能与无关应用共享可写前缀 |
 | subject 前缀 | `connect.rpc` | 同一账号内多个应用不共用前缀；改前缀时两侧同时改 |
 | queue group | `connectnats` | 同一服务的所有副本用同一个值；不同服务/不同部署不共用 |
-| inbox 前缀 | `_INBOX` | 客户端与服务端两侧一致；不一致时客户端只看得到 `DeadlineExceeded` |
+| inbox 前缀 | `_INBOX` | 客户端与服务端两侧一致；不一致时通常表现为 `DeadlineExceeded`，也可能在握手阶段被客户端以 `Internal` 拒绝（客户端用同一前缀校验 `ready` 的 `reqInbox`） |
 | 发布权限 | — | `Mount` 只能发现订阅被拒；发布被拒表现为 `DeadlineExceeded`，必须跑真实调用验收 |
 | `max_payload` | 1 MiB | 要收大于 1 MiB 的消息时先调大服务端；本库的 4 MiB 接收上限不会突破它 |
 | `max_subscriptions` | 不限 | 至少覆盖 `2S+1`（`S` 为每个实例挂载的服务数；启用 `$SRV` 为 `2S+2`） |
@@ -21,7 +21,8 @@
 | 调用上界 | 关闭 | 需要限制调用总时长时开 `WithMaxCallDuration(d)`（服务端取 `min(客户端 deadline, d)`）；需要回收「对端只保活、不推进」的流时开 `WithStreamIdleTimeout(d)`，`d` 应明显大于正常帧间隔。两者仅服务端生效，默认关闭 |
 | 并发预算 | 1024 | `WithMaxConcurrentCalls` 由一元与帧式共用，按最慢调用估，不要按 QPS 估 |
 | procedure 来源 | — | 不得把不可信输入直接当 procedure 名；缓存上限 4096，超限后退化为每次拼接（ADR-033） |
-| 指标回调 | — | 不得 panic：服务端 panic 会终止进程；客户端构造期 panic 会先清理再原样抛出 |
+| 指标回调 | — | 仍不建议 panic：panic 会被恢复、记 ERROR（含回调名与栈）并计数，调用继续；唯一例外是客户端构造期的 `StreamStarted`，会先清理再原样抛出 |
+| 入站数值上限 | `2^31-1` / `9223372036854` | 本实现拒绝 `Connect-Window > 2147483647` 与 `Connect-Timeout-Ms > 9223372036854`（约 292 年）；`open`/一元请求返回 `InvalidArgument`，`ready` 返回 `Internal`。这是实现安全上限，不是调优项；自研对端不要发送超过此范围的值 |
 | 重试 | 不自动重试 | 有副作用的调用必须带业务幂等键；`StreamID` 不能当幂等键 |
 | 退出 | — | 先 `Service.Shutdown(ctx)`，再关闭自己持有的 `*nats.Conn` |
 | 日志 | 关闭 | 开启 `WithLogger` 后确认不输出凭据；不要在生产开 nats.go 的协议级 trace |
@@ -38,7 +39,7 @@
 | keepalive 必须双侧对称 | 单侧 `WithKeepalive(0, 0)` 时，静默健康流在 timeout 后被杀 | 两侧配置由同一份部署模板生成；`WithKeepalive(30s, 31s)` 应被构造拒绝（校验 `timeout ≥ 2×interval`） |
 | procedure 不得来自不可信输入 | 缓存被外部路径刷到上限（4096）后不再缓存，调用退化为每次拼接 | 调用点只接受生成的常量 procedure；不要把 HTTP 路径、消息字段直接传入 |
 | handler 必须尊重 ctx 并返回 | 每个不返回的 handler 永久占 1 个并发名额，累计到上限后整服务拒绝新调用 | 代码评审确认 handler 监听 `ctx.Done()`；`Shutdown(ctx)` 超时日志里的残留计数应在预算内为 0 |
-| 指标回调不得 panic | 服务端 panic 终止进程；客户端构造期 panic 会先清理再原样抛出 | 回调内不做可能 panic 的断言/空指针解引用；构造期用一条测试调用覆盖 panic 路径 |
+| 指标回调不得 panic | 旧行为是服务端 panic 终止进程；现在服务端与客户端回调的 panic 会被恢复、记 ERROR 并计数，调用继续；构造期 `StreamStarted` 仍会清理后原样抛出 | 回调内仍不做可能 panic 的断言/空指针解引用；用一条测试调用覆盖 panic 路径，确认进程存活且日志出现 `connectnats: panic in callback` |
 
 ## 2. 账号与 ACL
 
@@ -110,7 +111,7 @@
 ## 4. inbox（`_INBOX`）
 
 - 客户端池订阅是 `<inboxPrefix>.<transportToken>.*.resp`；服务端池订阅是 `<inboxPrefix>.<instanceToken>.*.req`，每实例一条、与并发无关。
-- `WithInboxPrefix` 必须在客户端与服务端两侧一致（默认 `_INBOX`）。服务端用这个前缀校验请求的 `Reply`；不一致时请求被拒，而错误又发不回不合法前缀，调用方只看到 `DeadlineExceeded`。若部署改写了 inbox 根，两侧同时改，并按 2.2 重新核对 ACL。
+- `WithInboxPrefix` 必须在客户端与服务端两侧一致（默认 `_INBOX`）。服务端用这个前缀校验请求的 `Reply`；客户端也用同一前缀校验 `ready` 返回的 `reqInbox`。不一致时：服务端拒收请求且错误发不回不合法前缀，调用方通常看到 `DeadlineExceeded`；若服务端接受了握手，客户端会在收到 `ready` 后以 `Internal` 终止。若部署改写了 inbox 根，两侧同时改，并按 2.2 重新核对 ACL。
 - 收窄 ACL 的 `*.*.req` / `*.*.resp` 假设前缀不含点、且 subject 恰好 4 个 token；改前缀或自研客户端前先核对。
 - NATS 的 `allow_responses` 不能替代服务端生成的请求 inbox：它只覆盖「回复收到的请求」，而服务端请求池是服务端自己订阅的 subject。
 

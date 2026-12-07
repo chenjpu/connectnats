@@ -161,7 +161,7 @@ func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryC
 			call.cleanup()
 		}
 	}()
-	t.opts.streamStarted(call.metricsInfo())
+	t.opts.streamStartedFromConstructor(call.metricsInfo())
 	go call.watchContext()
 	constructed = true
 	return call, nil
@@ -296,6 +296,9 @@ func (c *unaryCall) Send(msg any) error {
 		millis := int64(time.Until(deadline) / time.Millisecond)
 		if millis < 1 {
 			millis = 1
+		}
+		if millis > maxTimeoutMillis {
+			millis = maxTimeoutMillis
 		}
 		setHeaderInt(header, headerTimeoutMs, millis)
 	}

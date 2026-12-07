@@ -16,9 +16,23 @@ package connectnats
 
 import (
 	"errors"
+	"math"
 	"time"
 
 	"connectrpc.com/connect/v2"
+)
+
+const (
+	// maxFrameWindow is the largest Connect-Window this implementation accepts.
+	// The wire value is a decimal int64, but every receive window is stored in
+	// an int and queue capacities are derived from it, so a larger value either
+	// exhausts memory (64-bit) or wraps negative (32-bit). The bound only
+	// prevents those failures; it is not an operating recommendation.
+	maxFrameWindow = math.MaxInt32
+	// maxTimeoutMillis bounds Connect-Timeout-Ms so its conversion to
+	// time.Duration cannot overflow: millis * time.Millisecond must fit in an
+	// int64. It is roughly 292 years, far above any useful call deadline.
+	maxTimeoutMillis int64 = math.MaxInt64 / int64(time.Millisecond)
 )
 
 // frameKind is the value of Connect-Frame.
@@ -334,6 +348,15 @@ func validateOpenPayload(f *frame, contentCoding string) (window int, hasMessage
 	if rawWindow < 0 {
 		return 0, false, false, 0, errorf(connect.CodeInvalidArgument, "%s must not be negative", headerWindow)
 	}
+	if rawWindow > maxFrameWindow {
+		return 0, false, false, 0, errorf(
+			connect.CodeInvalidArgument,
+			"%s %d exceeds the implementation limit %d",
+			headerWindow,
+			rawWindow,
+			maxFrameWindow,
+		)
+	}
 	// Step 11: the has-message flag and the payload must agree, and a frame
 	// must not claim compression it did not apply.
 	hasMessage, _, err = f.boolean(headerHasMessage)
@@ -362,6 +385,15 @@ func validateOpenPayload(f *frame, contentCoding string) (window int, hasMessage
 	if ok && timeoutMillis < 0 {
 		return 0, false, false, 0, errorf(connect.CodeInvalidArgument, "%s must not be negative", headerTimeoutMs)
 	}
+	if ok && timeoutMillis > maxTimeoutMillis {
+		return 0, false, false, 0, errorf(
+			connect.CodeInvalidArgument,
+			"%s %d exceeds the implementation limit %d",
+			headerTimeoutMs,
+			timeoutMillis,
+			maxTimeoutMillis,
+		)
+	}
 	return int(rawWindow), hasMessage, compressed, time.Duration(timeoutMillis) * time.Millisecond, nil
 }
 
@@ -377,7 +409,13 @@ type readyFrame struct {
 // validateReady applies the server-to-client side of the header table
 // (protocol.md §4.2). Every violation is an internal protocol error: the
 // server built the frame, so a malformed one is a bug, not peer input.
-func validateReady(f *frame) (*readyFrame, error) {
+//
+// inboxPrefix is the client's own inbox namespace. The ready frame names the
+// server-owned request inbox the client will publish to, and production
+// deployment already requires both sides to configure the same prefix
+// (production-deployment.md §4), so the client checks it rather than trusting
+// any subject that merely looks like one.
+func validateReady(f *frame, inboxPrefix string) (*readyFrame, error) {
 	codec, err := f.mustString(headerCodec)
 	if err != nil {
 		return nil, err
@@ -396,6 +434,15 @@ func validateReady(f *frame) (*readyFrame, error) {
 	if window < 0 {
 		return nil, errorf(connect.CodeInternal, "frame ready: %s must not be negative", headerWindow)
 	}
+	if window > maxFrameWindow {
+		return nil, errorf(
+			connect.CodeInternal,
+			"frame ready: %s %d exceeds the implementation limit %d",
+			headerWindow,
+			window,
+			maxFrameWindow,
+		)
+	}
 	if version, ok, err := f.int64(headerProtocolVersion); err != nil {
 		return nil, errorf(connect.CodeInternal, "%s: %v", headerProtocolVersion, err)
 	} else if ok && version != protocolVersion {
@@ -413,7 +460,7 @@ func validateReady(f *frame) (*readyFrame, error) {
 	if !ok {
 		return nil, errorf(connect.CodeInternal, "frame ready: missing %s header", headerRequestSubject)
 	}
-	if err := validateRequestSubject(requestInbox); err != nil {
+	if err := validateInbox(inboxPrefix, requestInbox, clientToServer); err != nil {
 		return nil, err
 	}
 	responseHeader := &connect.Header{}

@@ -64,6 +64,15 @@ func (m *microServer) dispatch(msg *nats.Msg) {
 	if msg.Reply == "" {
 		return
 	}
+	// The reply subject is peer input and becomes a publish target. A monitor
+	// uses the normal request-reply inbox (_INBOX.<nuid>) or its own configured
+	// prefix, so the filter is structural rather than tied to this package's
+	// inbox prefix: two tokens at least, no wildcards, and never a $-rooted
+	// system namespace such as $SYS or $JS.
+	if err := validateMicroReply(msg.Reply); err != nil {
+		m.opts.logMicroError(msg.Subject, err)
+		return
+	}
 	tokens := strings.Split(msg.Subject, ".")
 	if len(tokens) < 2 || len(tokens) > 4 || tokens[0] != microControlPrefix {
 		return
@@ -108,6 +117,44 @@ func (m *microServer) dispatch(msg *nats.Msg) {
 			return
 		}
 	}
+}
+
+// validateMicroReply filters the reply subject of a discovery request. It is a
+// coarse boundary, not an authorization check: NATS ACLs decide who may write
+// where. Its purpose is to stop one tiny request from making the server publish
+// JSON into a system namespace or a wildcard.
+func validateMicroReply(subject string) error {
+	if subject == "" {
+		return errorf(connect.CodeInvalidArgument, "micro reply subject must not be empty")
+	}
+	if strings.ContainsAny(subject, " \t\r\n*>") {
+		return errorf(
+			connect.CodeInvalidArgument,
+			"micro reply subject %q must not contain whitespace or wildcards",
+			subject,
+		)
+	}
+	tokens := strings.Split(subject, ".")
+	if len(tokens) < 2 {
+		return errorf(
+			connect.CodeInvalidArgument,
+			"micro reply subject %q must have at least two tokens",
+			subject,
+		)
+	}
+	for _, token := range tokens {
+		if token == "" {
+			return errorf(connect.CodeInvalidArgument, "micro reply subject %q contains an empty token", subject)
+		}
+	}
+	if strings.HasPrefix(tokens[0], "$") {
+		return errorf(
+			connect.CodeInvalidArgument,
+			"micro reply subject %q must not target a $-rooted system namespace",
+			subject,
+		)
+	}
+	return nil
 }
 
 // targets resolves the service addressed by a control subject. A global verb

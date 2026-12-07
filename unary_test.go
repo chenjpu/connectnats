@@ -836,3 +836,64 @@ func TestUnaryNegotiatesResponseEncoding(t *testing.T) {
 		t.Error("response was not compressed")
 	}
 }
+
+// TestUnaryTimeoutAboveLimitIsRejected is E-2: Connect-Timeout-Ms is bounded
+// before it is converted to a time.Duration, so an overflowing value is a
+// request error rather than an undefined deadline.
+func TestUnaryTimeoutAboveLimitIsRejected(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	server := connect.NewServer()
+	server.Register(echoMethod(testPingProcedure, "pong:"))
+	service, err := Mount(conn, server)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	header := call.headers()
+	setHeaderInt(header, headerTimeoutMs, maxTimeoutMillis+1)
+	call.publish(call.subject, call.respInbox, header, marshalString(t, &wrapperspb.StringValue{Value: "hi"}))
+	natstest.RequireCode(t, call.expectError(), connect.CodeInvalidArgument)
+}
+
+// TestUnaryReceiveClearsRequestPayload is E-5: Receive releases the request
+// payload as soon as it takes it, so a large single message is not kept alive
+// through the call's remaining lifetime.
+func TestUnaryReceiveClearsRequestPayload(t *testing.T) {
+	t.Parallel()
+	var cleared atomic.Bool
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: testSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			call, ok := stream.(*serverUnaryCall)
+			if !ok {
+				return errorf(connect.CodeInternal, "unexpected stream type %T", stream)
+			}
+			cleared.Store(call.request == nil)
+			return stream.Send(&wrapperspb.StringValue{Value: "pong:" + req.Value})
+		},
+	})
+	transport := startService(t, server)
+	var res wrapperspb.StringValue
+	if err := connect.NewClient(transport).CallUnary(
+		context.Background(),
+		testSpec(),
+		&wrapperspb.StringValue{Value: "hi"},
+		&res,
+	); err != nil {
+		t.Fatalf("CallUnary: %v", err)
+	}
+	if res.Value != "pong:hi" {
+		t.Fatalf("value = %q, want pong:hi", res.Value)
+	}
+	if !cleared.Load() {
+		t.Fatal("request payload was still reachable after Receive")
+	}
+}

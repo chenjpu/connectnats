@@ -129,6 +129,13 @@ func (s UnaryStage) String() string {
 // stream is safe; calling a method that waits for the same stream to make
 // progress (Receive, for example) deadlocks the caller. An active-stream gauge
 // can be derived by pairing StreamStarted with StreamEnded.
+//
+// A panic in a callback is recovered, logged as "connectnats: panic in
+// callback" with the callback name and stack, and counted; the stream or
+// operation that reported it continues. The single exception is StreamStarted
+// on a client constructor, which runs on the caller's goroutine: after the
+// half-built call is cleaned up, the panic reaches the caller so it learns its
+// callback is broken.
 type Metrics struct {
 	// StreamStarted runs once a stream is accepted by a service or created by
 	// a transport. Every StreamStarted is followed by exactly one StreamEnded.
@@ -151,8 +158,22 @@ type Metrics struct {
 	CreditBlocked func(StreamMetrics)
 }
 
-// streamStarted reports an accepted stream, if the callback is set.
+// streamStarted reports an accepted stream, if the callback is set. A panic is
+// contained (logged and counted) like every other Metrics callback.
 func (o *options) streamStarted(info StreamMetrics) {
+	if o != nil && o.metrics.StreamStarted != nil {
+		defer o.recoverCallback("metrics.StreamStarted")
+		o.metrics.StreamStarted(info)
+	}
+}
+
+// streamStartedFromConstructor is streamStarted for the client constructors.
+// They run on the caller's goroutine and invoke StreamStarted before returning
+// the call, so the documented contract is that a panic cleans the half-built
+// call up and then reaches the caller: a caller that never received a live call
+// has no other way to learn its callback is broken. Every other invocation site
+// uses the contained streamStarted.
+func (o *options) streamStartedFromConstructor(info StreamMetrics) {
 	if o != nil && o.metrics.StreamStarted != nil {
 		o.metrics.StreamStarted(info)
 	}
@@ -161,6 +182,7 @@ func (o *options) streamStarted(info StreamMetrics) {
 // streamReady reports a completed handshake, if the callback is set.
 func (o *options) streamReady(info StreamMetrics, latency time.Duration) {
 	if o != nil && o.metrics.StreamReady != nil {
+		defer o.recoverCallback("metrics.StreamReady")
 		o.metrics.StreamReady(info, latency)
 	}
 }
@@ -168,6 +190,7 @@ func (o *options) streamReady(info StreamMetrics, latency time.Duration) {
 // streamEnded reports a released stream and its terminal error.
 func (o *options) streamEnded(info StreamMetrics, err *connect.Error) {
 	if o != nil && o.metrics.StreamEnded != nil {
+		defer o.recoverCallback("metrics.StreamEnded")
 		o.metrics.StreamEnded(info, err)
 	}
 }
@@ -175,6 +198,7 @@ func (o *options) streamEnded(info StreamMetrics, err *connect.Error) {
 // creditBlocked reports one Send that had to wait for the peer's window.
 func (o *options) creditBlocked(info StreamMetrics) {
 	if o != nil && o.metrics.CreditBlocked != nil {
+		defer o.recoverCallback("metrics.CreditBlocked")
 		o.metrics.CreditBlocked(info)
 	}
 }

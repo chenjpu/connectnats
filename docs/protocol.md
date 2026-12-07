@@ -128,13 +128,13 @@ service 名本身含 `.`（如 `connect.ping.v1.PingService`），因此订阅 `
 
 `open` 中的 `Connect-Request-Subject` **不参与校验**：服务端 MUST 忽略它的值，即使它缺失、越界或含通配符。`reqInbox` 完全由服务端生成，形如 `<inboxPrefix>.<instanceToken>.<routeToken>.req`，MUST 不含通配符、MUST 与 `respInbox` 不同。
 
-`ready` 是客户端唯一获知 `reqInbox` 的位置。客户端收到 `ready` 后 MUST 做结构性校验，任一失败即 `Internal` 终止：
+`ready` 是客户端唯一获知 `reqInbox` 的位置。客户端收到 `ready` 后 MUST 用**自己配置的** `inboxPrefix` 做与 `respInbox` 同构的校验，任一失败即 `Internal` 终止：
 
-1. `Connect-Request-Subject` 存在、非空；
-2. MUST NOT 含空白、`*`、`>`；
-3. MUST 以 `.req` 结尾，至少 3 个非空 token。
+1. `Connect-Request-Subject` 存在、以 `<inboxPrefix>.` 开头；
+2. MUST NOT 含空白、`*`、`>`、`/`，MUST NOT 以 `.` 结尾；
+3. 去掉前缀后 MUST 形如 `<pool>.<stream>.req`（至少 3 个非空 token），且最后一个 token 为 `req`。
 
-客户端不知道服务端的 `inboxPrefix`，因此只能做结构校验；真正的边界是 NATS ACL——客户端凭据可能没有向该子树发布的权限，此时错误由 NATS 返回。
+因此客户端与服务端 MUST 配置相同的 `inboxPrefix`（默认 `_INBOX`，见 `production-deployment.md §4`）。与 `respInbox` 不同，这一侧用的是客户端自己的前缀，所以伪造的 `ready` 无法把请求重定向到本前缀之外（例如 `$SYS.>` 或通配符）。授权边界仍由 NATS ACL 承担：前缀校验只保证「发布目标落在双方约定的 inbox 空间内」，不保证客户端凭据对此子树有写权限，后者由 NATS 返回错误。
 
 理由：若请求 inbox 由对端提供，客户端可让服务端订阅 `>`；现在它是服务端自行生成的值，这半边攻击面随之消失，只剩 `respInbox` 仍需防注入（否则客户端可让服务端向 `$SYS.>` 发布）。
 
@@ -269,6 +269,7 @@ payload:
 - `list` 的值 MUST 用 `,` 分隔，元素不得含逗号与空白；接收方 MUST trim 后忽略空元素。
 - 数值 header 超过 `int64` 可表示范围时 MUST 判为协议错误。
 - `Connect-Window` 小于 `1` 且不为 `0` 时 MUST 判为协议错误。
+- **实现安全上限**：本实现接受 `Connect-Window ≤ 2147483647`（`math.MaxInt32`）与 `Connect-Timeout-Ms ≤ 9223372036854`（`math.MaxInt64 / 1ms`，约 292 年）。前者避免窗口进入 `int` 后溢出或耗尽内存，后者避免换算成 `time.Duration` 时乘法溢出。超限值在 `open`/一元请求上返回 `InvalidArgument`，在 `ready` 上返回 `Internal`。这是本实现的上界，不是协议对所有实现的约束；错误信息会回显该上限。
 - `Connect-Seq` MUST 从 `1` 开始；服务端与客户端各自维护独立计数。
 - 接收方 MUST 忽略未知的 `Connect-*` header（`Connect-Frame` 除外），以便向前兼容。
 
@@ -592,7 +593,7 @@ server: ← end
 | 7 | `respInbox` 校验（§2.3） | `Internal` |
 | 8 | `Connect-Codec` 在支持列表内 | `Unimplemented` |
 | 9 | `Connect-Content-Encoding` 在支持列表内（`identity` 恒支持） | `Unimplemented` |
-| 10 | `Connect-Window` 合法 | `InvalidArgument` |
+| 10 | `Connect-Window` 合法：非负、不超过实现上限 `2^31-1`；`Connect-Timeout-Ms` 非负且不超过实现上限 | `InvalidArgument` |
 | 11 | `Connect-Has-Message` / payload 一致；`Connect-Compressed` 与编码一致 | `Internal` |
 | 12 | 声明的 `Connect-Stream-Type` 不是 `unary`（一元必须是单消息，§13.1） | `Unimplemented` |
 | 13 | 并发信号量可获取 | `ResourceExhausted` |
@@ -660,8 +661,11 @@ server: ← end
 
 - 客户端收到 `end` 或本地 abort 后，reader 在终止路径内立即停止并把该 `streamToken` 从 `Transport` 的池路由表移除。此后到达的帧由 demux 丢弃，`Receive` 不会看到，也不会计数；已入队的 pending 仍按 §12.1 的 `Receive` 语义读完。
 - 服务端 `finalize` 发布 `end`、收到 `cancel`、deadline、keepalive 或 `Shutdown` 之后，`cleanup` 把该调用从实例池的路由表移除；池订阅本身仍在，但此后到达的帧在 demux 处被丢弃，同样不可见。
-- v1 不提供迟到帧计数。需要可观测性时在 P1 增加 `DroppedMessages`，并且 MUST 同时定义计数发生在哪一层：NATS 层丢弃的帧不能算作传输层指标。
+- 服务端还存在一个**路由已移除之前**的窗口：`end` 已发布或已进入 `terminating`，但 reader 仍可能收到已入队的帧。`handleInbound` 在入口处直接丢弃这些帧并计入内部 `lateFrames`；它们不推进接收窗口、不增加 pending、不触发任何指标。路由移除之后到达的帧仍由 demux 丢弃且不计数（那属于 NATS 层，不能算作传输层指标）。
+- `end`/`headers` 这类终结帧发布失败时，调用仍然结束（没有重试），但会记一条 WARN（`connectnats: failed to publish a control frame`，含 stream、procedure、帧类型与错误）并计入内部 `publishFailures`，解释对端为何没看到终止帧。
 - `opening` 阶段的取消不是迟到帧：按 §10.5 的宽限期处理，宽限期内收到 `ready` 仍会发布 `cancel`。
+
+`lateFrames` 与 `publishFailures` 目前是内部计数，不对外暴露 API；1.0 只冻结日志字段（`stream`、`procedure`、`frame`），不冻结计数方法。
 
 ### 12.5 错误映射
 
@@ -846,7 +850,7 @@ v2 不是「有空就加功能」的版本。只有下面这些**线协议层面
 | 10 | header 名 canonicalize 后再比较；CR/LF 在发送前拒绝 | `TestCanonicalizeHeaders`、`TestMetadataRejectsCRLF` |
 | 11 | `-Bin` 值使用 `connect.EncodeBinaryHeader`；`error.details[].debug` 是 JSON 值而非 base64 | `TestMetadataRoundTrip`、`TestEndStreamRoundTrip` |
 | 12 | `Connect-Window`/`Connect-Seq`/`Connect-Consumed` 的数值解析拒绝负数与溢出 | `TestParseDecimal`、`TestHeaderInt` |
-| 13 | 服务端对 `respInbox` 做前缀与通配符校验；`ready` 中的 `reqInbox` 做结构校验 | `TestServerIgnoresInvalidReply`、`TestValidateReadyRejectsBadRequestSubject`、`TestValidateInbox` |
+| 13 | 服务端对 `respInbox` 做前缀与通配符校验；`ready` 中的 `reqInbox` 用客户端自己的 `inboxPrefix` 做同构校验 | `TestServerIgnoresInvalidReply`、`TestValidateReadyRejectsBadRequestSubject`、`TestValidateInbox`、`TestClientRejectsReadyOutsideInboxPrefix` |
 | 14 | `open` 中出现 `Connect-Request-Subject` 时被忽略，不影响路由或校验 | `TestValidateOpenIgnoresRequestSubject`、`TestServerIgnoresInjectedRequestInbox` |
 | 15 | `open` 的 `Connect-Protocol-Version` 缺失或不可解析为 `InvalidArgument`，不等于 `1` 返回 `Unimplemented` | `TestServerEarlyTermination`、`TestValidateOpenFailures` |
 | 16 | 控制帧与 `end` 不压缩；`Connect-Compressed` 只在编码非 `identity` 时出现 | `TestCompressionOnlyWrapsMessages` |

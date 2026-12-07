@@ -47,14 +47,14 @@
 | R-P1-02 | 高 | 无「最长调用时长」与「空闲数据超时」：只发 ping 的流可无限占用名额 | 外部 S2 | `server_stream.go` 超时装配处、`WithMaxConcurrentCalls` 默认 1024 | B-2 | 已修（默认关闭） |
 | R-P1-03 | 高 | keepalive 三问题：堆条目保留 `peer`、挂钟非单调、ping/过期在单 goroutine 内联 | 外部 C5 | `keepalive.go:41/51/181/267/273` | B-2 | 已修 |
 | R-P1-04 | 高 | 网络 I/O 在流状态锁内：背压时 `readLoop` 被 `mergeConsumed` 卡住，尾延迟拉长 | 外部 C6 | `client_stream.go:677-698`、`server_stream.go:720-741` | G | 1.0 后 |
-| R-P1-05 | 高 | 客户端对 `ready.reqInbox` 校验过松：只查形状，不查自己的 inbox 前缀 | 外部 S4 | `wire.go:416`、`subject.go:171`、`production-deployment.md §4` | E | 待办 |
-| R-P1-06 | 高 | micro 回复未校验 subject，且 `id` 与路由 token 同源 | 外部 S5 | `micro_server.go:60-108`、`server.go:174` | C + E | 待办 |
-| R-P1-07 | 中 | NATS 回调入口无 `recover`；fuzz 只覆盖 `parseFrame`/`decodeEndStream` | 外部 S7 | `server_dispatch.go`、`micro_server.go:60`、`unary_server.go:521` | E | 待办 |
-| R-P1-08 | 中 | 输入上界缺失：`Connect-Timeout-Ms` 乘法溢出、`Connect-Window` 32 位截断 | 外部 S6 | `wire.go:365`、`unary_server.go:169` | E | 待办 |
-| R-P1-09 | 中 | 一元服务端请求体滞留：`Receive` 解码后未置空 `c.request` | 外部 P10 | `unary_server.go:340` | E | 待办 |
+| R-P1-05 | 高 | 客户端对 `ready.reqInbox` 校验过松：只查形状，不查自己的 inbox 前缀 | 外部 S4 | `wire.go:416`、`subject.go:171`、`production-deployment.md §4` | E | 已修 |
+| R-P1-06 | 高 | micro 回复未校验 subject，且 `id` 与路由 token 同源 | 外部 S5 | `micro_server.go:60-108`、`server.go:174` | C + E | 已修 |
+| R-P1-07 | 中 | NATS 回调入口无 `recover`；fuzz 只覆盖 `parseFrame`/`decodeEndStream` | 外部 S7 | `server_dispatch.go`、`micro_server.go:60`、`unary_server.go:521` | E | 已修 |
+| R-P1-08 | 中 | 输入上界缺失：`Connect-Timeout-Ms` 乘法溢出、`Connect-Window` 32 位截断 | 外部 S6 | `wire.go:365`、`unary_server.go:169` | E | 已修 |
+| R-P1-09 | 中 | 一元服务端请求体滞留：`Receive` 解码后未置空 `c.request` | 外部 P10 | `unary_server.go:340` | E | 已修 |
 | R-P1-10 | 高 | `Shutdown` 是立即中止而非排空，命名与 README 暗示不一致 | 外部 C3 | `server.go:386-397`；`README` 示例 | F | 待办 |
 | R-P1-11 | 中低 | `subjectCount` 上限存在并发竞态，注释「never exceeds」不准确 | 自查 | `transport.go:355-376`、`:88-91` | B-1 | 已修 |
-| R-P1-12 | 中低 | 一元成功路径未走 `validateInbox`，与错误路径不对称 | 自查 | `unary_server.go:521-524`、`:663-681` | E | 待办 |
+| R-P1-12 | 中低 | 一元成功路径未走 `validateInbox`，与错误路径不对称 | 自查 | `unary_server.go:521-524`、`:663-681` | E | 已修 |
 
 ### 2.3 P2（文档、供应链、性能与结构；1.0 前只做零风险部分）
 
@@ -160,12 +160,20 @@
 
 | 子项 | 改动 | 关键测试 |
 |---|---|---|
-| E-1 R-P1-05 | 客户端对 `ready.reqInbox` 走 `validateInbox(opts.inboxPrefix, reqInbox, clientToServer)` | 伪造前缀外 `ready` → `InvalidArgument` |
-| E-2 R-P1-08 | `Connect-Timeout-Ms` 转换前做上界；`Connect-Window` 限幅到 int 安全范围；`ReadMaxBytes(0)`/`HeaderMaxBytes(0)` 语义写入文档（不改默认） | 极值负向用例：溢出、负值、超上限 |
-| E-3 R-P1-12 | 一元成功路径补 `validateInbox`，与 `rejectUnary` 对齐 | 异常 `Reply` 的一元调用被拒 |
-| E-4 R-P1-07 | `dispatch`/`dispatchCancel`/池 demux/micro 入口统一 `recover` + 日志 + 计数；fuzz 扩到 `validateOpen`/`validateInbox`/`streamIDFromResponseInbox`/`decodeMetadata`/一元 header 路径 | `TestCallbackPanicIsContained`；fuzz 冒烟无 crash |
-| E-5 R-P1-09 | 一元 `Receive` 解码后 `c.request = nil` | 白盒断言字段为 nil |
-| E-6 R-P2-18/19 | `handleInbound` 入口统一拦截 `endSent`/`terminating` 后的迟到帧并计数；终结帧发布失败记 WARN | 迟到帧不影响指标/预算；失败路径有日志 |
+| E-1 R-P1-05 | 客户端对 `ready.reqInbox` 走 `validateInbox(opts.inboxPrefix, reqInbox, clientToServer)`，删除了只查形状的 `validateRequestSubject`；`ready.reqInbox` 必须落在客户端自己的 inbox 前缀内 | `TestClientRejectsReadyOutsideInboxPrefix`；`TestValidateReadyRejectsBadRequestSubject`（补前缀外/`$SYS`/斜杠） |
+| E-2 R-P1-08 | `Connect-Timeout-Ms` 转换 `time.Duration` 前限幅到 `math.MaxInt64/1ms`；`Connect-Window` 在 `open`/`ready`/一元服务端统一限幅到 `math.MaxInt32`；客户端生成 `Connect-Timeout-Ms` 时同样 clamp | `TestValidateOpenFailures`（超 window/超 timeout 负向用例）、`TestUnaryTimeoutAboveLimitIsRejected`、`TestValidateReadyRejectsWindowAboveLimit` |
+| E-3 R-P1-12 | 一元成功路径在 `newServerUnaryCall` 先 `validateInbox(..., serverToClient)`，与 `rejectUnary` 对齐；`Reply` 不合规不再进入 handler | `TestUnaryRejectsWildcardReplyInbox` |
+| E-4 R-P1-07 | 在用户回调边界统一 `recover`：四个 Metrics helper 用 `recoverCallback` 记日志（`connectnats: panic in callback`）并累加内部 `callbackPanics`；客户端构造器路径的 `StreamStarted` 保留「清理后重新抛出」契约（`streamStartedFromConstructor`）；新增 `FuzzProtocolValidation` 覆盖 `validateInbox`/`validateMicroReply`/`streamIDFromResponseInbox`/`decodeMetadata`/`validateOpen`/`validateReady` | `TestCallbackPanicIsContained`、`TestCallbackPanicInStreamEndedIsContained`、`TestMetricsPanicDuringConstructionReleasesTheSlot`；fuzz 冒烟无 crash |
+| E-5 R-P1-09 | 一元 `Receive` 取走请求后立即 `c.request = nil`，大请求体不再随调用存活 | `TestUnaryReceiveClearsRequestPayload` |
+| E-6 R-P2-18/19 | `handleInbound` 入口在 `endSent`/`terminating` 后直接丢弃迟到帧并计数 `lateFrames`；`finalize`/`abortWith`/`timeout` 的 headers/end 发布失败记 WARN 并计数 `publishFailures` | `TestLateFrameAfterEndIsDropped`、`TestEndPublishFailureIsLoggedAndCounted` |
+| E-7 R-P1-06 | micro 发现回复前校验 `msg.Reply`：至少两 token、无通配符/空白、拒绝 `$` 根命名空间（`$SYS`/`$JS` 等）；兼容 `_INBOX.<nuid>` 监控回复 | `TestMicroReplyInSystemNamespaceIsDropped` |
+
+状态：已修（2026-12-07）。两处设计取舍需如实说明：
+
+1. **panic 隔离放在用户回调边界，而不是每个 NATS 入口或整段 goroutine。** 入口级 `recover` 会把库自身的 bug 也吞掉，并可能留下半注册状态；goroutine 级 `recover` 则会让调用永远不结束。因此恢复只包住 4 个 Metrics 回调，记录 `callback`、`panic` 与 `stack`，调用继续。唯一例外是客户端构造器里的 `StreamStarted`：调用方还没拿到可用的 call，panic 清理半成品后必须回到调用方，否则它无从得知回调坏了（该契约由既有 `metrics_panic_test.go` 钉住）。
+2. **E-7 只做结构过滤，不替代授权。** 谁能向哪个 subject 写入由 NATS ACL 决定；这里的过滤只阻止「一条极小请求让服务端把 JSON 发布进 `$SYS` 或通配符」。文档需同时写明这层不是鉴权。
+
+`Connect-Window`/`Connect-Timeout-Ms` 的上界是**实现安全上限**，不是运维建议值；协议本身仍允许更大值，因此该限制写在 `protocol.md §4.2` 与 `production-deployment.md`，并在拒绝错误里回显上限。
 
 提交：`fix: bound unparsed input and contain callback panics`
 
@@ -207,7 +215,7 @@
 | B | `subject-cache-serialized` | `transport.go` | `TestSubjectCacheConcurrentBound` | → 25 |
 | D | `credit-rollback` | `client_stream.go`/`server_stream.go` | `TestCreditRollbackKeepsOutstanding` | → 26 |
 | D | `ping-always-consumed` | `client_stream.go`/`server_stream.go` | `TestPingCarriesConsumedWhenWindowLimited` | → 27 |
-| E | `ready-inbox-prefix-check` | `client_stream.go` | 伪造前缀 `ready` 用例 | → 28 |
+| E | `window-upper-bound` | `wire.go` | `TestValidateOpenFailures`/`TestValidateReadyRejectsWindowAboveLimit` | → 28 |
 
 - token 随机性无法用文本变异表达，改用 **gate + claim**：`TestTokenShape`/`TestTokenNoCollision`/`TestTokensNotPredictableFromSamples`/`TestMicroIDIsNotARoutingToken` 进默认规格，gate `token-random` 锚定 `token.go`，claim 记入 `C18`。
 - `Mount` 的竞态是顺序性质（`opts` 在首个可投递订阅前定稿、pool 先于方法订阅、`subs`/`poolSub` 在 `mu` 下），单条文本变异无法表达；改用 gate `mount-race`（`TestMountConcurrentOpenRace` 在 `-race` 下运行）+ claim `C17` 锚定，理由与 token 随机性相同。

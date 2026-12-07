@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
@@ -617,4 +618,52 @@ func TestMicroRenamesDottedService(t *testing.T) {
 			t.Errorf("%s = %v, want a timeout", subject, err)
 		}
 	}
+}
+
+// TestMicroReplyInSystemNamespaceIsDropped is E-7: a discovery request can name
+// any reply subject, and without a filter one tiny PING would make the server
+// publish INFO/STATS JSON into $SYS or another control namespace.
+func TestMicroReplyInSystemNamespaceIsDropped(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	logs := &syncBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	service, err := Mount(conn, microTestServer(""),
+		WithMicroDiscovery(MicroConfig{Version: "1.2.3"}),
+		WithLogger(logger),
+	)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	victim, err := conn.SubscribeSync("$SYS.microtest.pwned")
+	if err != nil {
+		t.Fatalf("subscribe victim subject: %v", err)
+	}
+	t.Cleanup(func() { _ = victim.Unsubscribe() })
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("flush victim subscription: %v", err)
+	}
+
+	if err := conn.PublishMsg(&nats.Msg{
+		Subject: "$SRV.PING." + microTestService,
+		Reply:   "$SYS.microtest.pwned",
+	}); err != nil {
+		t.Fatalf("publish discovery request: %v", err)
+	}
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("flush discovery request: %v", err)
+	}
+	if msg, err := victim.NextMsg(150 * time.Millisecond); err == nil {
+		t.Fatalf("server published into $SYS: %q", msg.Data)
+	}
+	eventually(t, 5*time.Second, "the rejected micro reply to be logged", func() bool {
+		return strings.Contains(logs.String(), msgMicroError)
+	})
+	requireLogged(t, logs.String(),
+		`msg="`+msgMicroError+`"`,
+		"subject=$SRV.PING."+microTestService,
+		"system namespace",
+	)
 }

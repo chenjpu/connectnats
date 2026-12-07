@@ -118,7 +118,8 @@ WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，
 | **procedure 名不得直接来自不可信输入** | `Transport.subjects` 按名字缓存，上限 4096：超限后不再缓存、退化为每次拼接，已有条目继续命中 | 缓存键由本地调用方提供，库无法区分「业务方法名」与「外部路径」 |
 | **`WithMaxConcurrentCalls` 由一元与帧式共用** | 慢的一元调用会挤占流式的名额，反之亦然；两类调用不会各自独立超卖 | 一个信号量覆盖两类调用，拆开会让总 goroutine/内存上界翻倍 |
 | **`Shutdown(ctx)` 到期会带着残留条目返回** | 返回 ctx 错误；不返回的 handler 仍占名额，到期记录残留条目数，进程退出前不会自动清理 | 与 handler 契约同源：库不能杀 goroutine，只能观测 |
-| **指标回调不得 panic** | 服务端：NATS 回调 goroutine 没有 recover，panic 终止进程。客户端：构造期 panic 先释放路由与名额、补 `StreamEnded`，再原样抛出，`Close()` 不会阻塞 | 用户 hook 的错误不被库吞掉；服务端 fail-fast，客户端清理后 re-panic |
+| **指标回调不得 panic** | 服务端与客户端运行期回调：panic 会被恢复、记 `connectnats: panic in callback`（含回调名与栈）并计数，调用继续，不再终止进程。客户端**构造期**的 `StreamStarted` 是例外：先释放路由与名额、补 `StreamEnded`，再把 panic 原样抛给调用方，`Close()` 不会阻塞 | 用户 hook 的错误不被库静默吞掉；运行期回调的失败被隔离并留痕，构造期则必须让调用方知道自己拿不到可用的 call |
+| **入站窗口/超时有实现上限** | `Connect-Window > 2147483647` 或 `Connect-Timeout-Ms > 9223372036854` 被拒：`open`/一元请求 `InvalidArgument`，`ready` `Internal`；错误会回显上限 | 窗口要落进 `int`、毫秒要转成 `time.Duration`，超界会溢出或耗尽内存；这是实现安全上限，不是协议对所有实现的约束 |
 
 90 s 是**帧静默**的上界，不是调用总时长：只要两侧保活开启，业务长时间不发数据也不会被误杀（[`docs/pool-registry-audit.md`](docs/pool-registry-audit.md) §4.6）。计时只看是否收到任意帧（含 `ping`），与业务数据无关；`ping` 不占 credit。一元没有保活，所以第 1 条没有等价兜底。要限制**调用总时长**或「对端活着但一直不推进」的流，分别开 `WithMaxCallDuration(d)` 与 `WithStreamIdleTimeout(d)`（默认关闭，仅服务端生效）。idle 的进展指任一方向的数据帧或 credit（`ping` 不算，但服务端自己的响应也算），时间应明显大于正常帧间隔，否则繁忙但暂停超过 d 的流会被误杀。**盲区**：无限窗口（`WithWindow(0)`）没有 credit 可观察，若客户端既不消费也不回任何帧，idle 只看到服务端自己的发送，不会终止该流——这种部署要靠 `WithStreamMaxBytes` 的丢弃计数或保留有限窗口来发现不消费的对端。
 
@@ -177,8 +178,8 @@ core NATS 是 at-most-once，传输层无法判断业务是否已执行。调用
 
 库本身不引入 OpenTelemetry 依赖，只提供两个 opt-in 钩子：
 
-- `WithLogger`：协议违规、handler panic、`Shutdown` 超时残留；默认静默。
-- `WithMetrics`：成对的 `StreamStarted`/`StreamEnded`、终止码、credit 阻塞、一元阶段；零值不回调。
+- `WithLogger`：协议违规、handler panic、回调 panic（`connectnats: panic in callback`）、控制帧发布失败、`Shutdown` 超时残留；默认静默。
+- `WithMetrics`：成对的 `StreamStarted`/`StreamEnded`、终止码、credit 阻塞、一元阶段；零值不回调。回调 panic 在运行期被隔离并记日志，构造期 `StreamStarted` 仍会清理后抛出。
 
 追踪与指标推荐用 `otelconnect` 挂在 `connect.NewClient` / `connect.NewServer` 上；`CallInfo` 已带好 `traceparent` 的往返通道与 `ServerInfo`/`ClientInfo`。接线方式、三个默认行为与 NATS 专有属性见 [`docs/observability.md`](docs/observability.md)。
 

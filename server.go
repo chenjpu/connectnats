@@ -183,12 +183,12 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 	var recorder *microRecorder
 	if plan != nil {
 		recorder = newMicroRecorder(plan, started)
-		// opts is immutable once the Service exists: dispatch reads
-		// opts.metrics from its first request callback. Compose the discovery
-		// metrics on a copy before any subscription can deliver an open.
-		withMetrics := *opts
-		withMetrics.metrics = composeMicroMetrics(opts.metrics, recorder)
-		opts = &withMetrics
+		// opts is freshly built above and immutable once the Service exists:
+		// dispatch reads opts.metrics from its first request callback, so the
+		// discovery metrics are composed in place before any subscription can
+		// deliver an open. Do not copy the struct: options now holds the
+		// callbackPanic counter, which must not be duplicated.
+		opts.metrics = composeMicroMetrics(opts.metrics, recorder)
 	}
 	service := &Service{
 		conn:       conn,

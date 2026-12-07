@@ -242,6 +242,16 @@ func TestValidateOpenFailures(t *testing.T) {
 			code:   connect.CodeInvalidArgument,
 		},
 		{
+			name:   "window above the int limit",
+			mutate: func(h map[string][]string) { h[headerWindow] = []string{"2147483648"} },
+			code:   connect.CodeInvalidArgument,
+		},
+		{
+			name:   "timeout above the duration limit",
+			mutate: func(h map[string][]string) { h[headerTimeoutMs] = []string{"9223372036855"} },
+			code:   connect.CodeInvalidArgument,
+		},
+		{
 			name:    "payload without has-message",
 			mutate:  func(h map[string][]string) { delete(h, headerHasMessage) },
 			payload: []byte("request"),
@@ -403,7 +413,7 @@ func TestValidateReady(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ready, err := validateReady(f)
+	ready, err := validateReady(f, defaultInboxPrefix)
 	if err != nil {
 		t.Fatalf("validateReady: unexpected error %v", err)
 	}
@@ -427,7 +437,7 @@ func TestValidateReady(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := validateReady(brokenFrame); err == nil {
+		if _, err := validateReady(brokenFrame, defaultInboxPrefix); err == nil {
 			t.Errorf("missing %s: want error, got nil", key)
 		}
 	}
@@ -470,7 +480,7 @@ func TestValidateReadyProtocolVersion(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parseFrame: %v", err)
 			}
-			if _, err := validateReady(f); testCase.want == 0 {
+			if _, err := validateReady(f, defaultInboxPrefix); testCase.want == 0 {
 				if err != nil {
 					t.Fatalf("validateReady: unexpected error %v", err)
 				}
@@ -484,12 +494,15 @@ func TestValidateReadyProtocolVersion(t *testing.T) {
 func TestValidateReadyRejectsBadRequestSubject(t *testing.T) {
 	t.Parallel()
 	for _, subject := range []string{
-		"_INBOX.token",     // no .req suffix
-		"_INBOX.*.req",     // wildcard
-		"_INBOX.a..req",    // empty token
-		"_INBOX.req",       // fewer than three tokens
-		"_INBOX.a.b.resp",  // wrong direction
-		"_INBOX.a.b.req.x", // suffix not at the end
+		"_INBOX.token",         // no .req suffix
+		"_INBOX.*.req",         // wildcard
+		"_INBOX.a..req",        // empty token
+		"_INBOX.req",           // fewer than three tokens
+		"_INBOX.a.b.resp",      // wrong direction
+		"_INBOX.a.b.req.x",     // suffix not at the end
+		"other.prefix.a.b.req", // outside the client's inbox namespace
+		"$SYS.a.b.req",         // system namespace
+		"_INBOX/a.b.req",       // slash
 	} {
 		f, err := parseFrame(map[string][]string{
 			headerFrame:           {string(frameReady)},
@@ -501,10 +514,29 @@ func TestValidateReadyRejectsBadRequestSubject(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := validateReady(f); err == nil {
+		if _, err := validateReady(f, defaultInboxPrefix); err == nil {
 			t.Errorf("request subject %q: want error, got nil", subject)
 		}
 	}
+}
+
+// TestValidateReadyRejectsWindowAboveLimit pins the upper bound on the
+// server's advertised receive window: the value is stored in an int and sizes
+// an outbound budget, so anything above int32 is rejected instead of wrapping.
+func TestValidateReadyRejectsWindowAboveLimit(t *testing.T) {
+	t.Parallel()
+	f, err := parseFrame(map[string][]string{
+		headerFrame:           {string(frameReady)},
+		headerCodec:           {"proto"},
+		headerContentEncoding: {encodingIdentity},
+		headerWindow:          {"2147483648"},
+		headerRequestSubject:  {testRequestInbox},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = validateReady(f, defaultInboxPrefix)
+	requireCode(t, err, connect.CodeInternal)
 }
 
 func TestValidateReadyRejectsRequestMetadata(t *testing.T) {
@@ -520,7 +552,7 @@ func TestValidateReadyRejectsRequestMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = validateReady(f)
+	_, err = validateReady(f, defaultInboxPrefix)
 	requireCode(t, err, connect.CodeInternal)
 }
 

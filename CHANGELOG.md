@@ -15,7 +15,7 @@
 - **`WithMaxConcurrentCalls` 同时约束客户端**：除服务端并发处理数外，现在也限制单个 Transport 的活跃流数，默认 1024；超限时 `NewClientStream` 立即返回 `ResourceExhausted` 且不注册路由。`0` 表示不限；服务端此前对 `0` 会拒绝所有调用，此版本修正为不限。
 - **客户端响应 inbox 池化**：每个 `Transport` 只订阅一条 `<inboxPrefix>.<transportToken>.*.resp`，每个 RPC 只注册一个 `streamToken` 路由，订阅足迹与并发无关（ADR-028）。
 - **服务端请求 inbox 池化（破坏性）**：每个 `Service` 只订阅一条 `<inboxPrefix>.<instanceToken>.*.req`；`open` 携带的 `Connect-Request-Subject` 被忽略，改由 `ready` 返回服务端分配的完整请求 subject。订阅足迹不再随并发增长（ADR-029）。
-- **协议文档补齐状态机与迟到帧语义**：`protocol.md` §12 新增客户端/服务端状态表与「帧 × 状态」矩阵；明确 `end`/`cancel` 之后的迟到帧在移除池路由后不可见、不计数（D4），并记录 `credit`/`ping` 在 `ready` 之前到达时接收方当前的宽容行为。
+- **协议文档补齐状态机与迟到帧语义**：`protocol.md` §12 新增客户端/服务端状态表与「帧 × 状态」矩阵；明确 `end`/`cancel` 之后的迟到帧在移除池路由后不可见、不计数（D4），并记录 `credit`/`ping` 在 `ready` 之前到达时接收方当前的宽容行为。P18-E 补充：路由移除**之前**、但 `end` 已发布或已 `terminating` 的迟到帧会在 `handleInbound` 处丢弃并计入内部 `lateFrames`，不推进窗口或 pending。
 - **bidi 退出 experimental（ADR-030）**：双向流与其余三种流型共用同一套会话、credit、终止与保活机制，README、包文档与设计文档不再标记 experimental。无 API、无线协议、无默认值变化；v0.1.0 的历史条目保留当时的声明。
 - **结果不确定性与重试语义**：`README` 新增六阶段表与重试规则，`design.md` §12.4 与包文档声明「已提交但响应丢失」无法从传输层区分；`DataLoss` 只表示消息缺失，不表示业务未执行。无 API 或线协议变化。
 - **错误降级保留原 code**：`end` 超过 `max_payload` 时先丢 `details`，仍超限则去 `metadata` 与 `message`、保留原 `code`；不再整体替换为 `resource_exhausted`，避免「错误消息太长」被调用方误判为资源问题。完整错误仍写入本地日志。
@@ -35,6 +35,8 @@
 - **所有路由标识改用 `crypto/rand.Text()`**：`instanceToken`、`routeToken`、客户端 `streamID`、每 `Transport` 的池前缀与 micro 实例 id 不再来自 `nuid`。NUID 是「每进程一个随机前缀 + 固定步长递增序列」，合法调用者打开两条自己的流就能从 `ready` 采样并推算别人的下一个 token；micro 回复的 `id` 还与路由 token 同源。现在每个标识都是 128 位 CSPRNG 编码的 26 字符 base32，micro `id` 单独生成。线协议不变（仍是「22 字符以上不可预测随机串」），inbox 语法与 ACL 规则不变；CSPRNG 失败直接 panic，不降级。详见 ADR-036。
 
 - **credit 记账后置到发布成功之后，`ping` 在有限窗口下重述累计值**：`markCredited` 现在只在帧发布成功后调用，独立 `credit` 帧与 piggyback 两条路径都如此；发布失败保持未告知，不再把「本地算出」当成「对端已知」。`window > 0` 时每个 `ping` 都携带当前累计 `Connect-Consumed`，使一条本地已发出但在网络上丢失的 credit 帧能在下一个保活周期补上，发送方不会永久停在窗口边界；`window == 0` 的报文不变，不产生 credit 噪声。真实网络丢帧没有可靠注入点，回归测试证明的是「失败不记账 + 下一帧/下一个 ping 补带同一累计值」。详见 ADR-037。
+
+- **入站边界与回调 panic 隔离（P18-E）**：客户端现在用自己配置的 `inboxPrefix` 校验 `ready` 的 `reqInbox`（伪造的前缀外 subject 以 `Internal` 终止，删除只查形状的 `validateRequestSubject`）；`Connect-Window` 上限 `2^31-1`、`Connect-Timeout-Ms` 上限 `MaxInt64/1ms`，超界在 `open`/一元请求上返回 `InvalidArgument`、在 `ready` 上返回 `Internal`；一元成功路径补上 `validateInbox`，与错误路径对称；一元 `Receive` 取走请求后释放请求体。Metrics 运行期回调的 panic 现在被恢复、记 `connectnats: panic in callback` 并计数，服务端不再因用户回调 panic 终止进程；客户端构造期的 `StreamStarted` 仍清理后原样抛出（既有契约）。`end` 之后到达的迟到帧被丢弃且不推进窗口/pending；`headers`/`end` 发布失败记 WARN 并计数。micro 发现回复拒绝通配符与 `$` 根命名空间。新增 `FuzzProtocolValidation`。详见 ADR-038。
 
 ### 新增
 
