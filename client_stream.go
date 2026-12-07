@@ -564,9 +564,6 @@ func (s *clientStream) receiveOne(msg any) error {
 			s.pendingBytes -= len(message.raw)
 			s.recv.dequeue()
 			credit, due := s.recv.creditDue()
-			if due {
-				s.recv.markCredited(credit)
-			}
 			s.mu.Unlock()
 			if due {
 				s.sendCredit(credit)
@@ -676,13 +673,23 @@ func (s *clientStream) publishOpenLocked(hasMessage bool, payload []byte, compre
 }
 
 // publishLocked publishes a frame and piggybacks the receive credit that has
-// not been advertised yet. The caller must hold mu.
+// not been advertised yet. The value is recorded as advertised only after the
+// publish succeeds: a failed publish must leave the credit outstanding so the
+// next outbound frame (or a keepalive ping) carries it again. The caller must
+// hold mu.
 func (s *clientStream) publishLocked(frame *frame, payload []byte) error {
-	if s.recv.outstandingCredit() {
-		setHeaderInt(frame.header, headerConsumed, s.recv.dequeued)
-		s.recv.markCredited(s.recv.dequeued)
+	credit := s.recv.dequeued
+	piggyback := s.recv.outstandingCredit()
+	if piggyback {
+		setHeaderInt(frame.header, headerConsumed, credit)
 	}
-	return s.publishRawLocked(s.reqInbox, "", frame, payload)
+	if err := s.publishRawLocked(s.reqInbox, "", frame, payload); err != nil {
+		return err
+	}
+	if piggyback {
+		s.recv.markCredited(credit)
+	}
+	return nil
 }
 
 // publishRawLocked publishes a frame exactly as built and maps NATS failures.
@@ -723,6 +730,9 @@ func (s *clientStream) publishCancel() {
 }
 
 // sendCredit publishes a stand-alone credit frame or queues it until ready.
+// The value is recorded as advertised only after the frame is published: a
+// failed publish (or one deferred until ready) leaves it outstanding, and the
+// next outbound frame or keepalive ping carries the cumulative value again.
 func (s *clientStream) sendCredit(consumed int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -731,11 +741,16 @@ func (s *clientStream) sendCredit(consumed int64) {
 	}
 	frame := newFrame(frameCredit)
 	setHeaderInt(frame.header, headerConsumed, consumed)
-	if s.ready {
-		_ = s.publishRawLocked(s.reqInbox, "", frame, nil)
+	if !s.ready {
+		// flushOutboxLocked republishes this through publishLocked, which
+		// piggybacks the then-current cumulative value and records it.
+		s.outbox = append(s.outbox, outboundFrame{frame: frame})
 		return
 	}
-	s.outbox = append(s.outbox, outboundFrame{frame: frame})
+	if err := s.publishRawLocked(s.reqInbox, "", frame, nil); err != nil {
+		return
+	}
+	s.recv.markCredited(consumed)
 }
 
 // readLoop consumes this stream's frames from the pool until it terminates.
@@ -1314,7 +1329,14 @@ func (s *clientStream) sendKeepalivePing() error {
 		s.clock.markSent()
 		return nil
 	}
-	return s.publishLocked(newFrame(framePing), nil)
+	frame := newFrame(framePing)
+	if s.recv.limit > 0 {
+		// A ping restates the cumulative consumed count even when it looks
+		// already advertised: the receiver keeps the maximum, so repeating it is
+		// free, and it recovers a credit frame whose publish failed.
+		setHeaderInt(frame.header, headerConsumed, s.recv.dequeued)
+	}
+	return s.publishLocked(frame, nil)
 }
 
 // keepaliveExpired stops the stream because the server stayed silent for the

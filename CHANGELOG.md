@@ -34,6 +34,8 @@
 
 - **所有路由标识改用 `crypto/rand.Text()`**：`instanceToken`、`routeToken`、客户端 `streamID`、每 `Transport` 的池前缀与 micro 实例 id 不再来自 `nuid`。NUID 是「每进程一个随机前缀 + 固定步长递增序列」，合法调用者打开两条自己的流就能从 `ready` 采样并推算别人的下一个 token；micro 回复的 `id` 还与路由 token 同源。现在每个标识都是 128 位 CSPRNG 编码的 26 字符 base32，micro `id` 单独生成。线协议不变（仍是「22 字符以上不可预测随机串」），inbox 语法与 ACL 规则不变；CSPRNG 失败直接 panic，不降级。详见 ADR-036。
 
+- **credit 记账后置到发布成功之后，`ping` 在有限窗口下重述累计值**：`markCredited` 现在只在帧发布成功后调用，独立 `credit` 帧与 piggyback 两条路径都如此；发布失败保持未告知，不再把「本地算出」当成「对端已知」。`window > 0` 时每个 `ping` 都携带当前累计 `Connect-Consumed`，使一条本地已发出但在网络上丢失的 credit 帧能在下一个保活周期补上，发送方不会永久停在窗口边界；`window == 0` 的报文不变，不产生 credit 噪声。真实网络丢帧没有可靠注入点，回归测试证明的是「失败不记账 + 下一帧/下一个 ping 补带同一累计值」。详见 ADR-037。
+
 ### 新增
 
 - `connectnats.ProtocolName`：`CallInfo.Protocol` 的公开常量（值 `nats`），按协议分支的拦截器与指标不再需要硬编码字符串。

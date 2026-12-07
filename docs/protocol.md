@@ -456,6 +456,8 @@ connect 本身不做端到端流控（HTTP/2 的窗口在传输层，且对 RPC 
 - 发送时机：
   - 若 `recvTotal - lastSent >= max(1, window/2)`，立即发独立 `credit` 帧；
   - 否则 SHOULD 把当前 `recvTotal` 挂到下一个出站帧（`msg`/`headers`/`close-send`/`ping`）上。
+  - `window > 0` 时，每个 `ping` MUST 携带当前累计 `recvTotal`，不论上面的阈值是否已触发。接收方按 `max` 合并，重复无副作用；这是独立 `credit` 帧已在本地发出、但在网络上丢失后唯一不依赖业务流量的补带路径。
+- 记账顺序：接收方只有在出站帧**发布成功**之后才 MUST 推进 `lastSent`。发布失败时 MUST 保持该值未告知，由后续出站帧或下一个 `ping` 重新携带同一个累计值。
 - 接收方 MUST 从**每个**入站帧解析 `Connect-Consumed`，而不只是 `credit` 帧——credit 允许搭在任意出站帧上，只解析 `credit` 帧会在窗口耗尽后死锁。`credit` 帧缺少该 header 属于协议错误，终止为 `Internal`。
 - `window == 0`（不限）时接收方 MUST NOT 发送 credit，也 MUST NOT 在出站帧上携带 `Connect-Consumed`：对端永不阻塞，credit 只是噪声。
 - 接收方 MUST NOT 让 `pending` 队列长度超过自己声明的窗口；若因对端违规而超出，MUST 终止为 `DataLoss`（`ResourceExhausted` 不会用于流量违约，以免同一现象出现两个 code）。
@@ -484,7 +486,7 @@ connect 本身不做端到端流控（HTTP/2 的窗口在传输层，且对 RPC 
 
 NATS 不提供「订阅者消失」的通知，发布者无法感知对端死亡，因此本协议显式化存活信号。
 
-- 任一侧在 `keepaliveInterval` 内没有发布任何帧时，MUST 发一条 `ping`（可携带当前 `Connect-Consumed`）。
+- 任一侧在 `keepaliveInterval` 内没有发布任何帧时，MUST 发一条 `ping`；`window > 0` 时该 `ping` MUST 携带当前 `Connect-Consumed`（见 §8.3）。
 - 任一侧在 `keepaliveTimeout` 内没有收到任何帧时，MUST 中止该流：
   - 客户端：`Receive` 返回 `Unavailable`；终止是粘性的，`Send` 也返回同一个 `Unavailable`（不是 `io.EOF`，否则调用方会把「对端失联」误当正常结束）；
   - 服务端：取消 handler ctx（`context.Canceled`），不发布 `end`（对端已被判死）。

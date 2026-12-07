@@ -36,7 +36,7 @@
 | R-P0-02 | 高 | 一元双发布：`Send` 锁外 `PublishMsg`，`sent` 之后才置位，`abortWith` 可在窗口内发第二条响应 | 自查 | `unary_server.go:380-414`、`:449-462`、`:300-306` | A | 已修 |
 | R-P0-03 | 中 | 序号/发送计数在可失败步骤前推进：`encodeMetadata`/`publishLocked` 失败后 seq 已消耗，重试被判 `DataLoss` | 自查 | `server_stream.go:568-619`、`client_stream.go:358-368` | A | 已修 |
 | R-P0-04 | 高 | `Mount` 期间数据竞态：先建订阅，后无锁写 `subs`/`poolSub`/`opts.metrics`，回调并发读 | 外部 C1 | `server.go:186-245`、`server_dispatch.go:126`、`server.go:376-384` | B-1 | 已修 |
-| R-P0-05 | 中 | credit 发布失败后不回滚，发送方可能永久停滞；ping 未无条件携带累计 consumed | 外部 C2 | `client_stream.go:544-580/668/713-726`、`server_stream.go:494-500/696-710`、`flow.go:105-115` | D | 待办 |
+| R-P0-05 | 中 | credit 发布失败后不回滚，发送方可能永久停滞；ping 未无条件携带累计 consumed | 外部 C2 | `client_stream.go:544-580/668/713-726`、`server_stream.go:494-500/696-710`、`flow.go:105-115` | D | 已修 |
 | R-P0-06 | 高 | 路由 token 可预测：`routeToken`/`instanceID`/`streamID`/池前缀全部来自同一 `nuid` 生成器，合法调用者可从 `ready` 取样本还原步长 | 外部 S1 | `server_dispatch.go:115`、`server.go:175`、`client_stream.go:177`、`unary_client.go:113`、`transport.go:148` | C | 已修 |
 
 ### 2.2 P1（1.0 范围内修，或先文档写死）
@@ -148,9 +148,11 @@
 
 | 子项 | 改动 | 关键测试 |
 |---|---|---|
-| D-1 R-P0-05 | 锁内只算待发布 credit → 锁外发布 → 成功后才 `markCredited`；失败保持旧值，下一帧自动重带 | `TestCreditRollbackKeepsOutstanding`（flow 层） |
-| D-2 R-P0-05 | `window > 0` 时 ping 无条件携带当前累计 `dequeued`（幂等，只多一个 header） | `TestPingCarriesConsumedWhenWindowLimited` |
-| D-3 | 故障注入：丢弃第 N 个 credit 帧后流可恢复 | 可控失败注入（关闭订阅/断开连接）；做不到可靠丢帧时只保留单元覆盖并明确标注 |
+| D-1 R-P0-05 | 记账后置到发布成功之后（独立 `credit` 帧与 piggyback 两条路径）；失败保持 outstanding，下一帧自动重带；未 ready 时入 `outbox`，同样走发布成功后才记账 | `TestCreditDueStaysOutstandingUntilMarked`（flow 层）、`TestFailedPublishKeepsCreditOutstanding` |
+| D-2 R-P0-05 | `window > 0` 时 ping 无条件携带当前累计 `dequeued`（接收方取 max，幂等，只多一个 header）；`window == 0` 不带 | `TestPingCarriesConsumedWhenWindowLimited`、`TestServerPingCarriesConsumedWhenWindowLimited` |
+| D-3 | 故障注入：丢弃第 N 个 credit 帧后流可恢复 | **只做可控失败覆盖**：`MaxPayload` 调小让携带 credit 的帧发布失败；真实网络丢帧没有可靠注入点（`*nats.Conn` 无 publish 钩子），标注为未验证 |
+
+状态：已修（2026-12-07）。补偿路径是「下一个出站帧 / 下一个 ping 重述同一累计值」，依赖保活开启（默认 `30s/90s`）；`WithKeepalive(0, 0)` 时只能等下一次业务帧。如实记录：真实丢帧未注入，测试证明的是「失败不记账 + 补带同一值」，见 ADR-037 与 claim C19。
 
 提交：`fix: do not lose credit when its publish fails`
 

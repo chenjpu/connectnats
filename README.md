@@ -22,7 +22,7 @@ CI 与 nightly 的运行记录见 [Actions](https://github.com/chenjpu/connectna
 - **四种 RPC 形状**：一元、服务端流、客户端流、双向流；一元是单消息，流式在帧之上实现 connect 的 `ClientStream` / `ServerStream` 契约，生成代码与拦截器无需感知 NATS。
 - **单消息一元**：happy path 2 条消息、1 个 RTT。
 - **显式 `ready` 握手（流式）**：服务端先注册请求路由再返回 `reqInbox`，消除「无订阅即丢弃」竞态。
-- **端到端背压（流式）**：双向 credit 窗口；慢消费者暴露为 `DataLoss`。
+- **端到端背压（流式）**：双向 credit 窗口；慢消费者暴露为 `DataLoss`；credit 帧发布失败或被网络丢弃后，由下一个出站帧或 `ping` 重新携带累计值，发送方不会停在窗口边界。
 - **池化订阅**：两侧各一条池，订阅足迹与并发数无关。
 - **可观测性 opt-in**：`WithLogger` / `WithMetrics`，或经 `otelconnect` 接入 OpenTelemetry。
 
@@ -138,6 +138,8 @@ WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，
 每流未消费字节上界 = `min(WithWindow × 有效接收上限, WithStreamMaxBytes)`；`WithStreamMaxBytes` 默认 0，表示只受窗口约束。默认窗口 16，因此每流约 16 MiB（服务端仍是默认 `max_payload` 时）；把 `max_payload` 提到 4 MiB 后是 64 MiB。服务端总量上界 ≈ `WithMaxConcurrentCalls × 每流上界`，默认 1024 时这个数字很大，是**上界而不是常态**：实际占用由发送与消费速率决定。内存敏感部署应显式收窄 `WithMaxConcurrentCalls` 或设置 `WithStreamMaxBytes`，不要依赖默认值。
 
 `WithWindow(0)` 关闭 credit（对端不再被逐条放行），此时每流唯一的上界是 `WithStreamMaxBytes`，所以该模式下必须显式设置；每流队列容量改用 `WithReadBuffer`（默认 1024）。
+
+credit 只在帧**发布成功**之后才记为已告知。发布失败，或帧在 NATS 之后被丢弃，都不会让发送方永久停在窗口边界：`window > 0` 时每个 `ping` 都携带当前累计 `Connect-Consumed`，下一个出站帧也会补带同一个值。这条补偿路径依赖保活开启（默认 `30s/90s`）；`WithKeepalive(0, 0)` 关闭保活后，补带只能等下一次业务帧。
 
 以上都是 payload 预算，不是进程 RSS 上界：不含 NATS 客户端缓冲、解压缓冲与 Go 分配开销。
 

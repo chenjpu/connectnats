@@ -510,9 +510,6 @@ func (s *serverStream) receiveOne(msg any) error {
 			s.pendingBytes -= len(message.raw)
 			s.recv.dequeue()
 			credit, due := s.recv.creditDue()
-			if due {
-				s.recv.markCredited(credit)
-			}
 			s.mu.Unlock()
 			if due {
 				s.sendCredit(credit)
@@ -720,8 +717,9 @@ func (s *serverStream) markReady() {
 	s.opts.streamReady(s.metricsInfo(), latency)
 }
 
-// sendCredit publishes a stand-alone credit frame. It is best effort: a failing
-// publish means the connection is already gone.
+// sendCredit publishes a stand-alone credit frame. The value is recorded as
+// advertised only after the publish succeeds: on failure the credit stays
+// outstanding and the next outbound frame or keepalive ping carries it again.
 func (s *serverStream) sendCredit(consumed int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -730,17 +728,28 @@ func (s *serverStream) sendCredit(consumed int64) {
 	}
 	frame := newFrame(frameCredit)
 	setHeaderInt(frame.header, headerConsumed, consumed)
-	_ = s.publishRawLocked(s.respInbox, frame, nil)
+	if err := s.publishRawLocked(s.respInbox, frame, nil); err != nil {
+		return
+	}
+	s.recv.markCredited(consumed)
 }
 
 // publishLocked publishes a frame and piggybacks the receive credit that has
-// not been advertised yet (protocol.md §8.3). The caller must hold mu.
+// not been advertised yet (protocol.md §8.3). The value is recorded only after
+// the publish succeeds. The caller must hold mu.
 func (s *serverStream) publishLocked(subject string, frame *frame, payload []byte) error {
-	if s.recv.outstandingCredit() {
-		setHeaderInt(frame.header, headerConsumed, s.recv.dequeued)
-		s.recv.markCredited(s.recv.dequeued)
+	credit := s.recv.dequeued
+	piggyback := s.recv.outstandingCredit()
+	if piggyback {
+		setHeaderInt(frame.header, headerConsumed, credit)
 	}
-	return s.publishRawLocked(subject, frame, payload)
+	if err := s.publishRawLocked(subject, frame, payload); err != nil {
+		return err
+	}
+	if piggyback {
+		s.recv.markCredited(credit)
+	}
+	return nil
 }
 
 // publishRawLocked publishes a frame exactly as built. Nothing may follow the
@@ -964,7 +973,13 @@ func (s *serverStream) sendKeepalivePing() error {
 		s.clock.markSent()
 		return nil
 	}
-	return s.publishLocked(s.respInbox, newFrame(framePing), nil)
+	frame := newFrame(framePing)
+	if s.recv.limit > 0 {
+		// A ping restates the cumulative consumed count; the client keeps the
+		// maximum, so repeating it is free and recovers a lost credit frame.
+		setHeaderInt(frame.header, headerConsumed, s.recv.dequeued)
+	}
+	return s.publishLocked(s.respInbox, frame, nil)
 }
 
 // keepaliveExpired releases the handler because the client stayed silent for

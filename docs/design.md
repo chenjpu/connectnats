@@ -607,10 +607,11 @@ bidi 复用两-subject 会话：`reqInbox` 与 `respInbox` 方向独立，客户
 bidi 的 credit 帧如果每条消息都单独发，会把消息数翻倍。规则：
 
 1. 每个方向的 `Connect-Consumed` 是**累计值**，单调递增。
-2. 任意出站帧（`msg`/`headers`/`close-send`/`credit`/`ping`）都可以携带它。接收方在 `parseFrame` 之后、按帧类型分派之前统一合并，因此搭在 `msg`/`end` 上的 credit 不会丢（ADR-026）。
+2. 任意出站帧（`msg`/`headers`/`close-send`/`credit`/`ping`）都可以携带它。接收方在 `parseFrame` 之后、按帧类型分派之前统一合并，因此搭在 `msg`/`end` 上的 credit 不会丢（ADR-026）。`window > 0` 时 `ping` MUST 携带当前累计值，即使该值此前已经告知过：接收方取 `max`，重复无副作用，而这是独立 `credit` 帧在网络上丢失后唯一不依赖业务流量的补带路径（ADR-037）。
 3. `Receive` 弹出一条消息后 `recvTotal++`：
    - 若 `recvTotal - creditedTotal >= max(1, window/2)`，立即发独立 `credit`；
    - 否则标记 dirty，等下一次 `Send` 把它挂上去，然后更新 `creditedTotal`。
+   - 两条路径都只在帧**发布成功**之后才推进 `creditedTotal`；发布失败保持 dirty，由后续帧或 `ping` 重新携带同一个累计值，不忙等重试。
 4. 发送方判定：`sent - consumed < window`。
 5. `window == 0`（不限）时不发 credit、也不挂 `Connect-Consumed`：对端永不阻塞，credit 只是噪声（protocol.md §8.3）。
 
@@ -618,7 +619,7 @@ bidi 的 credit 帧如果每条消息都单独发，会把消息数翻倍。规�
 
 - ping-pong 场景下，credit 完全搭在响应的 `msg` 上，不产生额外消息；
 - 只收不发（或已 `close-send`）的场景下，每半个窗口补一次独立 credit，不会饿死对端；
-- credit 丢失通常伴随同 channel 的数据丢失，序号缺口会先触发 `DataLoss`。
+- credit 帧单独丢失（没有数据丢失）不再导致永久停滞：失败或丢失的累计值会由下一帧或下一个 `ping` 重述；若同 channel 的数据也丢了，序号缺口仍会先触发 `DataLoss`。
 
 **内存不变式**：接收侧 `pending` 容量 = `window`，channel 容量 = `window + controlSlack`。因为 `sent - consumed <= window`，且 credit 只在 `Receive` 弹出后推进，所以 reader 永远不需要阻塞在 pending 上，控制帧也不会被数据饿死。
 

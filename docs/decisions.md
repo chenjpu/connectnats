@@ -688,6 +688,25 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 ---
 
+## ADR-037 credit 只在发布成功后记账，ping 在有限窗口下无条件重述累计值
+
+**背景**：外部评审 C2（R-P0-05）指出两处缺陷。其一，`publishLocked` 与独立 `credit` 帧都在 `PublishMsg` 之前调用 `markCredited`：发布失败时该值已被记为「已告知」，对端再也收不到（`client_stream.go:678-686`、`server_stream.go:738-745`，两侧对称）。其二，`ping` 走 `publishRawLocked`，不经过 piggyback，因此一条 `credit` 帧失败后，若对端不再发数据，发送方会永久停在窗口边界，直到 keepalive 判死。
+
+**决策**：
+1. 记账后置。`markCredited` 一律在发布成功之后调用；发布失败保持 outstanding。未 ready 时 `credit` 帧入 `outbox`，由 `flushOutboxLocked` 走 `publishLocked`，同样成功后才记账（`publishLocked` 携带的累计值不小于队列里的值，幂等合并）。
+2. `window > 0` 时 `ping` 无条件写 `Connect-Consumed = recv.dequeued`。接收方按 `max` 合并，重复无副作用；这样「credit 帧已本地发出但网络上丢失 + 请求方向空闲」也能在下一个 keepalive 周期补上。`window == 0` 时不写该 header，报文与原来一致。
+3. 失败不做忙等重试，只保留 outstanding，等下一个出站帧或下一个 `ping` 补带。
+
+**证据**：`TestCreditDueStaysOutstandingUntilMarked`（读值不消费，`markCredited` 后才不再 due）、`TestFailedPublishKeepsCreditOutstanding`（`MaxPayload` 调小，让携带 credit 的帧发布失败，断言 `lastCredited` 未推进且 `outstandingCredit` 仍为 true；把记账放回发布之前即失败）、`TestPingCarriesConsumedWhenWindowLimited` 与 `TestServerPingCarriesConsumedWhenWindowLimited`（窗口 2 使 credit 阈值 1，值已经独立告知过，ping 仍必须自己携带累计值；把 header 写成 0 即失败；`window == 0` 时不带 header）。trustlab gate `credit-no-loss`，claim C19。
+
+**做不到的部分**：没有可靠的线上丢帧注入点——`*nats.Conn` 是具体类型，没有 publish 拦截钩子；在 NATS 前面挂 TCP 代理解析 HPUB 与 header 属于测试基建，脆弱且不在 1.0 收益内。因此测试只断言「失败不记账 + 下一帧/下一个 ping 补带同一个累计值」这一可观察行为；真实的网络丢帧恢复由「ping 无条件携带」的报文形状保证。claim C19 里写明没有真实丢帧注入。
+
+**后果**：有限窗口下每条 `ping` 多一个 header（几十字节），换来一条不依赖业务流量的补偿路径；协议 §9 的「可携带」收紧为 MUST。`window == 0` 的报文不变。代价是 `markCredited` 从「计算 credit 时」挪到「发布成功后」，两条路径（独立帧、piggyback）都要各自记账，漏一处就会重复发送同一累计值——重复是安全的，漏记才是 bug，因此测试全部围绕「失败后仍 outstanding」写。
+
+**已否决**：失败后原地重试发布（忙转，且发布失败通常意味着连接已断）；为丢帧补偿增加专用定时器（等于第二条 keepalive，更难判定对端是否还活着）；让 `ping` 只在 outstanding 时携带（无法覆盖「帧已发布、网络上丢失」的情况，而那正是本 ADR 要补的洞）。
+
+---
+
 ## 问题与裁决
 
 | 编号 | 问题 | 影响 | 状态 |
