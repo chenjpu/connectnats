@@ -80,6 +80,7 @@ type unaryCall struct {
 
 	startedAt   time.Time
 	releaseSlot func()
+	detach      func()
 	cleanupOnce sync.Once
 }
 
@@ -126,8 +127,10 @@ func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryC
 	}
 	call.cond = sync.NewCond(&call.mu)
 	call.ctx, call.cancel = context.WithCancel(ctx)
-	var once sync.Once
-	call.releaseSlot = func() { once.Do(func() { t.detach(call) }) }
+	var slotOnce sync.Once
+	call.releaseSlot = func() { slotOnce.Do(t.releaseSlot) }
+	var detachOnce sync.Once
+	call.detach = func() { detachOnce.Do(func() { t.detach(call) }) }
 	if info, ok := connect.CallInfoForClientContext(ctx); ok && info != nil {
 		info.Spec = spec
 		info.Protocol = ProtocolName
@@ -509,6 +512,7 @@ func (c *unaryCall) cleanup() {
 		claimed = true
 		c.cancel()
 		c.releaseSlot()
+		c.detach()
 	})
 	if !claimed {
 		return

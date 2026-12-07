@@ -85,9 +85,13 @@ type Transport struct {
 	// gateway sees names from outside, so the cache stops admitting entries at
 	// maxSubjectCache; past that point every call recomputes the subject.
 	subjects sync.Map
+	// subjectMu serialises admission. The counter and the map are updated
+	// together under it, so concurrent callers cannot each observe room for
+	// one more entry and overshoot maxSubjectCache. Cache hits stay lock-free.
+	subjectMu sync.Mutex
 	// subjectCount is the number of entries this transport inserted into
-	// subjects. It never exceeds maxSubjectCache and is only touched on the
-	// admission path.
+	// subjects. It never exceeds maxSubjectCache and is only written on the
+	// admission path; reads are lock-free.
 	subjectCount atomic.Int32
 
 	mu     sync.Mutex
@@ -177,11 +181,49 @@ func (t *Transport) openPool() error {
 	return nil
 }
 
-// openPoolSubscription subscribes to one inbox pool and flushes it, so the caller
-// only starts calls after the subscription exists. A rejected pool is reported
-// here instead of surfacing later as a call that never receives its follow-up
-// frames: nats.go delivers the SUB error at connection level, so a flush and a
-// LastError comparison are the only signal. what names the pool in messages.
+// subscribePool creates one inbox-pool subscription. It does not flush: a
+// caller that creates more subscriptions flushes once afterwards, so nothing is
+// visible to the server before the set is complete.
+func subscribePool(
+	conn *nats.Conn,
+	subject string,
+	frames chan *nats.Msg,
+	onClosed func(string),
+	what string,
+) (*nats.Subscription, error) {
+	sub, err := conn.ChanSubscribe(subject, frames)
+	if err != nil {
+		return nil, errorf(connect.CodeUnavailable, "subscribe %s %q: %v", what, subject, err).WithCause(err)
+	}
+	sub.SetClosedHandler(onClosed)
+	return sub, nil
+}
+
+// flushPool flushes the connection after a pool subscription exists and maps a
+// rejected subscription to a Connect error. previous is conn.LastError taken
+// before the subscription was requested. On failure the subscription is
+// removed, so the caller does not have to.
+func flushPool(conn *nats.Conn, previous error, what string, subject string, sub *nats.Subscription) error {
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), mountFlushTimeout)
+	flushErr := conn.FlushWithContext(flushCtx)
+	flushCancel()
+	if flushErr != nil {
+		_ = sub.Unsubscribe()
+		return errorf(connect.CodeUnavailable, "flush %s %q: %v", what, subject, flushErr).WithCause(flushErr)
+	}
+	if rejected := poolRejection(previous, conn.LastError(), what); rejected != nil {
+		_ = sub.Unsubscribe()
+		return rejected
+	}
+	return nil
+}
+
+// openPoolSubscription creates one inbox-pool subscription and flushes it, so
+// the caller only starts calls after the subscription exists. A rejected pool is
+// reported there instead of surfacing later as a call that never receives its
+// follow-up frames: nats.go delivers the SUB error at connection level, so a
+// flush and a LastError comparison are the only signal. what names the pool in
+// messages.
 func openPoolSubscription(
 	conn *nats.Conn,
 	subject string,
@@ -192,23 +234,12 @@ func openPoolSubscription(
 	// LastError is connection-scoped, so remember the current value to tell a
 	// rejection of this subscription apart from an older, unrelated error.
 	previous := conn.LastError()
-	sub, err := conn.ChanSubscribe(subject, frames)
+	sub, err := subscribePool(conn, subject, frames, onClosed, what)
 	if err != nil {
-		return nil, errorf(connect.CodeUnavailable, "subscribe %s %q: %v", what, subject, err).WithCause(err)
+		return nil, err
 	}
-	sub.SetClosedHandler(onClosed)
-	flushCtx, flushCancel := context.WithTimeout(context.Background(), mountFlushTimeout)
-	flushErr := conn.FlushWithContext(flushCtx)
-	flushCancel()
-	if flushErr == nil {
-		if rejected := poolRejection(previous, conn.LastError(), what); rejected != nil {
-			_ = sub.Unsubscribe()
-			return nil, rejected
-		}
-	}
-	if flushErr != nil {
-		_ = sub.Unsubscribe()
-		return nil, errorf(connect.CodeUnavailable, "flush %s %q: %v", what, subject, flushErr).WithCause(flushErr)
+	if err := flushPool(conn, previous, what, subject, sub); err != nil {
+		return nil, err
 	}
 	return sub, nil
 }
@@ -364,14 +395,23 @@ func (t *Transport) subjectFor(procedure string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if t.subjectCount.Load() < maxSubjectCache {
-		// LoadOrStore makes the count exact: only the goroutine whose store
-		// created the entry admits a new slot, so concurrent lookups of the
-		// same procedure cannot overcount.
-		if _, loaded := t.subjects.LoadOrStore(procedure, subject); !loaded {
-			t.subjectCount.Add(1)
+	// Admission is serialised so the map and the counter move together. The
+	// hit check above is lock-free; only a miss takes this path, and the entry
+	// is checked once more under the lock because another caller may have
+	// admitted the same procedure while this one was computing its subject.
+	t.subjectMu.Lock()
+	if cached, ok := t.subjects.Load(procedure); ok {
+		t.subjectMu.Unlock()
+		if existing, ok := cached.(string); ok {
+			return existing, nil
 		}
+		return subject, nil
 	}
+	if t.subjectCount.Load() < maxSubjectCache {
+		t.subjects.Store(procedure, subject)
+		t.subjectCount.Add(1)
+	}
+	t.subjectMu.Unlock()
 	return subject, nil
 }
 
@@ -530,14 +570,21 @@ func (t *Transport) attach(stream clientCall) error {
 	return nil
 }
 
-// detach removes an attached stream, its route, and its concurrency slot. It is
-// safe for a stream that never attached: the slot is released either way.
+// detach removes an attached stream and its route. It does not touch the
+// concurrency slot: that is released separately, immediately, so a call that
+// ends during the opening handshake stops counting against maxConcurrent even
+// while its route stays for the grace period.
 func (t *Transport) detach(stream clientCall) {
 	t.routes.Delete(stream.id())
 	t.mu.Lock()
 	delete(t.streams, stream.id())
 	t.closeDrainedLocked()
 	t.mu.Unlock()
+}
+
+// releaseSlot returns one concurrency slot. releaseSlot and detach are called
+// independently: a call can give its slot back before its route is removed.
+func (t *Transport) releaseSlot() {
 	t.sem.release()
 }
 

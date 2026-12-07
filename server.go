@@ -171,7 +171,18 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		}
 	}
 
+	started := time.Now().UTC()
 	instanceID := nuid.Next()
+	var recorder *microRecorder
+	if plan != nil {
+		recorder = newMicroRecorder(plan, started)
+		// opts is immutable once the Service exists: dispatch reads
+		// opts.metrics from its first request callback. Compose the discovery
+		// metrics on a copy before any subscription can deliver an open.
+		withMetrics := *opts
+		withMetrics.metrics = composeMicroMetrics(opts.metrics, recorder)
+		opts = &withMetrics
+	}
 	service := &Service{
 		conn:       conn,
 		server:     server,
@@ -181,13 +192,20 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		sem:        newCallLimiter(opts.maxConcurrent),
 		keepalive:  newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout),
 		instanceID: instanceID,
-		started:    time.Now().UTC(),
+		started:    started,
 		poolPrefix: opts.inboxPrefix + "." + instanceID + ".",
 		poolFrames: make(chan *nats.Msg, poolQueueCapacity(opts)),
 		poolGone:   make(chan struct{}),
 		poolDone:   make(chan struct{}),
 		streams:    make(map[*serverStream]struct{}),
 		drained:    make(chan struct{}),
+	}
+	// The request-inbox pool comes first: ready names an inbox rooted in
+	// poolPrefix, so the subscription has to exist before any method
+	// subscription can accept an open. Mount flushes once at the end.
+	if err := service.openPool(); err != nil {
+		service.unsubscribeAll()
+		return nil, err
 	}
 	for _, name := range services {
 		subject := serviceSubject(opts.subjectPrefix, name)
@@ -202,7 +220,7 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 			service.unsubscribeAll()
 			return nil, fmt.Errorf("connectnats: subscribe %q: %w", subject, subErr)
 		}
-		service.subs = append(service.subs, subscription)
+		service.addSubscription(subscription)
 	}
 	// The cancellation subtree is a plain subscription, not a queue group:
 	// a replica must see every cancel because it cannot know which replica
@@ -216,14 +234,12 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 			service.unsubscribeAll()
 			return nil, fmt.Errorf("connectnats: subscribe %q: %w", cancelSubject, cancelErr)
 		}
-		service.subs = append(service.subs, cancelSub)
+		service.addSubscription(cancelSub)
 	}
 	// Discovery is a plain subscription, not a queue group: every instance must
 	// answer with its own id, and a monitor that asks for one service expects one
 	// reply per instance. The callback only reads the immutable plan.
 	if plan != nil {
-		recorder := newMicroRecorder(plan, service.started)
-		service.opts.metrics = composeMicroMetrics(service.opts.metrics, recorder)
 		control := &microServer{
 			opts:       opts,
 			instanceID: instanceID,
@@ -235,40 +251,60 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 			service.unsubscribeAll()
 			return nil, fmt.Errorf("connectnats: subscribe %q: %w", microControlPrefix+".>", microErr)
 		}
-		service.subs = append(service.subs, microSub)
+		service.addSubscription(microSub)
 	}
-	// The pool flush covers the service subscriptions as well, so a client
-	// cannot open a call before both are visible to the NATS server.
-	if err := service.openPool(); err != nil {
+	if err := service.flushMount(previousErr); err != nil {
 		service.unsubscribeAll()
 		return nil, err
-	}
-	if rejected := poolRejection(previousErr, conn.LastError(), "service subscriptions"); rejected != nil {
-		service.unsubscribeAll()
-		return nil, rejected
 	}
 	return service, nil
 }
 
-// openPool subscribes to the request-inbox pool and flushes it. Every call this
+// openPool creates the request-inbox pool subscription. Every call this
 // instance accepts is addressed through one wildcard subscription,
 // <inboxPrefix>.<instanceToken>.*.req, so the subscription footprint does not
 // grow with concurrency.
 //
-// A rejected pool is reported at Mount instead of surfacing later as a call
-// that never receives its follow-up frames: nats.go delivers the SUB error at
+// Mount calls this before the method subscriptions and flushes once at the end.
+// A rejected pool is reported there instead of surfacing later as a call that
+// never receives its follow-up frames: nats.go delivers the SUB error at
 // connection level, so a flush and a LastError comparison are the only signal.
 func (s *Service) openPool() error {
 	subject := s.poolPrefix + "*." + inboxRequestSuffix
-	sub, err := openPoolSubscription(s.conn, subject, s.poolFrames, func(string) {
+	sub, err := subscribePool(s.conn, subject, s.poolFrames, func(string) {
 		s.onPoolClosed()
 	}, "request inbox pool")
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
 	s.poolSub = sub
+	s.mu.Unlock()
 	go s.runPool(sub.Dropped)
 	return nil
+}
+
+// addSubscription records one subscription Mount created. A dispatch may
+// already be running, and SubscriptionCount reads the slice, so the append
+// takes the same lock as the readers.
+func (s *Service) addSubscription(sub *nats.Subscription) {
+	s.mu.Lock()
+	s.subs = append(s.subs, sub)
+	s.mu.Unlock()
+}
+
+// flushMount makes every subscription Mount created visible to the NATS server
+// before a client can open a call, and reports a subscription the server
+// rejected. previous is the connection's LastError taken before the first
+// subscription was requested, so an unrelated older error is not blamed.
+func (s *Service) flushMount(previous error) error {
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), mountFlushTimeout)
+	flushErr := s.conn.FlushWithContext(flushCtx)
+	flushCancel()
+	if flushErr != nil {
+		return errorf(connect.CodeUnavailable, "flush service subscriptions: %v", flushErr).WithCause(flushErr)
+	}
+	return poolRejection(previous, s.conn.LastError(), "service subscriptions")
 }
 
 // onPoolClosed records that the subscription is gone. It runs on the

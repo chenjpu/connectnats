@@ -35,7 +35,7 @@
 | R-P0-01 | 高 | `StreamEnded` 回调中调用同一流 `Close()` 永久死锁：回调在 `cleanupOnce.Do` 内，`Close → cleanup` 重入同一个 `sync.Once` | 自查 | `client_stream.go:1159-1178`、`unary_client.go:504-512`；承诺见 `metrics.go:128-130` | A | 已修 |
 | R-P0-02 | 高 | 一元双发布：`Send` 锁外 `PublishMsg`，`sent` 之后才置位，`abortWith` 可在窗口内发第二条响应 | 自查 | `unary_server.go:380-414`、`:449-462`、`:300-306` | A | 已修 |
 | R-P0-03 | 中 | 序号/发送计数在可失败步骤前推进：`encodeMetadata`/`publishLocked` 失败后 seq 已消耗，重试被判 `DataLoss` | 自查 | `server_stream.go:568-619`、`client_stream.go:358-368` | A | 已修 |
-| R-P0-04 | 高 | `Mount` 期间数据竞态：先建订阅，后无锁写 `subs`/`poolSub`/`opts.metrics`，回调并发读 | 外部 C1 | `server.go:186-245`、`server_dispatch.go:126`、`server.go:376-384` | B-1 | 待办 |
+| R-P0-04 | 高 | `Mount` 期间数据竞态：先建订阅，后无锁写 `subs`/`poolSub`/`opts.metrics`，回调并发读 | 外部 C1 | `server.go:186-245`、`server_dispatch.go:126`、`server.go:376-384` | B-1 | 已修 |
 | R-P0-05 | 中 | credit 发布失败后不回滚，发送方可能永久停滞；ping 未无条件携带累计 consumed | 外部 C2 | `client_stream.go:544-580/668/713-726`、`server_stream.go:494-500/696-710`、`flow.go:105-115` | D | 待办 |
 | R-P0-06 | 高 | 路由 token 可预测：`routeToken`/`instanceID`/`streamID`/池前缀全部来自同一 `nuid` 生成器，合法调用者可从 `ready` 取样本还原步长 | 外部 S1 | `server_dispatch.go:115`、`server.go:174`、`client_stream.go:171`、`unary_client.go:112`、`transport.go:144` | C | 待办 |
 
@@ -43,7 +43,7 @@
 
 | ID | 严重度 | 问题 | 来源 | 锚点（快照） | 批次 | 状态 |
 |---|---|---|---|---|---|---|
-| R-P1-01 | 高 | opening 阶段取消后并发名额被占用最长 5s：`releaseSlot` 绑在 `cleanup` 上 | 外部 C4 | `client_stream.go:1113-1127`、`:1159-1178` | B-1 | 待办 |
+| R-P1-01 | 高 | opening 阶段取消后并发名额被占用最长 5s：`releaseSlot` 绑在 `cleanup` 上 | 外部 C4 | `client_stream.go:1113-1127`、`:1159-1178` | B-1 | 已修 |
 | R-P1-02 | 高 | 无「最长调用时长」与「空闲数据超时」：只发 ping 的流可无限占用名额 | 外部 S2 | `server_stream.go` 超时装配处、`WithMaxConcurrentCalls` 默认 1024 | B-2 | 待办 |
 | R-P1-03 | 高 | keepalive 三问题：堆条目保留 `peer`、挂钟非单调、ping/过期在单 goroutine 内联 | 外部 C5 | `keepalive.go:41/51/181/267/273` | B-2 | 待办 |
 | R-P1-04 | 高 | 网络 I/O 在流状态锁内：背压时 `readLoop` 被 `mergeConsumed` 卡住，尾延迟拉长 | 外部 C6 | `client_stream.go:677-698`、`server_stream.go:720-741` | G | 1.0 后 |
@@ -53,7 +53,7 @@
 | R-P1-08 | 中 | 输入上界缺失：`Connect-Timeout-Ms` 乘法溢出、`Connect-Window` 32 位截断 | 外部 S6 | `wire.go:365`、`unary_server.go:169` | E | 待办 |
 | R-P1-09 | 中 | 一元服务端请求体滞留：`Receive` 解码后未置空 `c.request` | 外部 P10 | `unary_server.go:340` | E | 待办 |
 | R-P1-10 | 高 | `Shutdown` 是立即中止而非排空，命名与 README 暗示不一致 | 外部 C3 | `server.go:386-397`；`README` 示例 | F | 待办 |
-| R-P1-11 | 中低 | `subjectCount` 上限存在并发竞态，注释「never exceeds」不准确 | 自查 | `transport.go:355-376`、`:88-91` | B-1 | 待办 |
+| R-P1-11 | 中低 | `subjectCount` 上限存在并发竞态，注释「never exceeds」不准确 | 自查 | `transport.go:355-376`、`:88-91` | B-1 | 已修 |
 | R-P1-12 | 中低 | 一元成功路径未走 `validateInbox`，与错误路径不对称 | 自查 | `unary_server.go:521-524`、`:663-681` | E | 待办 |
 
 ### 2.3 P2（文档、供应链、性能与结构；1.0 前只做零风险部分）
@@ -113,9 +113,9 @@
 
 | 子项 | 改动 | 关键测试 |
 |---|---|---|
-| B1-1 R-P0-04 | `opts` 在订阅前完全组合；先 `openPool()`，再方法订阅、`_cancel`、`$SRV`；`subs`/`poolSub` 读写全在 `service.mu` 下；错误路径统一 defer 回滚 | `TestMountConcurrentOpenRace`（Mount 中并发 open，`-race`）、`TestSubscriptionCountDuringMount` |
-| B1-2 R-P1-11 | 未命中路径加专用锁或 CAS 循环，保证 `len(subjects)` 与 `subjectCount` 同时 ≤ 4096；改注释 | `TestSubjectCacheConcurrentBound`（10⁴ procedure） |
-| B1-3 R-P1-01 | 名额释放拆 `slotOnce`：终止即还名额，响应路由保留到 opening 宽限期结束 | `maxConcurrent=1` 连续取消 opening 调用不出现 `ResourceExhausted`；名额计数归零 |
+| B1-1 R-P0-04 | `opts` 在订阅前完全组合；先 `openPool()`，再方法订阅、`_cancel`、`$SRV`；`subs`/`poolSub` 读写全在 `service.mu` 下；全部订阅建完后一次 `flushMount` | `TestMountConcurrentOpenRace`（Mount 中并发 open，`-race`；规格 gate `mount-race`） |
+| B1-2 R-P1-11 | 未命中路径加 `subjectMu`，进入锁后再查一次，保证同名并发查找只计数一次、`len(subjects)` 与 `subjectCount` 同时 ≤ 4096；改注释 | `TestSubjectCacheConcurrentBound`（同名并发 + 64×2000 跨上限） |
+| B1-3 R-P1-01 | 名额释放拆 `slotOnce`：终止即还名额，响应路由保留到 opening 宽限期结束 | `TestOpeningCancelReleasesSlot`（`maxConcurrent=1`，取消 opening 调用后下一次调用不被拒）；名额计数归零 |
 
 提交：`fix: close mount and quota races`
 
@@ -195,13 +195,14 @@
 | A | `unary-sending-guard` | `unary_server.go` | `TestUnaryAbortWhileSendingSkipsPublish` | → 21 |
 | A | `server-seq-commit-after-publish` | `server_stream.go` | `TestServerSendSeqNotConsumedOnHeaderEncodeFailure` | → 22 |
 | A | `client-seq-commit-after-publish` | `client_stream.go` | `TestClientSendSeqNotConsumedOnPublishFailure` | → 23 |
-| B | `mount-pool-first` | `server.go` | `TestMountConcurrentOpenRace` | → 24 |
+| B | `opening-slot-early-release` | `client_stream.go` | `TestOpeningCancelReleasesSlot` | → 24 |
 | B | `subject-cache-serialized` | `transport.go` | `TestSubjectCacheConcurrentBound` | → 25 |
 | D | `credit-rollback` | `client_stream.go`/`server_stream.go` | `TestCreditRollbackKeepsOutstanding` | → 26 |
 | D | `ping-always-consumed` | `client_stream.go`/`server_stream.go` | `TestPingCarriesConsumedWhenWindowLimited` | → 27 |
 | E | `ready-inbox-prefix-check` | `client_stream.go` | 伪造前缀 `ready` 用例 | → 28 |
 
 - token 随机性无法用文本变异表达，改用 **gate + claim**：`TestTokensNotPredictableFromSamples` 进默认规格，claim 记入 `C16`。
+- `Mount` 的竞态是顺序性质（`opts` 在首个可投递订阅前定稿、pool 先于方法订阅、`subs`/`poolSub` 在 `mu` 下），单条文本变异无法表达；改用 gate `mount-race`（`TestMountConcurrentOpenRace` 在 `-race` 下运行）+ claim `C17` 锚定，理由与 token 随机性相同。
 - 新增 claim：`C16` 回调一次性、`C17` Mount 安全、`C18` token 不可预测、`C19` credit 不丢失、`C20` 输入有界。
 - 夜间规格保持 6 个变异；若要加 `mount-pool-first`，需先确认夜间 13–16 分钟预算。
 

@@ -140,9 +140,15 @@ type clientStream struct {
 	finishOnce      sync.Once
 	cleanupOnce     sync.Once
 	openingStopOnce sync.Once
-	// releaseSlot returns this stream's Transport concurrency slot and removes
-	// it from the live set; cleanup calls it exactly once.
+	// releaseSlot returns this stream's Transport concurrency slot. It runs as
+	// soon as the call is terminated locally, which can be before cleanup: a
+	// cancel during the opening handshake must not hold a slot for the grace
+	// period.
 	releaseSlot func()
+	// detach removes this stream from the Transport's live set and routing
+	// table. cleanup calls it exactly once, after the grace period when the
+	// call ended during the handshake.
+	detach func()
 	// armed enables cleanup. Close can abort a stream while its constructor is
 	// still starting the reader; cleanup then defers until arm, so no goroutine
 	// or subscription is created after the release.
@@ -202,9 +208,13 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 	}
 	stream.cond = sync.NewCond(&stream.mu)
 	stream.ctx, stream.cancel = context.WithCancel(ctx)
-	var releaseOnce sync.Once
+	var slotOnce sync.Once
 	stream.releaseSlot = func() {
-		releaseOnce.Do(func() { t.detach(stream) })
+		slotOnce.Do(t.releaseSlot)
+	}
+	var detachOnce sync.Once
+	stream.detach = func() {
+		detachOnce.Do(func() { t.detach(stream) })
 	}
 	if info, ok := connect.CallInfoForClientContext(ctx); ok && info != nil {
 		info.Spec = spec
@@ -1114,8 +1124,16 @@ func (s *clientStream) onContextDone() {
 // answered with cancel, and the handler stops immediately instead of waiting
 // for its keepalive timeout. The grace runs in the background so neither Close
 // nor the context watcher blocks on it.
+//
+// The concurrency slot is returned at once, before the grace starts. The route
+// is what the grace period protects, and holding a slot for it would let a
+// caller that immediately opens another call be rejected as
+// ResourceExhausted even though nothing is in flight.
 func (s *clientStream) stopInOpening() {
 	s.openingStopOnce.Do(func() {
+		if s.releaseSlot != nil {
+			s.releaseSlot()
+		}
 		go func() {
 			timer := time.NewTimer(s.openingGracePeriod())
 			defer timer.Stop()
@@ -1175,6 +1193,9 @@ func (s *clientStream) cleanup() {
 		s.stopReader()
 		if s.releaseSlot != nil {
 			s.releaseSlot()
+		}
+		if s.detach != nil {
+			s.detach()
 		}
 	})
 	if !claimed {
