@@ -207,7 +207,7 @@
 | F2-4 R-P2-19 | `keepaliveIdleExpired` 收集 `publishEndLocked` 的错误并走 `logControlPublishFailure`，与 `finalize`/`abortWith`/`timeout` 一致 | `TestIdleEndPublishFailureIsLoggedAndCounted` |
 | F2-5 R-P2-22 | `Service.closed` 改 `atomic.Bool`，`isClosed()`/`register`/`registerUnary` 读原子值；写入仍持 `mu` | 既有 `-race` 用例 |
 
-状态：已修（2026-12-08）。如实记录：短退避的 `interval/4`、`1s` 上限与 `10ms` 下限是经验值，没有在极端锁争用下证明 ping 一定能在对端 timeout 内发出；`WithStreamIdleTimeout` 仍挡不住完全不发帧的对端，那需要 `WithMaxCallDuration`。指标参数的惰性构造（C8#6，8 处调用点）仍未做。
+状态：已修（2026-12-07）。如实记录：短退避的 `interval/4`、`1s` 上限与 `10ms` 下限是经验值，没有在极端锁争用下证明 ping 一定能在对端 timeout 内发出；`WithStreamIdleTimeout` 只拒绝重复同一累计值的 credit，逐次抬高 `Connect-Consumed` 的对端仍算进展，这种对抗性调用方必须配 `WithMaxCallDuration`。指标参数的惰性构造（C8#6，8 处调用点）仍未做。
 
 提交：`fix: keep deferred pings and idle progress honest`
 
