@@ -1261,13 +1261,13 @@ func (s *clientStream) keepaliveIdleExpired() {}
 // frame the client may publish (protocol.md §4.1 rule 6), so the send clock
 // advances without a frame and pinging starts once the handshake completes.
 //
-// A try-lock keeps a stream that is busy sending from holding up the shared
-// loop: the sender itself refreshes the clock, so skipping this ping loses
-// nothing.
+// A stream that holds the send lock is busy, so the ping is deferred instead of
+// queued behind the sender: one slow stream must not delay every other stream's
+// keepalive. The loop retries soon, and the sender's own frame normally
+// refreshes the clock before that retry.
 func (s *clientStream) sendKeepalivePing() error {
 	if !s.mu.TryLock() {
-		s.clock.markSent()
-		return nil
+		return errPingDeferred
 	}
 	defer s.mu.Unlock()
 	if s.terminal || !s.opened || !s.ready {

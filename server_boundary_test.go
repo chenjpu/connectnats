@@ -18,7 +18,9 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"github.com/chenjpu/connectnats/internal/natstest"
@@ -88,4 +90,43 @@ func TestEndPublishFailureIsLoggedAndCounted(t *testing.T) {
 	if strings.Contains(logs.String(), "frame=headers") {
 		t.Fatalf("headers were flushed, so no headers failure should be logged:\n%s", logs.String())
 	}
+}
+
+// TestIdleEndPublishFailureIsLoggedAndCounted covers the idle-timeout path: its
+// end frame is a terminal control frame too, so a failed publish must be logged
+// and counted exactly like the finalize path's (ADR-038 rule 6).
+func TestIdleEndPublishFailureIsLoggedAndCounted(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	logs := &syncBuffer{}
+	stream := &serverStream{
+		conn: conn,
+		opts: &options{
+			logger:            slog.New(slog.NewTextHandler(logs, nil)),
+			streamIdleTimeout: time.Second,
+		},
+		service:  &Service{},
+		info:     &connect.CallInfo{},
+		streamID: "idle-end",
+		spec:     connect.Spec{Procedure: testPingProcedure},
+		// An empty publish subject makes the failure deterministic, as above.
+		respInbox:      "",
+		headersFlushed: true,
+		ctx:            context.Background(),
+		cancel:         func() {},
+	}
+	stream.cond = sync.NewCond(&stream.mu)
+	stream.keepaliveIdleExpired()
+
+	if got := stream.publishFailures.Load(); got != 1 {
+		t.Fatalf("publishFailures = %d, want 1", got)
+	}
+	requireLogged(t, logs.String(),
+		"level=WARN",
+		`msg="`+msgPublishFailure+`"`,
+		"stream=idle-end",
+		"procedure="+testPingProcedure,
+		"frame=end",
+		"error=",
+	)
 }

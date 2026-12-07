@@ -176,8 +176,7 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 		ctx    context.Context
 		cancel context.CancelFunc
 	)
-	switch {
-	case millis > maxTimeoutMillis:
+	if millis > maxTimeoutMillis {
 		return nil, errorf(
 			connect.CodeInvalidArgument,
 			"%s %d exceeds the implementation limit %d",
@@ -185,9 +184,17 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 			millis,
 			maxTimeoutMillis,
 		)
-	case hasTimeout && millis > 0:
-		ctx, cancel = context.WithTimeout(context.Background(), time.Duration(millis)*time.Millisecond)
-	default:
+	}
+	var clientTimeout time.Duration
+	if hasTimeout && millis > 0 {
+		clientTimeout = time.Duration(millis) * time.Millisecond
+	}
+	// The handler sees the tighter of the client's deadline and the service's
+	// cap, so a single-message client that omits its header cannot hold a
+	// concurrency slot forever (ADR-040).
+	if timeout := effectiveCallTimeout(clientTimeout, s.opts.maxCallDuration); timeout > 0 {
+		ctx, cancel = context.WithTimeout(context.Background(), timeout)
+	} else {
 		ctx, cancel = context.WithCancel(context.Background())
 	}
 	streamID, err := streamIDFromResponseInbox(s.opts.inboxPrefix, msg.Reply)
@@ -546,7 +553,7 @@ func (c *serverUnaryCall) cleanup() {
 func (s *Service) registerUnary(call *serverUnaryCall) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return errorf(connect.CodeUnavailable, "server is not accepting calls")
 	}
 	if _, loaded := s.cancelRoutes.LoadOrStore(call.streamID, call); loaded {

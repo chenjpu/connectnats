@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -101,7 +102,10 @@ type Service struct {
 
 	mu      sync.Mutex
 	streams map[*serverStream]struct{}
-	closed  bool
+	// closed reports that Shutdown has started. It is atomic so the dispatch
+	// fast path can test it without taking mu; writers still hold mu so the
+	// drained check reads a stable snapshot.
+	closed atomic.Bool
 	// poolClosed reports that the pool is gone, so no new call can be routed.
 	poolClosed bool
 	// drained closes once Shutdown has started and the last in-flight call has
@@ -445,8 +449,8 @@ func (s *Service) SubscriptionCount() int {
 // so Unavailable is the only shutdown signal a client can act on.
 func (s *Service) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
-	first := !s.closed
-	s.closed = true
+	first := !s.closed.Load()
+	s.closed.Store(true)
 	s.closeDrainedLocked()
 	s.mu.Unlock()
 
@@ -506,7 +510,7 @@ func (s *Service) logShutdownResidue() {
 // closeDrainedLocked closes drained once Shutdown has started and no calls
 // remain, waking every Shutdown caller. The caller must hold mu.
 func (s *Service) closeDrainedLocked() {
-	if s.closed && len(s.streams) == 0 && s.unaryLive == 0 {
+	if s.closed.Load() && len(s.streams) == 0 && s.unaryLive == 0 {
 		s.drainedOnce.Do(func() { close(s.drained) })
 	}
 }

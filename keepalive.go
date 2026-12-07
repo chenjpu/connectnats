@@ -16,6 +16,7 @@ package connectnats
 
 import (
 	"container/heap"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,6 +60,13 @@ func (c *activityClock) load() (sent, seen time.Duration) {
 	return time.Duration(c.sent.Load()), time.Duration(c.seen.Load())
 }
 
+// errPingDeferred reports that a keepalive ping could not take the stream's send
+// lock, so nothing was published. It is not a dead peer and it must not advance
+// the send clock: the loop retries soon instead of waiting a whole interval,
+// because a stream that mostly receives (and therefore never publishes on its
+// own) still has to prove it is alive within the peer's timeout.
+var errPingDeferred = errors.New("keepalive: ping deferred")
+
 // keepalivePeer is the per-stream half of the shared keepalive loop. The loop
 // calls these methods from its own goroutine and never holds its own lock
 // while doing so.
@@ -69,8 +77,9 @@ type keepalivePeer interface {
 	// keepaliveIdle reports how long ago the stream last made progress. ok is
 	// false when the stream does not enable the idle bound.
 	keepaliveIdle() (idle time.Duration, ok bool)
-	// sendKeepalivePing publishes one ping frame. It reports an error only when
-	// the stream can no longer publish at all.
+	// sendKeepalivePing publishes one ping frame. It returns errPingDeferred
+	// when the stream was busy, and any other error only when the stream can
+	// no longer publish at all.
 	sendKeepalivePing() error
 	// keepaliveExpired releases the stream because the peer stayed silent for
 	// the whole timeout.
@@ -320,10 +329,21 @@ func (l *keepaliveLoop) step(now time.Time) {
 	}
 	if l.interval > 0 && elapsed-sent >= l.interval {
 		// The stream published nothing for a whole interval, so the peer has
-		// no other evidence that this side is alive. A ping that could not take
-		// the send lock reported no error and advanced the clock: the stream is
-		// busy publishing, and the next wake-up retries.
-		if err := peer.sendKeepalivePing(); err != nil {
+		// no other evidence that this side is alive. A busy stream defers the
+		// ping without touching the clock; retrying soon is what keeps a
+		// receive-only stream from being declared dead by its peer, since such
+		// a stream never refreshes the clock through its own sends.
+		err := peer.sendKeepalivePing()
+		if errors.Is(err, errPingDeferred) {
+			l.mu.Lock()
+			if entry.active {
+				entry.due = now.Add(l.pingRetryInterval())
+				heap.Push(&l.entries, entry)
+			}
+			l.mu.Unlock()
+			return
+		}
+		if err != nil {
 			peer.keepaliveExpired()
 			return
 		}
@@ -359,4 +379,18 @@ func (l *keepaliveLoop) step(now time.Time) {
 		heap.Push(&l.entries, entry)
 	}
 	l.mu.Unlock()
+}
+
+// pingRetryInterval bounds how soon a deferred ping is retried. The cap keeps a
+// long interval from delaying the retry by seconds, and the floor keeps a very
+// short interval from spinning the shared goroutine.
+func (l *keepaliveLoop) pingRetryInterval() time.Duration {
+	retry := l.interval / 4
+	if retry > time.Second {
+		retry = time.Second
+	}
+	if retry < 10*time.Millisecond {
+		retry = 10 * time.Millisecond
+	}
+	return retry
 }

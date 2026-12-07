@@ -190,7 +190,7 @@ func (s *Service) release() {
 func (s *Service) register(stream *serverStream) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.poolClosed {
+	if s.closed.Load() || s.poolClosed {
 		return false
 	}
 	s.streams[stream] = struct{}{}
@@ -212,9 +212,8 @@ func (s *Service) finish(stream *serverStream) {
 	stream.opts.streamEnded(info, outcome)
 }
 
-// isClosed reports whether Shutdown has started.
+// isClosed reports whether Shutdown has started. It reads the atomic flag so
+// the per-message dispatch path does not take the service lock.
 func (s *Service) isClosed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closed
+	return s.closed.Load()
 }

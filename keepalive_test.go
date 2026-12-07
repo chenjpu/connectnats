@@ -15,6 +15,7 @@
 package connectnats
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,11 +26,12 @@ import (
 // are real activityClock values, so the loop reads them exactly as it reads a
 // stream's.
 type fakeKeepalivePeer struct {
-	clock    activityClock
-	progress activityClock
-	idle     bool
-	pings    atomic.Int32
-	pingErr  error
+	clock      activityClock
+	progress   activityClock
+	idle       bool
+	pings      atomic.Int32
+	pingErr    error
+	deferPings atomic.Int32
 
 	expired     chan struct{}
 	expiredOnce sync.Once
@@ -66,6 +68,10 @@ func (p *fakeKeepalivePeer) keepaliveIdle() (time.Duration, bool) {
 func (p *fakeKeepalivePeer) sendKeepalivePing() error {
 	if p.pingErr != nil {
 		return p.pingErr
+	}
+	if p.deferPings.Load() > 0 {
+		p.deferPings.Add(-1)
+		return errPingDeferred
 	}
 	p.pings.Add(1)
 	p.clock.markSent()
@@ -265,34 +271,85 @@ func TestKeepaliveIdleSurvivesProgress(t *testing.T) {
 
 // TestKeepalivePingSkipsBlockedSender pins the try-lock: the shared loop must
 // not queue behind a stream whose send path holds the lock. The old blocking
-// lock made one slow stream delay every other stream's keepalive.
+// lock made one slow stream delay every other stream's keepalive. A deferred
+// ping must also leave the send clock alone, or the loop would believe it
+// already proved liveness (N1).
 func TestKeepalivePingSkipsBlockedSender(t *testing.T) {
 	t.Parallel()
-	for name, newStream := range map[string]func() (send func() error, unlock func()){
-		"client": func() (func() error, func()) {
+	for name, newStream := range map[string]func() (
+		send func() error,
+		clock func() (time.Duration, time.Duration),
+		unlock func(),
+	){
+		"client": func() (func() error, func() (time.Duration, time.Duration), func()) {
 			stream := &clientStream{}
 			stream.mu.Lock()
-			return stream.sendKeepalivePing, stream.mu.Unlock
+			return stream.sendKeepalivePing, stream.clock.load, stream.mu.Unlock
 		},
-		"server": func() (func() error, func()) {
+		"server": func() (func() error, func() (time.Duration, time.Duration), func()) {
 			stream := &serverStream{}
 			stream.mu.Lock()
-			return stream.sendKeepalivePing, stream.mu.Unlock
+			return stream.sendKeepalivePing, stream.clock.load, stream.mu.Unlock
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			send, unlock := newStream()
+			send, clock, unlock := newStream()
 			defer unlock()
+			before, _ := clock()
 			done := make(chan error, 1)
 			go func() { done <- send() }()
 			select {
 			case err := <-done:
-				if err != nil {
-					t.Fatalf("sendKeepalivePing: %v", err)
+				if !errors.Is(err, errPingDeferred) {
+					t.Fatalf("sendKeepalivePing = %v, want errPingDeferred", err)
 				}
 			case <-time.After(time.Second):
 				t.Fatal("sendKeepalivePing blocked behind the send lock")
 			}
+			if after, _ := clock(); after != before {
+				t.Fatalf("a deferred ping advanced the send clock: %v -> %v", before, after)
+			}
 		})
+	}
+}
+
+// TestKeepaliveDeferredPingReschedulesSoon is N1's loop half: a deferred ping
+// must not count as sent, must not be treated as a dead peer, and must put the
+// entry back on the heap well before the next full interval.
+func TestKeepaliveDeferredPingReschedulesSoon(t *testing.T) {
+	t.Parallel()
+	const interval = 30 * time.Second
+	loop := &keepaliveLoop{interval: interval, timeout: time.Hour, wake: make(chan struct{}, 1)}
+	peer := newFakeKeepalivePeer()
+	// Fix the send stamp relative to the epoch instead of the wall clock, so the
+	// test does not depend on how long the rest of the package has been running.
+	peer.clock.start(keepaliveEpoch.Add(time.Second))
+	peer.deferPings.Store(1)
+	entry := &keepaliveEntry{loop: loop, peer: peer, active: true}
+	loop.entries = append(loop.entries, entry)
+
+	now := keepaliveEpoch.Add(interval + 2*time.Second)
+	loop.step(now)
+
+	if got := peer.pings.Load(); got != 0 {
+		t.Fatalf("a deferred ping counted as %d sent pings", got)
+	}
+	select {
+	case <-peer.expired:
+		t.Fatal("a deferred ping was treated as a dead peer")
+	default:
+	}
+
+	loop.mu.Lock()
+	due, active := entry.due, entry.active
+	loop.mu.Unlock()
+	if !active {
+		t.Fatal("the entry was dropped after a deferred ping")
+	}
+	if want := now.Add(loop.pingRetryInterval()); !due.Equal(want) {
+		t.Fatalf("retry due in %v, want %v", due.Sub(now), want.Sub(now))
+	}
+	if retry := loop.pingRetryInterval(); retry >= interval {
+		t.Fatalf("retry interval %v is not shorter than the ping interval %v", retry, interval)
 	}
 }

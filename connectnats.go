@@ -418,28 +418,45 @@ func WithKeepalive(interval, timeout time.Duration) Option {
 
 // WithMaxCallDuration caps how long a mounted service keeps a framed call alive.
 // The handler context expires at min(the deadline the client asked for, d), and
-// the server reports CodeDeadlineExceeded through the usual end frame.
+// the server reports CodeDeadlineExceeded through the usual end frame. Both
+// framed and single-message calls honour the cap, so a unary client that omits
+// its timeout cannot hold a concurrency slot forever.
 //
 // Off by default (zero), because a transport cannot know how long a legitimate
-// stream lives; turn it on when a hung handler must not hold a concurrency slot
-// forever. Unary calls are unaffected: they already carry a deadline. The
-// client side ignores this option.
+// call lives; turn it on when a hung handler must not hold a concurrency slot
+// forever. The client side ignores this option.
 func WithMaxCallDuration(duration time.Duration) Option {
 	return optionFunc(func(settings *options) { settings.maxCallDuration = duration })
+}
+
+// effectiveCallTimeout returns how long a service should let a call run: the
+// client's requested deadline capped by WithMaxCallDuration. A non-positive
+// result means no service-side deadline. Both the framed and the single-message
+// path use it, so a client that omits its header cannot outlive the cap.
+func effectiveCallTimeout(client, limit time.Duration) time.Duration {
+	if limit > 0 && (client <= 0 || limit < client) {
+		return limit
+	}
+	return client
 }
 
 // WithStreamIdleTimeout ends a framed server call when it makes no progress for
 // d. Progress means a data frame or credit in either direction: client requests,
 // client credit for consumed responses, and server responses all count; pings do
-// not. On expiry the server publishes CodeDeadlineExceeded with "stream made no
-// progress", so a peer that only keeps its connection alive cannot hold a
-// concurrency slot indefinitely.
+// not. Credit only counts when it advances the window, so a peer restating the
+// same cumulative Connect-Consumed cannot keep the call alive forever. On expiry
+// the server publishes CodeDeadlineExceeded with "stream made no progress", so a
+// peer that only keeps its connection alive cannot hold a concurrency slot
+// indefinitely.
 //
 // Off by default (zero). Pick a value comfortably above the normal gap between
 // frames of the busiest stream type, and note that it applies only on the
 // server: the client side ignores this option, and unary calls are unaffected.
 // With an unlimited window (WithWindow(0)) there is no credit to observe, so a
 // client that neither consumes nor sends anything is invisible to this bound.
+// Neither bound verifies that a peer which keeps raising Connect-Consumed is
+// actually consuming: pair it with WithMaxCallDuration when the caller is
+// untrusted.
 func WithStreamIdleTimeout(idle time.Duration) Option {
 	return optionFunc(func(settings *options) { settings.streamIdleTimeout = idle })
 }

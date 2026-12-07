@@ -754,6 +754,26 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 ---
 
+## ADR-040 延迟的 ping 不记已发，空闲进展只认前进，一元也受调用上限
+
+**背景**：第二轮外部评审 N1–N3 指出三个存活判定问题。① `sendKeepalivePing` 的 `TryLock` 失败后直接 `markSent()` 并返回，注释的理由是「持锁的是发送方，发送本身刷新时钟」。但 `s.mu` 同时被 `handleInbound`/`receiveOne` 持有，一条以接收为主、几乎不发送的流可能连续拿不到锁；每次失败都记成已发送，3 次就会让对端满 90s 收不到本侧任何帧而判死。② `handleInbound` 的 `frameCredit` 分支无条件 `progress.markSeen()`，重复发送同一个累计 `Connect-Consumed` 就能无限续命 `WithStreamIdleTimeout`。③ `WithMaxCallDuration` 只用于帧式调用，一元请求不带 `Connect-Timeout-Ms` 时没有 deadline，慢 handler 可一直占名额。另外 `keepaliveIdleExpired` 用 `_ = s.publishEndLocked(...)` 丢掉失败，与 ADR-038 第 6 条不一致；`isClosed()` 每条消息取一次 `service.mu`。
+
+**决策**：
+
+1. **延迟的 ping 不算已发送**：`sendKeepalivePing` 拿不到锁时返回内部哨兵 `errPingDeferred`，不动发送时钟；`keepaliveLoop.step` 识别哨兵后把条目重排到 `now + min(interval/4, 1s)`，下限 10ms。终态/未 ready 的跳过仍是 `markSent`，因为那是「没有可 ping 的对象」而不是争用。上界 1s 防止长 interval 把重试推迟数秒，下界 10ms 防止短 interval 把共享 goroutine 变成忙转。
+2. **空闲进展只认前进**：`mergeConsumed` 返回 `recordConsumed` 是否推进窗口；`frameCredit` 分支只在推进时 `progress.markSeen()`。数据帧仍无条件算进展，`ping` 仍不算。重复/回退的累计值不再为流续命，但合法的消费仍按原语义刷新。
+3. **一元也受调用上限**：抽出 `effectiveCallTimeout(client, limit)`，帧式与一元共用。一元仍先拒绝超过 `MaxInt64/1ms` 的 `Connect-Timeout-Ms`，再取 `min(客户端值, WithMaxCallDuration)`；客户端没带超时就取上限本身。
+4. **空闲终结帧失败留痕**：`keepaliveIdleExpired` 收集 `publishEndLocked` 的错误并走 `logControlPublishFailure`（WARN + `publishFailures`），与 `finalize`/`abortWith`/`timeout` 一致；终帧不重试的语义不变。
+5. **关闭标志原子化**：`Service.closed` 改为 `atomic.Bool`，写仍持 `mu`，读用原子加载；`isClosed` 与 dispatch 入口不再为一次布尔判断取服务锁。
+
+**证据**：新增 `TestKeepaliveDeferredPingReschedulesSoon`（确定性：固定相对 epoch 的发送戳，断言延迟后条目在 `now+retry` 重排且不判死）、`TestStreamIdleTimeoutIgnoresRepeatedCredit`（重复同一 credit → 仍以 `DeadlineExceeded` 回收）、`TestUnaryMaxCallDurationAppliesWithoutClientTimeout`、`TestIdleEndPublishFailureIsLoggedAndCounted`；`TestKeepalivePingSkipsBlockedSender` 改为同时断言哨兵与时钟未前进。`gofmt`、`go vet`、`golangci-lint`（0 issue）、`go test -race ./...` 全绿；trustlab 新增 `ping-deferred-marks-sent`、`credit-progress-repeated`、`unary-ignores-call-duration` 三条变异，`min_valid_mutants` 28 → 31，默认 + 夜间证据复验。
+
+**做不到的部分**：退避参数是经验值，没有在极端锁争用/调度抖动下证明 ping 一定能在对端 timeout 内发出；`WithStreamIdleTimeout` 只拒绝「重复同一累计值」的 credit，无法验证对端是否真的消费——逐次抬高 `Connect-Consumed` 的对端仍会被当作在进展，这种对抗性调用方必须配 `WithMaxCallDuration` 的硬上限；原子化只去掉这一处锁争用，不改变 `Shutdown` 的立即中止语义（C3/ADR-020）；指标参数的惰性构造（C8#6）未做。
+
+**已否决**：`TryLock` 失败后阻塞等待锁（一个慢流拖住共享循环）；把延迟的 ping 当作已发送、等下一个 interval（N1 的原始缺陷）；用固定的 `interval/2` 重试（小 interval 下仍是忙转）；只对帧式应用 `WithMaxCallDuration`（N3）；为 idle 终结帧的发布失败加重试（终止帧无重试语义）。
+
+---
+
 ## 问题与裁决
 
 | 编号 | 问题 | 影响 | 状态 |

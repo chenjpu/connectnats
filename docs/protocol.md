@@ -488,6 +488,7 @@ connect 本身不做端到端流控（HTTP/2 的窗口在传输层，且对 RPC 
 NATS 不提供「订阅者消失」的通知，发布者无法感知对端死亡，因此本协议显式化存活信号。
 
 - 任一侧在 `keepaliveInterval` 内没有发布任何帧时，MUST 发一条 `ping`；`window > 0` 时该 `ping` MUST 携带当前 `Connect-Consumed`（见 §8.3）。
+- 实现 MUST 在本侧发送锁被占用、这次 `ping` 没能发布时**尽快重试**，而不是把这次尝试当作已发送：只接收、不主动出帧的一侧不会靠自己的业务帧刷新时钟，连续错过 interval 就会被对端按 `keepaliveTimeout` 判死。
 - 任一侧在 `keepaliveTimeout` 内没有收到任何帧时，MUST 中止该流：
   - 客户端：`Receive` 返回 `Unavailable`；终止是粘性的，`Send` 也返回同一个 `Unavailable`（不是 `io.EOF`，否则调用方会把「对端失联」误当正常结束）；
   - 服务端：取消 handler ctx（`context.Canceled`），不发布 `end`（对端已被判死）。
@@ -637,7 +638,7 @@ server: ← end
 | `starting` | `open` 通过校验，注册路由/`ready` 进行中 | 帧可先入队；任一步失败 → 回 `end`（`Unavailable`）后清理 | 阻塞：handler 尚未开始或等 `ready` 发出 | 阻塞 | 服务端 |
 | `active` | `ready` 已发布，请求方向未结束 | `msg`/`close-send`/`credit`/`ping`/`cancel` | 受 credit 约束；首帧 flush headers | 从 pending 取 | 双方 |
 | `rx-ended` | 收到 `close-send`，或 single-request 的首条消息 | `credit`/`ping`/`cancel`；`close-send` 幂等；`msg` → single-request `Unimplemented`、多请求 `Internal` | 正常 | 返回 `io.EOF` | 双方 |
-| `ending` | handler 返回或 `end` 已发布（`finalize`、`timeout`、`abortWith`） | `cancel` 不再改变状态；其他帧忽略或不可见 | `io.EOF` 或终止错误 | 终止错误 | 服务端 |
+| `ending` | handler 返回或 `end` 已发布（`finalize`、deadline `timeout`、空闲 `idle`、`abortWith`） | `cancel` 不再改变状态；其他帧忽略或不可见 | `io.EOF` 或终止错误 | 终止错误 | 服务端 |
 | `aborted` | 收到 `cancel`、ctx 到期、keepalive、`Shutdown` | 无：reader 停止并移除路由 | 终止错误 | 终止错误 | 对端/服务端 |
 
 ### 12.3 帧 × 状态

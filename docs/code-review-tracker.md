@@ -55,6 +55,9 @@
 | R-P1-10 | 高 | `Shutdown` 是立即中止而非排空，命名与 README 暗示不一致 | 外部 C3 | `server.go:386-397`；`README` 示例 | F | 待办 |
 | R-P1-11 | 中低 | `subjectCount` 上限存在并发竞态，注释「never exceeds」不准确 | 自查 | `transport.go:355-376`、`:88-91` | B-1 | 已修 |
 | R-P1-12 | 中低 | 一元成功路径未走 `validateInbox`，与错误路径不对称 | 自查 | `unary_server.go:521-524`、`:663-681` | E | 已修 |
+| R-P1-13 | 中 | keepalive 的 `TryLock` 失败后 `markSent`：只接收、不出帧的流会连续错过 ping，被对端按 timeout 判死 | 外部 N1 | `client_stream.go` `sendKeepalivePing`、`server_stream.go` `sendKeepalivePing`、`keepalive.go` `step` | F2 | 已修 |
+| R-P1-14 | 中低 | 空闲超时被重复 credit 刷新：`handleInbound` 的 `credit` 分支无条件 `progress.markSeen()`，不检查累计值是否前进 | 外部 N2 | `server_stream.go` `handleInbound`/`mergeConsumed` | F2 | 已修 |
+| R-P1-15 | 低 | `WithMaxCallDuration` 不作用于一元调用：不带 `Connect-Timeout-Ms` 的请求没有 deadline | 外部 N3 | `unary_server.go` `newServerUnaryCall` | F2 | 已修 |
 
 ### 2.3 P2（文档、供应链、性能与结构；1.0 前只做零风险部分）
 
@@ -77,10 +80,11 @@
 | R-P2-15 | 根目录 60+ 测试文件 | 外部 E8 | 1.0 后按主题合并 + 重量级加 build tag | 1.0 后 |
 | R-P2-16 | `Option` 的 0 值语义不一致（不限/关闭） | 外部 E9 | 文档列矩阵；API 收敛留 v2.x | 待办 |
 | R-P2-17 | README 的「已冻结」口径与预览定位冲突 | 外部 E10 | 统一为「协议 v1 冻结、API 预览」，本轮复核 | 待办 |
-| R-P2-18 | `end` 之后、ctx 取消前迟到帧未统一拦截 | 自查 | `handleInbound` 入口加 `endSent`/`terminating` 判定 + 计数 | 待办 |
-| R-P2-19 | 终结帧发布失败被静默吞掉，无日志 | 自查 | 记 WARN + 计数；不改返回语义 | 待办 |
+| R-P2-18 | `end` 之后、ctx 取消前迟到帧未统一拦截 | 自查 | `handleInbound` 入口加 `endSent`/`terminating` 判定 + 计数 | 已修 |
+| R-P2-19 | 终结帧发布失败被静默吞掉，无日志 | 自查 | 记 WARN + 计数；不改返回语义；P18-E 覆盖 `finalize`/`abortWith`/`timeout`，F2 补齐空闲超时路径 | 已修 |
 | R-P2-20 | `WithReadBuffer` 文档称「仅 `WithWindow(0)` 生效」，实际无条件影响池队列容量 | 自查 | 修 README 与 `connectnats.go` 注释 | 待办 |
 | R-P2-21 | 陈旧注释：`M6 adds the timer`、`reader 退订` | 自查 | 直接改注释 | 待办 |
+| R-P2-22 | `Service.isClosed()` 每次 dispatch 取 `service.mu`；`metricsInfo()` 在判空之前求值 | 外部 C8#5/#6 | `closed` 改 `atomic.Bool`（本轮已做）；指标惰性构造涉及 8 处调用点、收益仅每次调用一次加锁，继续挂账 | 部分修 |
 
 ### 2.4 不采纳 / 已证伪
 
@@ -126,9 +130,9 @@
 | 子项 | 改动 | 关键测试 |
 |---|---|---|
 | B2-1 R-P1-02 | 新增 `WithMaxCallDuration(d)`：服务端取 `min(客户端声明, d)`；新增 `WithStreamIdleTimeout(d)`：任一方向的数据帧或 credit 都算进展，`ping` 不算，到期发 `deadline_exceeded`（`stream made no progress`）；默认关闭，仅服务端生效 | `TestMaxCallDurationTruncatesStream`、`TestStreamIdleTimeoutReapsPingOnlyStream`、`TestStreamIdleTimeoutCountsCreditAsProgress`、`TestStreamIdleTimeoutCountsServerSends`（规格 gate `lifetime-bounds`） |
-| B2-2 R-P1-03 | `unregister` 锁内置 `entry.peer = nil`（`step` 锁内取局部引用，避免 nil-deref）；活动时间改相对 `keepaliveEpoch` 的 `time.Duration`（`time.Since` 单调读数），到期比较不再混用挂钟；`sendKeepalivePing` 用 `TryLock`，失败即记一次活动并跳过 | `TestKeepaliveUnregisterReleasesPeer`、`TestKeepalivePingSkipsBlockedSender`、`TestKeepaliveStampsAreElapsedDurations`、`TestKeepaliveIdleReapsPingOnlyPeer` |
+| B2-2 R-P1-03 | `unregister` 锁内置 `entry.peer = nil`（`step` 锁内取局部引用，避免 nil-deref）；活动时间改相对 `keepaliveEpoch` 的 `time.Duration`（`time.Since` 单调读数），到期比较不再混用挂钟；`sendKeepalivePing` 用 `TryLock`（F2 起失败返回哨兵并短退避重试，见 ADR-040） | `TestKeepaliveUnregisterReleasesPeer`、`TestKeepalivePingSkipsBlockedSender`、`TestKeepaliveStampsAreElapsedDurations`、`TestKeepaliveIdleReapsPingOnlyPeer` |
 
-状态：已修（2026-12-07）。两点如实记录：① 挂钟跳变无法在进程内注入（单调读数不受影响，改 `keepaliveEpoch` 等于改单调时间），因此由「活动时间类型为 `time.Duration` + 无挂钟比较」的结构用例钉住，而不是行为用例；② `TryLock` 跳过 ping 时记一次「已发送」，把重试推迟到下个 interval，避免 deadline 已过导致忙转。
+状态：已修（2026-12-07）。两点如实记录：① 挂钟跳变无法在进程内注入（单调读数不受影响，改 `keepaliveEpoch` 等于改单调时间），因此由「活动时间类型为 `time.Duration` + 无挂钟比较」的结构用例钉住，而不是行为用例；② `TryLock` 跳过 ping 时记一次「已发送」——这一判断被第二轮评审 N1 证伪（只接收的流会连续错过 ping，见 `R-P1-13`），F2 已改为返回 `errPingDeferred` 并短退避重试（ADR-040）。
 
 提交：`fix: bound call lifetime and keepalive bookkeeping`
 
@@ -193,6 +197,20 @@
 
 提交：`docs: track the reviews, decisions and known limits`
 
+### P18-F2 存活判定与一元预算（P1，1.0）
+
+| 子项 | 改动 | 关键测试 |
+|---|---|---|
+| F2-1 R-P1-13（N1） | `sendKeepalivePing` 拿不到发送锁时返回 `errPingDeferred`，**不** `markSent`；`keepaliveLoop.step` 识别哨兵后把条目重排到 `now + min(interval/4, 1s)`（下限 10ms），不判死、不忙转。终态/未 ready 的跳过仍 `markSent`（没有可 ping 的对象，不是争用） | `TestKeepalivePingSkipsBlockedSender`（断言哨兵且时钟未前进）、`TestKeepaliveDeferredPingReschedulesSoon` |
+| F2-2 R-P1-14（N2） | `mergeConsumed` 返回 `recordConsumed` 是否前进；`handleInbound` 的 `frameCredit` 分支只在前进时 `progress.markSeen()`。数据帧仍无条件算进展，`ping` 仍不算 | `TestStreamIdleTimeoutIgnoresRepeatedCredit`；保留 `TestStreamIdleTimeoutCountsCreditAsProgress` 证明前进时续命 |
+| F2-3 R-P1-15（N3） | 抽出 `effectiveCallTimeout(client, limit)`，帧式与一元共用：一元即使没带 `Connect-Timeout-Ms` 也取 `min(0, d) = d` | `TestUnaryMaxCallDurationAppliesWithoutClientTimeout` |
+| F2-4 R-P2-19 | `keepaliveIdleExpired` 收集 `publishEndLocked` 的错误并走 `logControlPublishFailure`，与 `finalize`/`abortWith`/`timeout` 一致 | `TestIdleEndPublishFailureIsLoggedAndCounted` |
+| F2-5 R-P2-22 | `Service.closed` 改 `atomic.Bool`，`isClosed()`/`register`/`registerUnary` 读原子值；写入仍持 `mu` | 既有 `-race` 用例 |
+
+状态：已修（2026-12-08）。如实记录：短退避的 `interval/4`、`1s` 上限与 `10ms` 下限是经验值，没有在极端锁争用下证明 ping 一定能在对端 timeout 内发出；`WithStreamIdleTimeout` 仍挡不住完全不发帧的对端，那需要 `WithMaxCallDuration`。指标参数的惰性构造（C8#6，8 处调用点）仍未做。
+
+提交：`fix: keep deferred pings and idle progress honest`
+
 ### P18-G 1.0 后（登记，不阻塞）
 
 `C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
@@ -216,10 +234,14 @@
 | D | `credit-rollback` | `client_stream.go`/`server_stream.go` | `TestCreditRollbackKeepsOutstanding` | → 26 |
 | D | `ping-always-consumed` | `client_stream.go`/`server_stream.go` | `TestPingCarriesConsumedWhenWindowLimited` | → 27 |
 | E | `window-upper-bound` | `wire.go` | `TestValidateOpenFailures`/`TestValidateReadyRejectsWindowAboveLimit` | → 28 |
+| F2 | `ping-deferred-marks-sent` | `client_stream.go` | `TestKeepalivePingSkipsBlockedSender` | → 29 |
+| F2 | `credit-progress-repeated` | `server_stream.go` | `TestStreamIdleTimeoutIgnoresRepeatedCredit` | → 30 |
+| F2 | `unary-ignores-call-duration` | `unary_server.go` | `TestUnaryMaxCallDurationAppliesWithoutClientTimeout` | → 31 |
 
 - token 随机性无法用文本变异表达，改用 **gate + claim**：`TestTokenShape`/`TestTokenNoCollision`/`TestTokensNotPredictableFromSamples`/`TestMicroIDIsNotARoutingToken` 进默认规格，gate `token-random` 锚定 `token.go`，claim 记入 `C18`。
 - `Mount` 的竞态是顺序性质（`opts` 在首个可投递订阅前定稿、pool 先于方法订阅、`subs`/`poolSub` 在 `mu` 下），单条文本变异无法表达；改用 gate `mount-race`（`TestMountConcurrentOpenRace` 在 `-race` 下运行）+ claim `C17` 锚定，理由与 token 随机性相同。
-- 新增 claim：`C16` 回调一次性、`C17` Mount 安全、`C18` token 不可预测、`C19` credit 不丢失、`C20` 输入有界、`C21` 调用与空闲有界。
+- 新增 claim：`C16` 回调一次性、`C17` Mount 安全、`C18` token 不可预测、`C19` credit 不丢失、`C20` 输入有界、`C21` 调用与空闲有界、`C22` 存活判定与一元预算。
+- F2 的三条改动由 gate `liveness-budget` + claim `C22` 锚定，并各加一条文本变异；`min_valid_mutants` 随之 28 → 31。
 - B-2 的两个新选项由 gate `lifetime-bounds` + claim `C21` 锚定，不加变异；因此下表 D→26/27、E→28 的编号不变。
 - 夜间规格保持 6 个变异；若要加 `mount-pool-first`，需先确认夜间 13–16 分钟预算。
 
@@ -248,7 +270,7 @@
 | 风险 | 处置 |
 |---|---|
 | `C6` 不修，背压时单流尾延迟仍可能拉长 | F 批文档写明限制；P16-H 跨机器测量仍是未验证边界 |
-| `TryLock` 跳过 ping 可能让空闲流误判 | 发送本身会刷新活动时间；补一个「流被发送阻塞时保活不误杀」用例 |
+| `TryLock` 跳过 ping 可能让空闲流误判 | 第二轮评审 N1 判定为真：F2 改为不推进发送时钟并短退避重试，`TestKeepaliveDeferredPingReschedulesSoon` 钉住 |
 | Mount 重排改变 flush 时序 | 保持「全部订阅完成后再一次 Flush」；`ready` 前必须有 pool 路由的断言 |
 | token 改源破坏测试里的格式假设 | 先 grep `nuid`/长度断言，再改 |
 | credit 回滚造成重复值 | 接收端 `markCredited` 取最大值，幂等 |
@@ -273,7 +295,7 @@
 ## 8. 完成判据
 
 - P0 六项、1.0 范围内 P1 全部关闭；`P18-G` 每项有登记与触发条件。
-- 默认规格变异 28/28 杀死、逃逸率 0；夜间 6/6；两份 `verify` pass。
+- 默认规格变异 31/31 杀死、逃逸率 0；夜间 6/6；两份 `verify` pass。
 - `HEAD` 有对应证据目录；工作树干净；所有新提交签名。
 - `decisions.md`、`protocol.md`、`README`、发布清单、三份评审状态头互不矛盾。
 - 台账每行状态为 `已修`/`已裁决不修`/`1.0 后`，无 `待办` 遗留（1.0 范围外除外）。

@@ -87,8 +87,8 @@ WithReadBuffer(1024)         // 仅当 WithWindow(0) 时生效
 WithMaxConcurrentCalls(1024) // 服务端与客户端通用；0 = 不限
 WithSendStallTimeout(0)      // 0 = 关闭
 WithKeepalive(30*time.Second, 90*time.Second)
-WithMaxCallDuration(0)       // 0 = 关闭；服务端取 min(客户端 deadline, 该值)
-WithStreamIdleTimeout(0)     // 0 = 关闭；服务端在无数据/credit 进展时终止
+WithMaxCallDuration(0)       // 0 = 关闭；服务端取 min(客户端 deadline, 该值)，一元与帧式都套用
+WithStreamIdleTimeout(0)     // 0 = 关闭；服务端在无数据/前进的 credit 进展时终止
 WithUnaryDeadlineRequired()  // 默认关闭；开启后无 deadline 的一元调用被拒
 
 // 可观测性与服务发现
@@ -121,7 +121,7 @@ WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，
 | **指标回调不得 panic** | 服务端与客户端运行期回调：panic 会被恢复、记 `connectnats: panic in callback`（含回调名与栈）并计数，调用继续，不再终止进程。客户端**构造期**的 `StreamStarted` 是例外：先释放路由与名额、补 `StreamEnded`，再把 panic 原样抛给调用方，`Close()` 不会阻塞 | 用户 hook 的错误不被库静默吞掉；运行期回调的失败被隔离并留痕，构造期则必须让调用方知道自己拿不到可用的 call |
 | **入站窗口/超时有实现上限** | `Connect-Window > 2147483647` 或 `Connect-Timeout-Ms > 9223372036854` 被拒：`open`/一元请求 `InvalidArgument`，`ready` `Internal`；错误会回显上限 | 窗口要落进 `int`、毫秒要转成 `time.Duration`，超界会溢出或耗尽内存；这是实现安全上限，不是协议对所有实现的约束 |
 
-90 s 是**帧静默**的上界，不是调用总时长：只要两侧保活开启，业务长时间不发数据也不会被误杀（[`docs/pool-registry-audit.md`](docs/pool-registry-audit.md) §4.6）。计时只看是否收到任意帧（含 `ping`），与业务数据无关；`ping` 不占 credit。一元没有保活，所以第 1 条没有等价兜底。要限制**调用总时长**或「对端活着但一直不推进」的流，分别开 `WithMaxCallDuration(d)` 与 `WithStreamIdleTimeout(d)`（默认关闭，仅服务端生效）。idle 的进展指任一方向的数据帧或 credit（`ping` 不算，但服务端自己的响应也算），时间应明显大于正常帧间隔，否则繁忙但暂停超过 d 的流会被误杀。**盲区**：无限窗口（`WithWindow(0)`）没有 credit 可观察，若客户端既不消费也不回任何帧，idle 只看到服务端自己的发送，不会终止该流——这种部署要靠 `WithStreamMaxBytes` 的丢弃计数或保留有限窗口来发现不消费的对端。
+90 s 是**帧静默**的上界，不是调用总时长：只要两侧保活开启，业务长时间不发数据也不会被误杀（[`docs/pool-registry-audit.md`](docs/pool-registry-audit.md) §4.6）。计时只看是否收到任意帧（含 `ping`），与业务数据无关；`ping` 不占 credit。一元没有保活，所以第 1 条没有等价兜底。要限制**调用总时长**或「对端活着但一直不推进」的调用，分别开 `WithMaxCallDuration(d)` 与 `WithStreamIdleTimeout(d)`（默认关闭，仅服务端生效）：`WithMaxCallDuration` 同时收紧一元调用（客户端没带超时也会套用），`WithStreamIdleTimeout` 只覆盖帧式流。idle 的进展指任一方向的数据帧，或让发送窗口**前进**的 credit（重复同一累计值的 credit 不算；`ping` 不算，但服务端自己的响应也算），时间应明显大于正常帧间隔，否则繁忙但暂停超过 d 的流会被误杀。**盲区**：无限窗口（`WithWindow(0)`）没有 credit 可观察，若客户端既不消费也不回任何帧，idle 只看到服务端自己的发送，不会终止该流——这种部署要靠 `WithStreamMaxBytes` 的丢弃计数或保留有限窗口来发现不消费的对端。另外，本侧发送锁被占时 keepalive 不会把这次 ping 记成已发送，而是短退避重试，避免只接收的流被判失联。对端若逐次**抬高** `Connect-Consumed`（而不是重复同一值），idle 仍会视为进展——协议无法验证它是否真的消费了；对抗性调用方要用 `WithMaxCallDuration` 兜底。
 
 上表中「一元 deadline、handler 契约、keepalive 对称、procedure 来源、指标回调」五条，在 [`docs/production-deployment.md`](docs/production-deployment.md) §1.1 逐条给出了上线前的验收动作；其余三条（keepalive 余量、并发共用、`Shutdown` 残留）的验收见同文 §7、§8。
 

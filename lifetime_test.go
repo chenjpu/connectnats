@@ -99,6 +99,49 @@ func TestMaxCallDurationTruncatesStream(t *testing.T) {
 	}
 }
 
+// TestUnaryMaxCallDurationAppliesWithoutClientTimeout pins N3: a single-message
+// request that omits Connect-Timeout-Ms still gets the service's cap, so a hung
+// handler cannot hold a concurrency slot forever.
+func TestUnaryMaxCallDurationAppliesWithoutClientTimeout(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	handlerErr := make(chan error, 1)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: testSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, _ connect.ServerStream) error {
+			<-ctx.Done()
+			handlerErr <- ctx.Err()
+			return ctx.Err()
+		},
+	})
+	const limit = 150 * time.Millisecond
+	service, err := Mount(conn, server, WithMaxCallDuration(limit))
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	// headers() deliberately omits Connect-Timeout-Ms: only the service cap can
+	// end this call.
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hi", nil)
+
+	start := time.Now()
+	natstest.RequireCode(t, call.expectError(), connect.CodeDeadlineExceeded)
+	if elapsed := time.Since(start); elapsed >= 5*time.Second {
+		t.Fatalf("the call ended after %v, want roughly the %v cap", elapsed, limit)
+	}
+	select {
+	case handlerErr := <-handlerErr:
+		if !errors.Is(handlerErr, context.DeadlineExceeded) {
+			t.Fatalf("handler context ended with %v, want context.DeadlineExceeded", handlerErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler was not released by the cap")
+	}
+}
+
 // TestStreamIdleTimeoutReapsPingOnlyStream pins WithStreamIdleTimeout: a peer
 // that keeps the frame clock fresh with pings but sends no data or credit is
 // ended with DeadlineExceeded, and the handler context is released.
@@ -253,6 +296,89 @@ func TestStreamIdleTimeoutCountsCreditAsProgress(t *testing.T) {
 	if err := stream.Receive(new(wrapperspb.StringValue)); !errors.Is(err, io.EOF) {
 		t.Fatalf("Receive after %d messages: %v, want io.EOF", messages, err)
 	}
+}
+
+// TestStreamIdleTimeoutIgnoresRepeatedCredit is the other side of the same
+// boundary (N2): restating the same cumulative consumed value is not progress,
+// so a peer cannot keep an idle stream alive by repeating a credit frame.
+func TestStreamIdleTimeoutIgnoresRepeatedCredit(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	const idle = 150 * time.Millisecond
+	handlerErr := make(chan error, 1)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: serverStreamSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				handlerErr <- err
+				return err
+			}
+			<-ctx.Done()
+			handlerErr <- ctx.Err()
+			return ctx.Err()
+		},
+	})
+	service, err := Mount(conn, server,
+		WithKeepalive(40*time.Millisecond, 500*time.Millisecond),
+		WithStreamIdleTimeout(idle),
+	)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawCall(t, conn, testServerStreamProcedure, "server")
+	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
+	call.expect(frameReady)
+
+	// The frame clock stays fresh, so only the absence of real progress can end
+	// the call. Consumed never advances past the value the open message already
+	// merged.
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		ticker := time.NewTicker(40 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				headers := map[string][]string{}
+				setHeader(headers, headerFrame, string(frameCredit))
+				setHeaderInt(headers, headerConsumed, 1)
+				_ = call.conn.PublishMsg(&nats.Msg{
+					Subject: call.reqInbox,
+					Header:  nats.Header(headers),
+				})
+			}
+		}
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		frame := nextFrameWithin(t, call, 100*time.Millisecond)
+		if frame == nil || frame.kind != frameEnd {
+			continue
+		}
+		endErr, _, err := decodeEndStream(frame.payload)
+		if err != nil {
+			t.Fatalf("decode end stream: %v", err)
+		}
+		natstest.RequireCode(t, endErr, connect.CodeDeadlineExceeded)
+		select {
+		case handlerErr := <-handlerErr:
+			if !errors.Is(handlerErr, context.Canceled) {
+				t.Fatalf("handler context ended with %v, want context.Canceled", handlerErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("handler was not released by the idle timeout")
+		}
+		return
+	}
+	t.Fatal("repeated credit frames kept a stream alive past the idle timeout")
 }
 
 // TestStreamIdleTimeoutCountsServerSends is the other false-positive boundary:

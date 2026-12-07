@@ -138,10 +138,7 @@ func newServerStream(
 	// The handler sees the tighter of the client's deadline and the service's
 	// own cap, so a hung call cannot outlive WithMaxCallDuration even when the
 	// client asked for more or set no deadline at all.
-	timeout := req.timeout
-	if limit := service.opts.maxCallDuration; limit > 0 && (timeout <= 0 || limit < timeout) {
-		timeout = limit
-	}
+	timeout := effectiveCallTimeout(req.timeout, service.opts.maxCallDuration)
 	if timeout > 0 {
 		ctx, cancel = context.WithTimeout(context.Background(), timeout)
 	} else {
@@ -338,11 +335,12 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 	}
 	// Connect-Consumed may ride on any frame, not only on credit (protocol.md
 	// §8.3), so merge it before dispatching by kind.
+	advanced := false
 	if consumed, ok, err := consumedOf(frame); err != nil {
 		s.terminate(err)
 		return false
 	} else if ok {
-		s.mergeConsumed(consumed)
+		advanced = s.mergeConsumed(consumed)
 	}
 	switch frame.kind {
 	case frameMsg:
@@ -368,8 +366,12 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 			return false
 		}
 		// Credit is the only progress a long server-streaming call produces:
-		// the client consumes responses and returns window.
-		s.progress.markSeen()
+		// the client consumes responses and returns window. Repeating the same
+		// cumulative value is not progress, though: otherwise a peer that keeps
+		// restating consumed would never be reaped by WithStreamIdleTimeout.
+		if advanced {
+			s.progress.markSeen()
+		}
 		return true
 	case framePing:
 		// A ping only proves the peer is alive, which is M6's keepalive. It
@@ -393,13 +395,16 @@ func (s *serverStream) late() bool {
 
 // mergeConsumed advances the send window from a Connect-Consumed value and
 // wakes a Send that is waiting for room. Credits are cumulative, so duplicate
-// and out-of-order values are harmless.
-func (s *serverStream) mergeConsumed(consumed int64) {
+// and out-of-order values are harmless; the return value reports whether this
+// value moved the window, which is what the idle bound treats as progress.
+func (s *serverStream) mergeConsumed(consumed int64) bool {
 	s.mu.Lock()
-	if s.send.recordConsumed(consumed) {
+	advanced := s.send.recordConsumed(consumed)
+	if advanced {
 		s.cond.Broadcast()
 	}
 	s.mu.Unlock()
+	return advanced
 }
 
 // handleInboundMsg validates and queues one request message.
@@ -950,13 +955,13 @@ func (s *serverStream) outcome() *connect.Error {
 // follow, so a ping for a stream that is already finished only advances the
 // clock to keep the loop from retrying.
 //
-// A stream that is busy sending holds mu, which is itself evidence of activity,
-// so a try-lock skips this ping instead of queueing behind the sender: one slow
-// stream must not delay every other stream's keepalive.
+// A stream that holds the send lock is busy, so the ping is deferred instead of
+// queued behind the sender: one slow stream must not delay every other stream's
+// keepalive. The loop retries soon, and the sender's own frame normally
+// refreshes the clock before that retry.
 func (s *serverStream) sendKeepalivePing() error {
 	if !s.mu.TryLock() {
-		s.clock.markSent()
-		return nil
+		return errPingDeferred
 	}
 	defer s.mu.Unlock()
 	if s.endSent {
@@ -992,9 +997,10 @@ func (s *serverStream) keepaliveExpired() {
 // frame and the caller learns why the call stopped.
 func (s *serverStream) keepaliveIdleExpired() {
 	s.mu.Lock()
+	var publishErr error
 	if !s.endSent && s.terminating == nil {
 		s.terminating = context.DeadlineExceeded
-		_ = s.publishEndLocked(errorf(
+		publishErr = s.publishEndLocked(errorf(
 			connect.CodeDeadlineExceeded,
 			"stream made no progress for %v",
 			s.opts.streamIdleTimeout,
@@ -1003,6 +1009,7 @@ func (s *serverStream) keepaliveIdleExpired() {
 		s.cond.Broadcast()
 	}
 	s.mu.Unlock()
+	s.logControlPublishFailure("end", publishErr)
 }
 
 // decodeMessage decompresses and size-checks one inbound message. It runs on

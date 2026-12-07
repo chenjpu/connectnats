@@ -37,12 +37,13 @@
 - **credit 记账后置到发布成功之后，`ping` 在有限窗口下重述累计值**：`markCredited` 现在只在帧发布成功后调用，独立 `credit` 帧与 piggyback 两条路径都如此；发布失败保持未告知，不再把「本地算出」当成「对端已知」。`window > 0` 时每个 `ping` 都携带当前累计 `Connect-Consumed`，使一条本地已发出但在网络上丢失的 credit 帧能在下一个保活周期补上，发送方不会永久停在窗口边界；`window == 0` 的报文不变，不产生 credit 噪声。真实网络丢帧没有可靠注入点，回归测试证明的是「失败不记账 + 下一帧/下一个 ping 补带同一累计值」。详见 ADR-037。
 
 - **入站边界与回调 panic 隔离（P18-E）**：客户端现在用自己配置的 `inboxPrefix` 校验 `ready` 的 `reqInbox`（伪造的前缀外 subject 以 `Internal` 终止，删除只查形状的 `validateRequestSubject`）；`Connect-Window` 上限 `2^31-1`、`Connect-Timeout-Ms` 上限 `MaxInt64/1ms`，超界在 `open`/一元请求上返回 `InvalidArgument`、在 `ready` 上返回 `Internal`；一元成功路径补上 `validateInbox`，与错误路径对称；一元 `Receive` 取走请求后释放请求体。Metrics 运行期回调的 panic 现在被恢复、记 `connectnats: panic in callback` 并计数，服务端不再因用户回调 panic 终止进程；客户端构造期的 `StreamStarted` 仍清理后原样抛出（既有契约）。`end` 之后到达的迟到帧被丢弃且不推进窗口/pending；`headers`/`end` 发布失败记 WARN 并计数。micro 发现回复拒绝通配符与 `$` 根命名空间。新增 `FuzzProtocolValidation`。详见 ADR-038。
+- **存活判定与一元预算（P18-F2）**：`sendKeepalivePing` 拿不到发送锁时返回内部哨兵 `errPingDeferred`，**不推进发送时钟**，共享循环在 `min(interval/4, 1s)`（下限 10ms）后重试——只接收、不主动出帧的流不会再因为连续错过 ping 而被对端判死。`WithStreamIdleTimeout` 的进展只认数据帧，以及让发送窗口**前进**的 `Connect-Consumed`；重复同一累计值的 credit 帧不再为流续命。`WithMaxCallDuration` 现在同样作用于一元调用：客户端不带 `Connect-Timeout-Ms` 时，handler ctx 仍按该上限过期。空闲超时发出的 `end` 帧发布失败时与 `finalize` 一样记 WARN 并计入 `publishFailures`；`Service` 的关闭标志改为原子读取，逐消息 dispatch 不再为它取服务锁。详见 ADR-040。
 
 ### 新增
 
 - `connectnats.ProtocolName`：`CallInfo.Protocol` 的公开常量（值 `nats`），按协议分支的拦截器与指标不再需要硬编码字符串。
 
-- **两个默认关闭的调用上界**：`WithMaxCallDuration(d)` 让服务端把 handler ctx 收紧到 `min(客户端 deadline, d)`；`WithStreamIdleTimeout(d)` 在 d 内没有任何进展时以 `deadline_exceeded` 结束流（`ping` 不算进展，任一方向的数据帧或 credit 算）。两者只对 `Mount` 生效、默认关闭、不改线协议或现有行为。keepalive 的活动时间同时改为相对起点的单调 `time.Duration`，堆条目注销时释放流引用，`sendKeepalivePing` 用 `TryLock` 跳过正在发送的流。
+- **两个默认关闭的调用上界**：`WithMaxCallDuration(d)` 让服务端把 handler ctx 收紧到 `min(客户端 deadline, d)`（一元与帧式都适用）；`WithStreamIdleTimeout(d)` 在 d 内没有任何进展时以 `deadline_exceeded` 结束流（`ping` 不算进展，任一方向的数据帧或前进的 credit 算）。两者只对 `Mount` 生效、默认关闭、不改线协议或现有行为。keepalive 的活动时间同时改为相对起点的单调 `time.Duration`，堆条目注销时释放流引用，`sendKeepalivePing` 用 `TryLock`，拿不到锁时短退避重试而不是把这次 ping 记成已发送。
 - `WithStreamMaxBytes`：接收缓冲的本地上界，客户端与服务端都生效；按压缩后的线上字节计数，不含 header。
 - `StreamMetrics.PendingMessages`/`PendingBytes`：流结束时仍未被应用消费的消息数与 payload 字节数，在 `StreamEnded` 回调中报告。
 - `StreamMetrics.UnaryStage` 与 `UnaryStage` 枚举：客户端单消息一元调用结束时报告已到达的阶段——`Created`（已创建、请求未进入本地发送缓冲）、`Sent`（已交给 nats.go 写缓冲，服务端是否收到未知）、`Responded`（响应已到达，可能携带服务端错误）；服务端与帧式流为零值 `None`。只用于诊断，不改变 `DeadlineExceeded`/`Unavailable` 判定，也不提供 `Published`。
