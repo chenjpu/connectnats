@@ -44,8 +44,8 @@
 | ID | 严重度 | 问题 | 来源 | 锚点（快照） | 批次 | 状态 |
 |---|---|---|---|---|---|---|
 | R-P1-01 | 高 | opening 阶段取消后并发名额被占用最长 5s：`releaseSlot` 绑在 `cleanup` 上 | 外部 C4 | `client_stream.go:1113-1127`、`:1159-1178` | B-1 | 已修 |
-| R-P1-02 | 高 | 无「最长调用时长」与「空闲数据超时」：只发 ping 的流可无限占用名额 | 外部 S2 | `server_stream.go` 超时装配处、`WithMaxConcurrentCalls` 默认 1024 | B-2 | 待办 |
-| R-P1-03 | 高 | keepalive 三问题：堆条目保留 `peer`、挂钟非单调、ping/过期在单 goroutine 内联 | 外部 C5 | `keepalive.go:41/51/181/267/273` | B-2 | 待办 |
+| R-P1-02 | 高 | 无「最长调用时长」与「空闲数据超时」：只发 ping 的流可无限占用名额 | 外部 S2 | `server_stream.go` 超时装配处、`WithMaxConcurrentCalls` 默认 1024 | B-2 | 已修（默认关闭） |
+| R-P1-03 | 高 | keepalive 三问题：堆条目保留 `peer`、挂钟非单调、ping/过期在单 goroutine 内联 | 外部 C5 | `keepalive.go:41/51/181/267/273` | B-2 | 已修 |
 | R-P1-04 | 高 | 网络 I/O 在流状态锁内：背压时 `readLoop` 被 `mergeConsumed` 卡住，尾延迟拉长 | 外部 C6 | `client_stream.go:677-698`、`server_stream.go:720-741` | G | 1.0 后 |
 | R-P1-05 | 高 | 客户端对 `ready.reqInbox` 校验过松：只查形状，不查自己的 inbox 前缀 | 外部 S4 | `wire.go:416`、`subject.go:171`、`production-deployment.md §4` | E | 待办 |
 | R-P1-06 | 高 | micro 回复未校验 subject，且 `id` 与路由 token 同源 | 外部 S5 | `micro_server.go:60-108`、`server.go:174` | C + E | 待办 |
@@ -115,7 +115,9 @@
 |---|---|---|
 | B1-1 R-P0-04 | `opts` 在订阅前完全组合；先 `openPool()`，再方法订阅、`_cancel`、`$SRV`；`subs`/`poolSub` 读写全在 `service.mu` 下；全部订阅建完后一次 `flushMount` | `TestMountConcurrentOpenRace`（Mount 中并发 open，`-race`；规格 gate `mount-race`） |
 | B1-2 R-P1-11 | 未命中路径加 `subjectMu`，进入锁后再查一次，保证同名并发查找只计数一次、`len(subjects)` 与 `subjectCount` 同时 ≤ 4096；改注释 | `TestSubjectCacheConcurrentBound`（同名并发 + 64×2000 跨上限） |
-| B1-3 R-P1-01 | 名额释放拆 `slotOnce`：终止即还名额，响应路由保留到 opening 宽限期结束 | `TestOpeningCancelReleasesSlot`（`maxConcurrent=1`，取消 opening 调用后下一次调用不被拒）；名额计数归零 |
+| B1-3 R-P1-01 | 名额释放与路由拆除拆成 `releaseSlot` / `detach`：终止即还名额，响应路由保留到 opening 宽限期结束；一元同构 | `TestOpeningCancelReleasesSlot`（`maxConcurrent=1`，取消 opening 调用后下一次调用不被拒）；名额计数归零 |
+
+状态：已修（2026-12-07）。
 
 提交：`fix: close mount and quota races`
 
@@ -123,8 +125,10 @@
 
 | 子项 | 改动 | 关键测试 |
 |---|---|---|
-| B2-1 R-P1-02 | 新增 `WithMaxCallDuration(d)`：服务端取 `min(客户端声明, d)`；新增 `WithStreamIdleTimeout(d)`：只有数据/credit 进展刷新，ping 不算；默认关闭，不改现有行为 | 只发 ping 的流在 idle 超时内被回收；超长调用被截断为 `DeadlineExceeded` |
-| B2-2 R-P1-03 | `unregister` 锁内置 `entry.peer = nil`（过期路径先取局部变量，避免 nil-deref）；活动时间改相对起点的 `time.Duration` 单调比较；ping 用 `TryLock`，失败即跳过 | 高频建流后堆条目不再持有流对象；注入时钟跳变不误杀；被阻塞的流不拖慢其他流保活 |
+| B2-1 R-P1-02 | 新增 `WithMaxCallDuration(d)`：服务端取 `min(客户端声明, d)`；新增 `WithStreamIdleTimeout(d)`：任一方向的数据帧或 credit 都算进展，`ping` 不算，到期发 `deadline_exceeded`（`stream made no progress`）；默认关闭，仅服务端生效 | `TestMaxCallDurationTruncatesStream`、`TestStreamIdleTimeoutReapsPingOnlyStream`、`TestStreamIdleTimeoutCountsCreditAsProgress`、`TestStreamIdleTimeoutCountsServerSends`（规格 gate `lifetime-bounds`） |
+| B2-2 R-P1-03 | `unregister` 锁内置 `entry.peer = nil`（`step` 锁内取局部引用，避免 nil-deref）；活动时间改相对 `keepaliveEpoch` 的 `time.Duration`（`time.Since` 单调读数），到期比较不再混用挂钟；`sendKeepalivePing` 用 `TryLock`，失败即记一次活动并跳过 | `TestKeepaliveUnregisterReleasesPeer`、`TestKeepalivePingSkipsBlockedSender`、`TestKeepaliveStampsAreElapsedDurations`、`TestKeepaliveIdleReapsPingOnlyPeer` |
+
+状态：已修（2026-12-07）。两点如实记录：① 挂钟跳变无法在进程内注入（单调读数不受影响，改 `keepaliveEpoch` 等于改单调时间），因此由「活动时间类型为 `time.Duration` + 无挂钟比较」的结构用例钉住，而不是行为用例；② `TryLock` 跳过 ping 时记一次「已发送」，把重试推迟到下个 interval，避免 deadline 已过导致忙转。
 
 提交：`fix: bound call lifetime and keepalive bookkeeping`
 
@@ -203,7 +207,8 @@
 
 - token 随机性无法用文本变异表达，改用 **gate + claim**：`TestTokensNotPredictableFromSamples` 进默认规格，claim 记入 `C16`。
 - `Mount` 的竞态是顺序性质（`opts` 在首个可投递订阅前定稿、pool 先于方法订阅、`subs`/`poolSub` 在 `mu` 下），单条文本变异无法表达；改用 gate `mount-race`（`TestMountConcurrentOpenRace` 在 `-race` 下运行）+ claim `C17` 锚定，理由与 token 随机性相同。
-- 新增 claim：`C16` 回调一次性、`C17` Mount 安全、`C18` token 不可预测、`C19` credit 不丢失、`C20` 输入有界。
+- 新增 claim：`C16` 回调一次性、`C17` Mount 安全、`C18` token 不可预测、`C19` credit 不丢失、`C20` 输入有界、`C21` 调用与空闲有界。
+- B-2 的两个新选项由 gate `lifetime-bounds` + claim `C21` 锚定，不加变异；因此下表 D→26/27、E→28 的编号不变。
 - 夜间规格保持 6 个变异；若要加 `mount-pool-first`，需先确认夜间 13–16 分钟预算。
 
 ### 4.2 证据

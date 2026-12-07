@@ -190,7 +190,7 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		routes:     routes,
 		owners:     owners,
 		sem:        newCallLimiter(opts.maxConcurrent),
-		keepalive:  newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout),
+		keepalive:  newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout, opts.streamIdleTimeout),
 		instanceID: instanceID,
 		started:    started,
 		poolPrefix: opts.inboxPrefix + "." + instanceID + ".",

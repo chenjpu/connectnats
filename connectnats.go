@@ -75,6 +75,12 @@ type options struct {
 	readBuffer        int
 	keepaliveInterval time.Duration
 	keepaliveTimeout  time.Duration
+	// maxCallDuration caps the deadline a mounted service gives a framed call.
+	// Zero leaves the client's own deadline (or none) in place.
+	maxCallDuration time.Duration
+	// streamIdleTimeout ends a framed server call that accepts neither data
+	// nor credit for this long. Zero disables the bound.
+	streamIdleTimeout time.Duration
 	maxConcurrent     int
 	sendStallTimeout  time.Duration
 	// unaryDeadlineRequired makes a unary client reject a call whose context
@@ -182,6 +188,12 @@ func (o *options) validate() error {
 	}
 	if o.sendStallTimeout < 0 {
 		return errors.New("connectnats: send stall timeout must not be negative")
+	}
+	if o.maxCallDuration < 0 {
+		return errors.New("connectnats: max call duration must not be negative")
+	}
+	if o.streamIdleTimeout < 0 {
+		return errors.New("connectnats: stream idle timeout must not be negative")
 	}
 	return nil
 }
@@ -397,6 +409,32 @@ func WithKeepalive(interval, timeout time.Duration) Option {
 		settings.keepaliveInterval = interval
 		settings.keepaliveTimeout = timeout
 	})
+}
+
+// WithMaxCallDuration caps how long a mounted service keeps a framed call alive.
+// The handler context expires at min(the deadline the client asked for, d), and
+// the server reports CodeDeadlineExceeded through the usual end frame.
+//
+// Off by default (zero), because a transport cannot know how long a legitimate
+// stream lives; turn it on when a hung handler must not hold a concurrency slot
+// forever. Unary calls are unaffected: they already carry a deadline. The
+// client side ignores this option.
+func WithMaxCallDuration(duration time.Duration) Option {
+	return optionFunc(func(settings *options) { settings.maxCallDuration = duration })
+}
+
+// WithStreamIdleTimeout ends a framed server call when it makes no progress for
+// d. Progress means a data frame or credit in either direction: client requests,
+// client credit for consumed responses, and server responses all count; pings do
+// not. On expiry the server publishes CodeDeadlineExceeded with "stream made no
+// progress", so a peer that only keeps its connection alive cannot hold a
+// concurrency slot indefinitely.
+//
+// Off by default (zero). Pick a value comfortably above the normal gap between
+// frames of the busiest stream type, and note that it applies only on the
+// server: the client side ignores this option, and unary calls are unaffected.
+func WithStreamIdleTimeout(idle time.Duration) Option {
+	return optionFunc(func(settings *options) { settings.streamIdleTimeout = idle })
 }
 
 // WithMaxConcurrentCalls bounds how many RPCs one mounted service handles at

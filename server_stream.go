@@ -108,8 +108,11 @@ type serverStream struct {
 	cleanupOnce sync.Once
 
 	// clock feeds the shared keepalive loop; keepalive is this stream's
-	// reservation in it.
+	// reservation in it. progress records the last frame that advanced the
+	// call: inbound data or credit, and outbound data. Pings touch neither, so a
+	// peer that only keeps the connection alive still counts as idle.
 	clock     activityClock
+	progress  activityClock
 	keepalive *keepaliveEntry
 }
 
@@ -128,8 +131,15 @@ func newServerStream(
 		ctx    context.Context
 		cancel context.CancelFunc
 	)
-	if req.timeout > 0 {
-		ctx, cancel = context.WithTimeout(context.Background(), req.timeout)
+	// The handler sees the tighter of the client's deadline and the service's
+	// own cap, so a hung call cannot outlive WithMaxCallDuration even when the
+	// client asked for more or set no deadline at all.
+	timeout := req.timeout
+	if limit := service.opts.maxCallDuration; limit > 0 && (timeout <= 0 || limit < timeout) {
+		timeout = limit
+	}
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(context.Background(), timeout)
 	} else {
 		ctx, cancel = context.WithCancel(context.Background())
 	}
@@ -193,6 +203,7 @@ func newServerStream(
 		stream.info.RequestHeader().SetValues(key, append([]string(nil), values...))
 	}
 	stream.clock.start(stream.startedAt)
+	stream.progress.start(stream.startedAt)
 	return stream
 }
 
@@ -334,6 +345,8 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 	}
 	switch frame.kind {
 	case frameMsg:
+		// A data frame is the primary sign of progress.
+		s.progress.markSeen()
 		return s.handleInboundMsg(frame)
 	case frameCloseSend:
 		s.mu.Lock()
@@ -353,9 +366,14 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 			s.terminate(errorf(connect.CodeInternal, "frame credit: missing %s header", headerConsumed))
 			return false
 		}
+		// Credit is the only progress a long server-streaming call produces:
+		// the client consumes responses and returns window.
+		s.progress.markSeen()
 		return true
 	case framePing:
-		// A ping only proves the peer is alive, which is M6's keepalive.
+		// A ping only proves the peer is alive, which is M6's keepalive. It
+		// deliberately does not refresh progress: a client that only pings
+		// must still be reaped by WithStreamIdleTimeout.
 		return true
 	default:
 		s.terminate(errorf(connect.CodeInternal, "unexpected %s frame on the request inbox", frame.kind))
@@ -618,6 +636,10 @@ func (s *serverStream) sendLocked(payload []byte, stats connect.MessageStats) er
 	// wire, so a failed publish leaves both for the retry.
 	s.sendSeq = next
 	s.send.recordSent()
+	// A published response is progress too. With an unlimited window the client
+	// never returns credit, so without this a busy server-streaming call would
+	// look idle to WithStreamIdleTimeout.
+	s.progress.markSent()
 	if flushHeaders {
 		s.headersFlushed = true
 	}
@@ -856,10 +878,26 @@ func (s *serverStream) requestCoding() string {
 	return s.info.RequestEncoding
 }
 
-// keepaliveActivity reports when this side last published and last received a
-// frame.
-func (s *serverStream) keepaliveActivity() (sent, seen time.Time) {
+// keepaliveActivity reports how long ago this side last published and last
+// received a frame.
+func (s *serverStream) keepaliveActivity() (sent, seen time.Duration) {
 	return s.clock.load()
+}
+
+// keepaliveIdle reports how long ago the call last made progress in either
+// direction. It is enabled only when WithStreamIdleTimeout is set on the mounted
+// service.
+func (s *serverStream) keepaliveIdle() (progress time.Duration, ok bool) {
+	if s.opts.streamIdleTimeout <= 0 {
+		return 0, false
+	}
+	// Both halves are elapsed durations, so the larger stamp is the more recent
+	// progress.
+	sent, seen := s.progress.load()
+	if seen > sent {
+		return seen, true
+	}
+	return sent, true
 }
 
 // metricsInfo is the immutable identity reported to Metrics callbacks.
@@ -912,8 +950,15 @@ func (s *serverStream) outcome() *connect.Error {
 // sendKeepalivePing publishes one ping frame. After the end frame nothing may
 // follow, so a ping for a stream that is already finished only advances the
 // clock to keep the loop from retrying.
+//
+// A stream that is busy sending holds mu, which is itself evidence of activity,
+// so a try-lock skips this ping instead of queueing behind the sender: one slow
+// stream must not delay every other stream's keepalive.
 func (s *serverStream) sendKeepalivePing() error {
-	s.mu.Lock()
+	if !s.mu.TryLock() {
+		s.clock.markSent()
+		return nil
+	}
 	defer s.mu.Unlock()
 	if s.endSent {
 		s.clock.markSent()
@@ -930,6 +975,25 @@ func (s *serverStream) keepaliveExpired() {
 	if !s.endSent && s.terminating == nil {
 		s.terminating = context.Canceled
 		s.aborted = true
+		s.cancel()
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
+// keepaliveIdleExpired ends a call that made no progress for the whole idle
+// timeout. Unlike keepaliveExpired the peer is demonstrably alive (it kept the
+// frame clock fresh), so the server reports DeadlineExceeded through an end
+// frame and the caller learns why the call stopped.
+func (s *serverStream) keepaliveIdleExpired() {
+	s.mu.Lock()
+	if !s.endSent && s.terminating == nil {
+		s.terminating = context.DeadlineExceeded
+		_ = s.publishEndLocked(errorf(
+			connect.CodeDeadlineExceeded,
+			"stream made no progress for %v",
+			s.opts.streamIdleTimeout,
+		), nil)
 		s.cancel()
 		s.cond.Broadcast()
 	}

@@ -36,6 +36,7 @@
 
 - `connectnats.ProtocolName`：`CallInfo.Protocol` 的公开常量（值 `nats`），按协议分支的拦截器与指标不再需要硬编码字符串。
 
+- **两个默认关闭的调用上界**：`WithMaxCallDuration(d)` 让服务端把 handler ctx 收紧到 `min(客户端 deadline, d)`；`WithStreamIdleTimeout(d)` 在 d 内没有任何进展时以 `deadline_exceeded` 结束流（`ping` 不算进展，任一方向的数据帧或 credit 算）。两者只对 `Mount` 生效、默认关闭、不改线协议或现有行为。keepalive 的活动时间同时改为相对起点的单调 `time.Duration`，堆条目注销时释放流引用，`sendKeepalivePing` 用 `TryLock` 跳过正在发送的流。
 - `WithStreamMaxBytes`：接收缓冲的本地上界，客户端与服务端都生效；按压缩后的线上字节计数，不含 header。
 - `StreamMetrics.PendingMessages`/`PendingBytes`：流结束时仍未被应用消费的消息数与 payload 字节数，在 `StreamEnded` 回调中报告。
 - `StreamMetrics.UnaryStage` 与 `UnaryStage` 枚举：客户端单消息一元调用结束时报告已到达的阶段——`Created`（已创建、请求未进入本地发送缓冲）、`Sent`（已交给 nats.go 写缓冲，服务端是否收到未知）、`Responded`（响应已到达，可能携带服务端错误）；服务端与帧式流为零值 `None`。只用于诊断，不改变 `DeadlineExceeded`/`Unavailable` 判定，也不提供 `Published`。

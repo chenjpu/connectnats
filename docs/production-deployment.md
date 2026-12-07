@@ -18,6 +18,7 @@
 | deadline | — | 一元调用必须带 deadline；流式依赖 keepalive（默认 30s/90s）。要把这条变成硬约束，开 `WithUnaryDeadlineRequired()`，缺失 deadline 的调用直接 `InvalidArgument` |
 | handler 契约 | — | handler 必须尊重 ctx 并最终返回；不返回会永久占用 1 个并发名额，库无法回收 |
 | keepalive 对称 | 30s / 90s | 两侧同时开启；构造时校验 `timeout ≥ 2×interval`（ADR-034）；进程挂起超过 timeout 会断流 |
+| 调用上界 | 关闭 | 需要限制调用总时长时开 `WithMaxCallDuration(d)`（服务端取 `min(客户端 deadline, d)`）；需要回收「对端只保活、不推进」的流时开 `WithStreamIdleTimeout(d)`，`d` 应明显大于正常帧间隔。两者仅服务端生效，默认关闭 |
 | 并发预算 | 1024 | `WithMaxConcurrentCalls` 由一元与帧式共用，按最慢调用估，不要按 QPS 估 |
 | procedure 来源 | — | 不得把不可信输入直接当 procedure 名；缓存上限 4096，超限后退化为每次拼接（ADR-033） |
 | 指标回调 | — | 不得 panic：服务端 panic 会终止进程；客户端构造期 panic 会先清理再原样抛出 |
@@ -29,7 +30,7 @@
 
 上表里五项「配错不会报错、只会挂起或占满」的规则，逐条对应一个上线前动作：
 
-> 这五类是 §1 的十五行里「违反后静默挂起或占满」的子集。README「硬限制（用前必读）」另列三条结构性边界——keepalive 余量（`timeout ≥ 2×interval`）、`WithMaxConcurrentCalls` 由一元与帧式共用、`Shutdown(ctx)` 到期携带残留条目；它们同样有验收动作（见 §7、§8），只是失败方式通常是「明确报错或可观测的残留计数」，不属于本表这一类。
+> 这五类是 §1 部署清单里「违反后静默挂起或占满」的子集。README「硬限制（用前必读）」另列结构性边界——keepalive 余量（`timeout ≥ 2×interval`）、`WithMaxConcurrentCalls` 由一元与帧式共用、`Shutdown(ctx)` 到期携带残留条目、忽略 ctx 的 handler 无法回收；它们同样有验收动作（见 §7、§8），只是失败方式通常是「明确报错或可观测的残留计数」，不属于本表这一类。
 
 | 硬规则 | 违反后的症状 | 上线前怎么验 |
 |---|---|---|
@@ -167,11 +168,12 @@
 - **keepalive 必须双侧对称**：`WithKeepalive(0, 0)` 关闭保活后，静默死亡的 peer 只能靠调用 ctx 或 NATS 连接关闭发现；若只有一侧关闭，静默期间另一侧会在 `timeout`（默认 90 s）后把**健康流**判死。协议没有保活能力位，运行期无法检测这种不对称，只能靠部署约定。
 - **`timeout` 至少是 `interval` 的 2 倍**：构造时校验 `timeout ≥ 2×interval`（ADR-034），`WithKeepalive(30s, 31s)` 直接返回错误。默认 30/90 已有 3 倍余量；进程/VM 挂起超过 timeout 的流恢复后需要重建，服务端按设计不发 end。
 - `WithKeepalive(0, 0)` 只适合有外部 liveness 保障的环境；一般不要在生产关闭。
+- **调用时长与空闲进展默认没有上界**：keepalive 只约束「多久没收到任意帧」，不约束调用总时长，也不区分「对端在 ping」与「业务在推进」。需要硬上界时开 `WithMaxCallDuration(d)`（服务端把 handler ctx 收紧到 `min(客户端 deadline, d)`）或 `WithStreamIdleTimeout(d)`（d 内没有任何进展即发 `deadline_exceeded`；进展含任一方向的数据帧与 credit，`ping` 不算）。两者默认关闭且只影响服务端；`d` 必须明显大于正常帧间隔，否则繁忙但停顿的流会被误杀。
 
 ## 8. deadline 与幂等
 
 - **一元调用必须带 deadline**。单消息一元没有可往返的帧：响应丢失时 `Receive` 只会等响应或 ctx，没有 deadline 就永久阻塞。v1 不加看门狗，因为它无法区分「慢」与「丢」；若要把「必须带 deadline」变成硬约束，开 `WithUnaryDeadlineRequired()`（ADR-035）：缺失 deadline 的调用在客户端入口被拒，返回 `InvalidArgument`，默认关闭。
-- **handler 必须尊重 ctx 并最终返回**。库无法终止 goroutine，强删路由会让后续 `Send` 串到复用同一 streamID 的新调用，并让 goroutine 数失去上界；不返回的 handler 会一直占 1 个并发名额，直到进程退出。
+- **handler 必须尊重 ctx 并最终返回**。库无法终止 goroutine，强删路由会让后续 `Send` 串到复用同一 streamID 的新调用，并让 goroutine 数失去上界；不返回的 handler 会一直占 1 个并发名额，直到进程退出。`WithMaxCallDuration` / `WithStreamIdleTimeout`（默认关闭）能让**遵守 ctx** 的 handler 在超时后从 `Receive`/`Send` 返回并释放名额，但对完全忽略 ctx 的 handler 仍无解。
 - 流式调用有 keepalive 兜底（默认 30s/90s），但业务仍应设置整体 deadline，避免慢消费者无限占用并发槽。
 - 传输层不自动重试，也不提供「可安全重试」标志。是否重试由调用方或拦截器按 `connect.Code` 与 `Spec.IdempotencyLevel` 决定。
 - 有副作用的调用必须携带业务幂等键。`StreamID` 只用于日志关联，跨重试不稳定。

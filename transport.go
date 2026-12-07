@@ -143,7 +143,7 @@ func NewTransport(conn *nats.Conn, options ...Option) (*Transport, error) {
 	transport := &Transport{
 		conn:       conn,
 		opts:       opts,
-		keepalive:  newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout),
+		keepalive:  newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout, 0),
 		sem:        newCallLimiter(opts.maxConcurrent),
 		poolPrefix: opts.inboxPrefix + "." + nuid.Next() + ".",
 		poolFrames: make(chan *nats.Msg, poolQueueCapacity(opts)),

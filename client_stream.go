@@ -1282,17 +1282,34 @@ func (s *clientStream) outcome() *connect.Error {
 	}
 }
 
-// keepaliveActivity reports when this side last published and last received a
-// frame.
-func (s *clientStream) keepaliveActivity() (sent, seen time.Time) {
+// keepaliveActivity reports how long ago this side last published and last
+// received a frame.
+func (s *clientStream) keepaliveActivity() (sent, seen time.Duration) {
 	return s.clock.load()
 }
+
+// keepaliveIdle is disabled on the client: WithStreamIdleTimeout is a server
+// bound, and a Transport never schedules an idle check.
+func (s *clientStream) keepaliveIdle() (time.Duration, bool) {
+	return 0, false
+}
+
+// keepaliveIdleExpired is never called for a client stream, which registers on
+// a loop created without an idle bound. It exists to satisfy keepalivePeer.
+func (s *clientStream) keepaliveIdleExpired() {}
 
 // sendKeepalivePing publishes one ping frame. Until ready, open is the only
 // frame the client may publish (protocol.md §4.1 rule 6), so the send clock
 // advances without a frame and pinging starts once the handshake completes.
+//
+// A try-lock keeps a stream that is busy sending from holding up the shared
+// loop: the sender itself refreshes the clock, so skipping this ping loses
+// nothing.
 func (s *clientStream) sendKeepalivePing() error {
-	s.mu.Lock()
+	if !s.mu.TryLock() {
+		s.clock.markSent()
+		return nil
+	}
 	defer s.mu.Unlock()
 	if s.terminal || !s.opened || !s.ready {
 		s.clock.markSent()

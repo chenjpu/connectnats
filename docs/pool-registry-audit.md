@@ -153,6 +153,7 @@
 - **E2 校验**：把 `timeout > interval` 收紧为 `timeout ≥ 2×interval`（默认 3× 不变）；用例：30/31 被拒、30/60 通过。已实现（`connectnats.go` 的 `validate`；`TestKeepaliveValidatesOptions`）。
 - **E3 用例**：短配置（50/250 ms）下断言「空闲 20 个 interval 不被杀」与「单侧关闭后对端按 timeout 判死」，把误伤面钉成事实而不是口头结论。已实现（`TestKeepaliveIdleStreamSurvivesManyIntervals`、`TestKeepaliveOneSidedDisableKillsTheEnabledSide`；证据 C10）。
 - **E4 不改**：不引入「发布错误即宽限」逻辑；错误路径已由连接状态覆盖。
+- **E5 新增上界（默认关闭）**：`WithMaxCallDuration` 限制调用总时长，`WithStreamIdleTimeout` 回收「只保活、不推进」的流（任务 B-2）。keepalive 本身仍然只测帧静默，不测业务进展；两者可以同时开启。
 
 ### 4.7 三类永久占用有没有解决方案
 
@@ -160,7 +161,7 @@
 
 | # | 泄漏 | 库内能否解决 | 方案与状态 |
 |---|---|---|---|
-| 1 | handler 不返回 | **否** | 只能限定上界 + 观测 + 部署契约；无根治方案（`Shutdown` 超时记录残留，证据 C9） |
+| 1 | handler 不返回 | **否** | 只能限定上界 + 观测 + 部署契约；无根治方案（`Shutdown` 超时记录残留，证据 C9）。B-2 的 `WithMaxCallDuration` / `WithStreamIdleTimeout` 只让遵守 ctx 的 handler 及时返回，不改变这一结论 |
 | 2 | 指标回调 panic（`attach` 之后、`arm` 之前） | **是** | 已完成：`attach` 成功后 defer 兜底，清理后原样 re-panic（任务 I，批次 2，证据 C12） |
 | 3 | 一元客户端无 keepalive | **是（需选型）** | opt-in deadline 校验（推荐）或改协议；任务 J/K，B 方案留到 v2 |
 

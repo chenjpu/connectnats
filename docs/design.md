@@ -715,6 +715,8 @@ handler 返回 → 发 `end` → 从实例池移除该调用的路由。客户�
 - 任一侧死亡（进程崩溃、网络断开且未重连）时，另一侧最多 90s 内释放 handler/流；
 - `WithKeepalive(0, 0)` 关闭；
 - 构造时校验 `timeout ≥ 2×interval`（ADR-034）：`WithKeepalive(30s, 31s)` 直接返回错误；默认 30/90 有 3× 余量。数字合法不等于余量合理，库只能拒绝明显不够的配置；
+- 两个**默认关闭**的服务端上界，用来约束「对端活着但调用不结束」：`WithMaxCallDuration(d)` 把 handler ctx 收紧到 `min(客户端声明, d)`，到期走既有 `deadline_exceeded` 终帧；`WithStreamIdleTimeout(d)` 在 d 内没有任何进展时结束流并回 `deadline_exceeded`（消息为 `stream made no progress`）。进展指**任一方向的数据帧或 credit**：客户端发数据、客户端消费响应返回 credit、服务端发响应都算，`ping` 不算。因此无限窗口（`WithWindow(0)`）下持续发数据的服务端流不会被误杀，而只发 `ping` 的流会被回收。两者只对 `Mount` 生效，`Transport` 忽略；一元不受影响；
+- 活动时间以**相对进程起点的 `time.Duration`**记录（`time.Since` 带单调读数），不用挂钟：系统时钟跳变不会把健康流判死，也不会把到期推迟几个小时；keepalive 堆条目在注销时释放对流的引用，`sendKeepalivePing` 用 `TryLock`，发送中的流不会拖慢其他流的保活；
 - 以上只适用于**帧式流**。一元没有保活；客户端默认要求调用方自己带 deadline。需要硬约束时开 `WithUnaryDeadlineRequired()`（ADR-035，默认关闭）：`newUnaryCall` 在解析 subject 与占用名额之前检查 `ctx.Deadline()`，缺失返回 `InvalidArgument`；
 - 用**一个共享的 keepalive 循环 + 最小堆**管理所有流的 deadline，不要每流起一个 ticker goroutine；循环随第一条流注册启动、随最后一条流注销退出；
 - 客户端 deadline 由 `Connect-Timeout-Ms` 传给服务端；服务端用 `context.WithTimeout` 派生 handler ctx；客户端侧仍以自己的 ctx 为准；
@@ -1077,6 +1079,8 @@ func WithStreamMaxBytes(int) Option
 func WithWindow(int) Option
 func WithReadBuffer(int) Option
 func WithKeepalive(interval, timeout time.Duration) Option
+func WithMaxCallDuration(time.Duration) Option
+func WithStreamIdleTimeout(time.Duration) Option
 func WithMaxConcurrentCalls(int) Option
 func WithUnaryDeadlineRequired() Option
 func WithSendStallTimeout(time.Duration) Option

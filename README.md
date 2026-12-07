@@ -87,6 +87,8 @@ WithReadBuffer(1024)         // 仅当 WithWindow(0) 时生效
 WithMaxConcurrentCalls(1024) // 服务端与客户端通用；0 = 不限
 WithSendStallTimeout(0)      // 0 = 关闭
 WithKeepalive(30*time.Second, 90*time.Second)
+WithMaxCallDuration(0)       // 0 = 关闭；服务端取 min(客户端 deadline, 该值)
+WithStreamIdleTimeout(0)     // 0 = 关闭；服务端在无数据/credit 进展时终止
 WithUnaryDeadlineRequired()  // 默认关闭；开启后无 deadline 的一元调用被拒
 
 // 可观测性与服务发现
@@ -110,7 +112,7 @@ WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，
 | 硬限制 | 违反后的表现 | 为什么库内解决不了 |
 |---|---|---|
 | **一元调用必须带 deadline** | 响应丢失时 `Receive` 永久阻塞（`TestUnaryWithoutDeadlineBlocks`）；服务端 handler 也一直占用名额 | 一元没有可往返的帧，无法区分「慢」与「丢」；库不代加看门狗。**有解决方案**：开 `WithUnaryDeadlineRequired()`（默认关闭），缺失 deadline 的调用直接 `InvalidArgument` |
-| **handler 必须尊重 ctx 并最终返回** | 每个不返回的 handler 永久占用 1 个并发名额 + 1 条路由；累计到 `WithMaxConcurrentCalls`（默认 1024）后该服务拒绝所有新调用 | Go 无法终止 goroutine；强删路由会让后续 `Send` 串到复用同一 ID 的新调用，并让 goroutine 数失去上界（见 [`docs/pool-registry-audit.md`](docs/pool-registry-audit.md) §4.7） |
+| **handler 必须尊重 ctx 并最终返回** | 每个不返回的 handler 永久占用 1 个并发名额 + 1 条路由；累计到 `WithMaxConcurrentCalls`（默认 1024）后该服务拒绝所有新调用 | Go 无法终止 goroutine；强删路由会让后续 `Send` 串到复用同一 ID 的新调用，并让 goroutine 数失去上界（见 [`docs/pool-registry-audit.md`](docs/pool-registry-audit.md) §4.7）。**部分有解决方案**：`WithMaxCallDuration` / `WithStreamIdleTimeout`（均默认关闭）能给遵守 ctx 的 handler 加上界并释放名额；真正忽略 ctx 的 handler 仍无法回收 |
 | **keepalive 必须双侧对称开启** | 一侧 `WithKeepalive(0, 0)` 且调用静默时，另一侧会在 timeout 后把一条健康流判死；进程/VM 挂起超过 timeout 同理 | 协议没有保活能力位，运行期无法知道对端是否开启，只能靠部署约定 |
 | **keepalive 的 `timeout` 不要贴近 `interval`** | 构造时校验 `timeout ≥ 2×interval`；`WithKeepalive(30s, 31s)` 直接返回错误，默认 30/90 有 3× 余量 | 数字合法不等于余量合理；库无法知道部署侧的调度抖动有多大，只能拒绝明显不够的配置 |
 | **procedure 名不得直接来自不可信输入** | `Transport.subjects` 按名字缓存，上限 4096：超限后不再缓存、退化为每次拼接，已有条目继续命中 | 缓存键由本地调用方提供，库无法区分「业务方法名」与「外部路径」 |
@@ -118,7 +120,7 @@ WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，
 | **`Shutdown(ctx)` 到期会带着残留条目返回** | 返回 ctx 错误；不返回的 handler 仍占名额，到期记录残留条目数，进程退出前不会自动清理 | 与 handler 契约同源：库不能杀 goroutine，只能观测 |
 | **指标回调不得 panic** | 服务端：NATS 回调 goroutine 没有 recover，panic 终止进程。客户端：构造期 panic 先释放路由与名额、补 `StreamEnded`，再原样抛出，`Close()` 不会阻塞 | 用户 hook 的错误不被库吞掉；服务端 fail-fast，客户端清理后 re-panic |
 
-90 s 是**帧静默**的上界，不是调用总时长：只要两侧保活开启，业务长时间不发数据也不会被误杀（[`docs/pool-registry-audit.md`](docs/pool-registry-audit.md) §4.6）。计时只看是否收到任意帧（含 `ping`），与业务数据无关；`ping` 不占 credit。一元没有保活，所以第 1 条没有等价兜底。
+90 s 是**帧静默**的上界，不是调用总时长：只要两侧保活开启，业务长时间不发数据也不会被误杀（[`docs/pool-registry-audit.md`](docs/pool-registry-audit.md) §4.6）。计时只看是否收到任意帧（含 `ping`），与业务数据无关；`ping` 不占 credit。一元没有保活，所以第 1 条没有等价兜底。要限制**调用总时长**或「对端活着但一直不推进」的流，分别开 `WithMaxCallDuration(d)` 与 `WithStreamIdleTimeout(d)`（默认关闭，仅服务端生效）。idle 的进展指任一方向的数据帧或 credit（`ping` 不算，但服务端自己的响应也算），时间应明显大于正常帧间隔，否则繁忙但暂停超过 d 的流会被误杀。
 
 上表中「一元 deadline、handler 契约、keepalive 对称、procedure 来源、指标回调」五条，在 [`docs/production-deployment.md`](docs/production-deployment.md) §1.1 逐条给出了上线前的验收动作；其余三条（keepalive 余量、并发共用、`Shutdown` 残留）的验收见同文 §7、§8。
 
