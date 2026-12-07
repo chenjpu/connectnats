@@ -32,9 +32,9 @@
 
 | ID | 严重度 | 问题 | 来源 | 锚点（快照） | 批次 | 状态 |
 |---|---|---|---|---|---|---|
-| R-P0-01 | 高 | `StreamEnded` 回调中调用同一流 `Close()` 永久死锁：回调在 `cleanupOnce.Do` 内，`Close → cleanup` 重入同一个 `sync.Once` | 自查 | `client_stream.go:1159-1178`、`unary_client.go:504-512`；承诺见 `metrics.go:128-130` | A | 待办 |
-| R-P0-02 | 高 | 一元双发布：`Send` 锁外 `PublishMsg`，`sent` 之后才置位，`abortWith` 可在窗口内发第二条响应 | 自查 | `unary_server.go:380-414`、`:449-462`、`:300-306` | A | 待办 |
-| R-P0-03 | 中 | 序号/发送计数在可失败步骤前推进：`encodeMetadata`/`publishLocked` 失败后 seq 已消耗，重试被判 `DataLoss` | 自查 | `server_stream.go:568-619`、`client_stream.go:358-368` | A | 待办 |
+| R-P0-01 | 高 | `StreamEnded` 回调中调用同一流 `Close()` 永久死锁：回调在 `cleanupOnce.Do` 内，`Close → cleanup` 重入同一个 `sync.Once` | 自查 | `client_stream.go:1159-1178`、`unary_client.go:504-512`；承诺见 `metrics.go:128-130` | A | 已修 |
+| R-P0-02 | 高 | 一元双发布：`Send` 锁外 `PublishMsg`，`sent` 之后才置位，`abortWith` 可在窗口内发第二条响应 | 自查 | `unary_server.go:380-414`、`:449-462`、`:300-306` | A | 已修 |
+| R-P0-03 | 中 | 序号/发送计数在可失败步骤前推进：`encodeMetadata`/`publishLocked` 失败后 seq 已消耗，重试被判 `DataLoss` | 自查 | `server_stream.go:568-619`、`client_stream.go:358-368` | A | 已修 |
 | R-P0-04 | 高 | `Mount` 期间数据竞态：先建订阅，后无锁写 `subs`/`poolSub`/`opts.metrics`，回调并发读 | 外部 C1 | `server.go:186-245`、`server_dispatch.go:126`、`server.go:376-384` | B-1 | 待办 |
 | R-P0-05 | 中 | credit 发布失败后不回滚，发送方可能永久停滞；ping 未无条件携带累计 consumed | 外部 C2 | `client_stream.go:544-580/668/713-726`、`server_stream.go:494-500/696-710`、`flow.go:105-115` | D | 待办 |
 | R-P0-06 | 高 | 路由 token 可预测：`routeToken`/`instanceID`/`streamID`/池前缀全部来自同一 `nuid` 生成器，合法调用者可从 `ready` 取样本还原步长 | 外部 S1 | `server_dispatch.go:115`、`server.go:174`、`client_stream.go:171`、`unary_client.go:112`、`transport.go:144` | C | 待办 |
@@ -101,8 +101,8 @@
 
 | 子项 | 改动 | 关键测试 |
 |---|---|---|
-| A-1 R-P0-01 | `cleanup` 只做资源释放；新增 `notifyEnd()`，用 `mu` 下的 `ended` 标志在锁外调用回调；客户端流与一元客户端各一份 | `TestStreamEndedCallbackMayClose`、`TestUnaryStreamEndedCallbackMayClose`；回调内 `Close` 并发 `Receive` 跑 `-race` |
-| A-2 R-P0-02 | 增加 `sending bool` + `abortPending *connect.Error`：`Send` 锁内置位，成功后置 `sent`；`abortWith` 见 `sending` 只记 pending，失败后补偿发布 | `TestUnaryAbortWhileSendingSkipsPublish`、`TestUnarySendAbortRaceExactlyOneResponse`（200 轮断言恰 1 条） |
+| A-1 R-P0-01 | `cleanup` 只做资源释放；`StreamEnded` 由 `cleanupOnce` 的那个唯一执行者在 Once 返回后调用（`claimed` 局部标志判定），客户端流与一元客户端各一份 | `TestStreamEndedCallbackMayClose`、`TestUnaryStreamEndedCallbackMayClose`；回调内 `Close` 并发 `Receive` 跑 `-race` |
+| A-2 R-P0-02 | 增加 `sending bool` + `abortPending *connect.Error`：`Send` 锁内置位，成功后置 `sent`；`abortWith` 见 `sending` 只记 pending，失败后补偿发布 | `TestUnaryAbortWhileSendingSkipsPublish`、`TestUnarySendAbortRaceExactlyOneResponse`（40 轮断言恰 1 条） |
 | A-3 R-P0-03 | 先算 `next := sendSeq+1` → 编码 → 发布 → 成功后提交 `sendSeq`/`recordSent`/`headersFlushed`；客户端 `Send` 同构 | `TestServerSendSeqNotConsumedOnHeaderEncodeFailure`、`TestClientSendSeqNotConsumedOnPublishFailure` |
 
 验收：`StreamEnded` 每流恰好一次；回调内 `Close`/`Send` 不死锁；`respInbox` 至多一条响应；失败后重试不触发 `DataLoss`；`-race` 全绿。

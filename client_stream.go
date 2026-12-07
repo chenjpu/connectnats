@@ -356,15 +356,19 @@ func (s *clientStream) sendLocked(payload []byte, stats connect.MessageStats) er
 		}
 	}
 	frame := newFrame(frameMsg)
-	s.sendSeq++
-	setHeaderInt(frame.header, headerSeq, s.sendSeq)
-	s.send.recordSent()
+	next := s.sendSeq + 1
+	setHeaderInt(frame.header, headerSeq, next)
 	if stats.CompressedSize > 0 {
 		setHeaderBool(frame.header, headerCompressed, true)
 	}
 	if err := s.publishLocked(frame, payload); err != nil {
 		return err
 	}
+	// Commit the sequence only after the frame reached the wire. A failed
+	// publish must leave sendSeq untouched so the retry carries the number the
+	// peer still expects instead of opening an unrecoverable gap.
+	s.sendSeq = next
+	s.send.recordSent()
 	s.recordSendLocked(stats)
 	return nil
 }
@@ -1164,17 +1168,24 @@ func (s *clientStream) cleanup() {
 		return
 	}
 	s.mu.Unlock()
+	claimed := false
 	s.cleanupOnce.Do(func() {
+		claimed = true
 		s.cancel()
 		s.stopReader()
 		if s.releaseSlot != nil {
 			s.releaseSlot()
 		}
-		outcome := s.outcome()
-		info := s.metricsEndInfo()
-		info.ReconnectFailure = reconnectFailure(s.conn, outcome)
-		s.opts.streamEnded(info, outcome)
 	})
+	if !claimed {
+		return
+	}
+	// StreamEnded runs after cleanupOnce completed, not inside it: the callback
+	// may call Close, which re-enters cleanup, and sync.Once is not reentrant.
+	outcome := s.outcome()
+	info := s.metricsEndInfo()
+	info.ReconnectFailure = reconnectFailure(s.conn, outcome)
+	s.opts.streamEnded(info, outcome)
 }
 
 // arm enables cleanup and runs a release that was requested while the stream

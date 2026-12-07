@@ -504,9 +504,16 @@ func (c *unaryCall) publishCancel() {
 // cleanup releases the call exactly once: the context, the response-inbox
 // route, and the transport's concurrency slot.
 func (c *unaryCall) cleanup() {
+	claimed := false
 	c.cleanupOnce.Do(func() {
+		claimed = true
 		c.cancel()
 		c.releaseSlot()
-		c.opts.streamEnded(c.metricsEndInfo(), c.outcome())
 	})
+	if !claimed {
+		return
+	}
+	// StreamEnded runs after cleanupOnce completed: the callback may call Close,
+	// which re-enters cleanup, and sync.Once is not reentrant.
+	c.opts.streamEnded(c.metricsEndInfo(), c.outcome())
 }

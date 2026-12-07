@@ -599,20 +599,27 @@ func (s *serverStream) sendLocked(payload []byte, stats connect.MessageStats) er
 	}
 	s.stall.resetLocked()
 	frame := newFrame(frameMsg)
-	s.sendSeq++
-	setHeaderInt(frame.header, headerSeq, s.sendSeq)
-	s.send.recordSent()
+	next := s.sendSeq + 1
+	setHeaderInt(frame.header, headerSeq, next)
+	flushHeaders := false
 	if !s.headersFlushed {
 		if err := encodeMetadata(s.info.ResponseHeader(), headerResponsePrefix, frame.header); err != nil {
 			return errorf(connect.CodeInternal, "%v", err)
 		}
-		s.headersFlushed = true
+		flushHeaders = true
 	}
 	if stats.CompressedSize > 0 {
 		setHeaderBool(frame.header, headerCompressed, true)
 	}
 	if err := s.publishLocked(s.respInbox, frame, payload); err != nil {
 		return err
+	}
+	// Commit the sequence and the header flush only after the frame reached the
+	// wire, so a failed publish leaves both for the retry.
+	s.sendSeq = next
+	s.send.recordSent()
+	if flushHeaders {
+		s.headersFlushed = true
 	}
 	s.info.SendStats = stats
 	return nil

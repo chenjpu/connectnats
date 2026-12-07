@@ -104,10 +104,14 @@ type serverUnaryCall struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu           sync.Mutex
-	request      *streamMessage
-	received     bool
-	sent         bool
+	mu       sync.Mutex
+	request  *streamMessage
+	received bool
+	sent     bool
+	// sending marks the single response publish as in flight. A concurrent
+	// abortWith records abortPending instead of publishing a second status.
+	sending      bool
+	abortPending *connect.Error
 	aborted      bool
 	peerCanceled bool
 	// finishing is set by finish before it writes the handler's status, so a
@@ -378,6 +382,9 @@ func (c *serverUnaryCall) Send(msg any) error {
 		c.mu.Unlock()
 		return err
 	}
+	// Claim the single publish before encoding. abortWith checks this flag
+	// under the same lock and defers its status instead of racing this write.
+	c.sending = true
 	c.mu.Unlock()
 
 	payload, stats, err := encodeMessage(
@@ -389,7 +396,7 @@ func (c *serverUnaryCall) Send(msg any) error {
 		msg,
 	)
 	if err != nil {
-		return err
+		return c.finishSend(err)
 	}
 	header := map[string][]string{}
 	setHeader(header, headerContentEncoding, c.responseCoding)
@@ -397,20 +404,47 @@ func (c *serverUnaryCall) Send(msg any) error {
 		setHeaderBool(header, headerCompressed, true)
 	}
 	if err := c.writeTrailers(header); err != nil {
-		return err
+		return c.finishSend(err)
 	}
 	if err := c.conn.PublishMsg(&nats.Msg{
 		Subject: c.respInbox,
 		Header:  nats.Header(header),
 		Data:    payload,
 	}); err != nil {
-		return mapPublishError(err)
+		return c.finishSend(mapPublishError(err))
 	}
 	c.mu.Lock()
+	c.sending = false
 	c.sent = true
+	// The response just published is the whole answer; a status an abort
+	// recorded while it was in flight must not follow it.
+	c.abortPending = nil
 	c.info.SendStats = stats
 	c.mu.Unlock()
 	return nil
+}
+
+// finishSend closes the publish window after a Send that did not reach the wire.
+// A concurrent abortWith records its status in abortPending instead of writing
+// it, so this path claims the termination and publishes that status: otherwise
+// the client would receive no response at all. A status the peer already
+// canceled needs no reply.
+func (c *serverUnaryCall) finishSend(cause error) error {
+	c.mu.Lock()
+	c.sending = false
+	pending := c.abortPending
+	c.abortPending = nil
+	write := pending != nil && !c.sent && !c.aborted && !c.peerCanceled
+	if write {
+		c.aborted = true
+		c.err = pending
+		c.publishedErr = pending
+	}
+	c.mu.Unlock()
+	if write {
+		_ = c.writeStatus(pending)
+	}
+	return cause
 }
 
 // writeTrailers adds response metadata and trailers to header. Trailer keys
@@ -449,6 +483,17 @@ func (c *serverUnaryCall) cancelFromPeer() {
 func (c *serverUnaryCall) abortWith(err *connect.Error) {
 	c.mu.Lock()
 	if c.sent || c.aborted || c.peerCanceled || c.finishing {
+		c.mu.Unlock()
+		return
+	}
+	if c.sending {
+		// Send owns the single publish until it returns. Record the status for
+		// the failing path and cancel the handler; a successful publish drops
+		// the record because its own response is the answer.
+		if c.abortPending == nil {
+			c.abortPending = err
+		}
+		c.cancel()
 		c.mu.Unlock()
 		return
 	}
