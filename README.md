@@ -120,7 +120,7 @@ WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，
 | **`Shutdown(ctx)` 到期会带着残留条目返回** | 返回 ctx 错误；不返回的 handler 仍占名额，到期记录残留条目数，进程退出前不会自动清理 | 与 handler 契约同源：库不能杀 goroutine，只能观测 |
 | **指标回调不得 panic** | 服务端：NATS 回调 goroutine 没有 recover，panic 终止进程。客户端：构造期 panic 先释放路由与名额、补 `StreamEnded`，再原样抛出，`Close()` 不会阻塞 | 用户 hook 的错误不被库吞掉；服务端 fail-fast，客户端清理后 re-panic |
 
-90 s 是**帧静默**的上界，不是调用总时长：只要两侧保活开启，业务长时间不发数据也不会被误杀（[`docs/pool-registry-audit.md`](docs/pool-registry-audit.md) §4.6）。计时只看是否收到任意帧（含 `ping`），与业务数据无关；`ping` 不占 credit。一元没有保活，所以第 1 条没有等价兜底。要限制**调用总时长**或「对端活着但一直不推进」的流，分别开 `WithMaxCallDuration(d)` 与 `WithStreamIdleTimeout(d)`（默认关闭，仅服务端生效）。idle 的进展指任一方向的数据帧或 credit（`ping` 不算，但服务端自己的响应也算），时间应明显大于正常帧间隔，否则繁忙但暂停超过 d 的流会被误杀。
+90 s 是**帧静默**的上界，不是调用总时长：只要两侧保活开启，业务长时间不发数据也不会被误杀（[`docs/pool-registry-audit.md`](docs/pool-registry-audit.md) §4.6）。计时只看是否收到任意帧（含 `ping`），与业务数据无关；`ping` 不占 credit。一元没有保活，所以第 1 条没有等价兜底。要限制**调用总时长**或「对端活着但一直不推进」的流，分别开 `WithMaxCallDuration(d)` 与 `WithStreamIdleTimeout(d)`（默认关闭，仅服务端生效）。idle 的进展指任一方向的数据帧或 credit（`ping` 不算，但服务端自己的响应也算），时间应明显大于正常帧间隔，否则繁忙但暂停超过 d 的流会被误杀。**盲区**：无限窗口（`WithWindow(0)`）没有 credit 可观察，若客户端既不消费也不回任何帧，idle 只看到服务端自己的发送，不会终止该流——这种部署要靠 `WithStreamMaxBytes` 的丢弃计数或保留有限窗口来发现不消费的对端。
 
 上表中「一元 deadline、handler 契约、keepalive 对称、procedure 来源、指标回调」五条，在 [`docs/production-deployment.md`](docs/production-deployment.md) §1.1 逐条给出了上线前的验收动作；其余三条（keepalive 余量、并发共用、`Shutdown` 残留）的验收见同文 §7、§8。
 

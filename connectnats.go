@@ -433,6 +433,8 @@ func WithMaxCallDuration(duration time.Duration) Option {
 // Off by default (zero). Pick a value comfortably above the normal gap between
 // frames of the busiest stream type, and note that it applies only on the
 // server: the client side ignores this option, and unary calls are unaffected.
+// With an unlimited window (WithWindow(0)) there is no credit to observe, so a
+// client that neither consumes nor sends anything is invisible to this bound.
 func WithStreamIdleTimeout(idle time.Duration) Option {
 	return optionFunc(func(settings *options) { settings.streamIdleTimeout = idle })
 }
