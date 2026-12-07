@@ -1,0 +1,261 @@
+# connectnats 代码评审问题台账与修复计划（V2-P18）
+
+| 项目 | 内容 |
+|---|---|
+| 版本 | v1.0（2026-12-06 裁决） |
+| 基线 | `connectnats-go` 提交 `f7d3940`（代码同 `bd76de7`，工作树干净） |
+| 输入 | `docs/code-review-external.md`（外部三轮静态评审）、`docs/code-review-self-implementation.md`（白盒自查）、`docs/code-review-self-crosscheck.md`（逐条核验） |
+| 关系 | 本文是问题台账 + 修复计划；三份评审原文保留为证据，不改写 |
+| 目标 | 1.0.0 前清掉全部 P0 与 1.0 范围内的 P1；其余进入显式待办 |
+| 约定 | 行号为 2026-12-06 快照，会随修复漂移；定位以符号名为主，行号为辅 |
+
+状态取值：`待办` / `进行中` / `已修` / `已裁决不修` / `1.0 后`。
+
+---
+
+## 1. 合并结论
+
+三份评审的 P0 互不相交：外部评审命中并发时序、威胁模型、锁粒度、时钟单调性；白盒自查命中回调重入、失败路径计数、一元双发布。合并后 P0 共 6 项，P1 共 12 项，P2 共 21 项，另有 4 条被证伪或明确不采纳的结论。
+
+两处外部事实错误已由上游源码纠正，不再进入修复范围：
+
+| 结论 | 核验 | 处置 |
+|---|---|---|
+| 「ping 不携带 credit」 | `sendKeepalivePing` 走 `publishLocked`，后者在 `outstandingCredit()` 为真时搭载 `Connect-Consumed`（`client_stream.go:668/1269`、`server_stream.go:710/915`） | 证伪；真问题是「credit 发布失败后不回滚」，并入 R-P0-05 |
+| 「connectgzip 没有池化压缩器」 | `connectrpc.com/connect/v2@v2.0.0/connectgzip/connectgzip.go:53-54` 有 `writers`/`readers` 两个 `sync.Pool` | 证伪；P8 压缩项降级为「待实测」 |
+
+---
+
+## 2. 问题台账
+
+### 2.1 P0（1.0.0 前必须修）
+
+| ID | 严重度 | 问题 | 来源 | 锚点（快照） | 批次 | 状态 |
+|---|---|---|---|---|---|---|
+| R-P0-01 | 高 | `StreamEnded` 回调中调用同一流 `Close()` 永久死锁：回调在 `cleanupOnce.Do` 内，`Close → cleanup` 重入同一个 `sync.Once` | 自查 | `client_stream.go:1159-1178`、`unary_client.go:504-512`；承诺见 `metrics.go:128-130` | A | 待办 |
+| R-P0-02 | 高 | 一元双发布：`Send` 锁外 `PublishMsg`，`sent` 之后才置位，`abortWith` 可在窗口内发第二条响应 | 自查 | `unary_server.go:380-414`、`:449-462`、`:300-306` | A | 待办 |
+| R-P0-03 | 中 | 序号/发送计数在可失败步骤前推进：`encodeMetadata`/`publishLocked` 失败后 seq 已消耗，重试被判 `DataLoss` | 自查 | `server_stream.go:568-619`、`client_stream.go:358-368` | A | 待办 |
+| R-P0-04 | 高 | `Mount` 期间数据竞态：先建订阅，后无锁写 `subs`/`poolSub`/`opts.metrics`，回调并发读 | 外部 C1 | `server.go:186-245`、`server_dispatch.go:126`、`server.go:376-384` | B-1 | 待办 |
+| R-P0-05 | 中 | credit 发布失败后不回滚，发送方可能永久停滞；ping 未无条件携带累计 consumed | 外部 C2 | `client_stream.go:544-580/668/713-726`、`server_stream.go:494-500/696-710`、`flow.go:105-115` | D | 待办 |
+| R-P0-06 | 高 | 路由 token 可预测：`routeToken`/`instanceID`/`streamID`/池前缀全部来自同一 `nuid` 生成器，合法调用者可从 `ready` 取样本还原步长 | 外部 S1 | `server_dispatch.go:115`、`server.go:174`、`client_stream.go:171`、`unary_client.go:112`、`transport.go:144` | C | 待办 |
+
+### 2.2 P1（1.0 范围内修，或先文档写死）
+
+| ID | 严重度 | 问题 | 来源 | 锚点（快照） | 批次 | 状态 |
+|---|---|---|---|---|---|---|
+| R-P1-01 | 高 | opening 阶段取消后并发名额被占用最长 5s：`releaseSlot` 绑在 `cleanup` 上 | 外部 C4 | `client_stream.go:1113-1127`、`:1159-1178` | B-1 | 待办 |
+| R-P1-02 | 高 | 无「最长调用时长」与「空闲数据超时」：只发 ping 的流可无限占用名额 | 外部 S2 | `server_stream.go` 超时装配处、`WithMaxConcurrentCalls` 默认 1024 | B-2 | 待办 |
+| R-P1-03 | 高 | keepalive 三问题：堆条目保留 `peer`、挂钟非单调、ping/过期在单 goroutine 内联 | 外部 C5 | `keepalive.go:41/51/181/267/273` | B-2 | 待办 |
+| R-P1-04 | 高 | 网络 I/O 在流状态锁内：背压时 `readLoop` 被 `mergeConsumed` 卡住，尾延迟拉长 | 外部 C6 | `client_stream.go:677-698`、`server_stream.go:720-741` | G | 1.0 后 |
+| R-P1-05 | 高 | 客户端对 `ready.reqInbox` 校验过松：只查形状，不查自己的 inbox 前缀 | 外部 S4 | `wire.go:416`、`subject.go:171`、`production-deployment.md §4` | E | 待办 |
+| R-P1-06 | 高 | micro 回复未校验 subject，且 `id` 与路由 token 同源 | 外部 S5 | `micro_server.go:60-108`、`server.go:174` | C + E | 待办 |
+| R-P1-07 | 中 | NATS 回调入口无 `recover`；fuzz 只覆盖 `parseFrame`/`decodeEndStream` | 外部 S7 | `server_dispatch.go`、`micro_server.go:60`、`unary_server.go:521` | E | 待办 |
+| R-P1-08 | 中 | 输入上界缺失：`Connect-Timeout-Ms` 乘法溢出、`Connect-Window` 32 位截断 | 外部 S6 | `wire.go:365`、`unary_server.go:169` | E | 待办 |
+| R-P1-09 | 中 | 一元服务端请求体滞留：`Receive` 解码后未置空 `c.request` | 外部 P10 | `unary_server.go:340` | E | 待办 |
+| R-P1-10 | 高 | `Shutdown` 是立即中止而非排空，命名与 README 暗示不一致 | 外部 C3 | `server.go:386-397`；`README` 示例 | F | 待办 |
+| R-P1-11 | 中低 | `subjectCount` 上限存在并发竞态，注释「never exceeds」不准确 | 自查 | `transport.go:355-376`、`:88-91` | B-1 | 待办 |
+| R-P1-12 | 中低 | 一元成功路径未走 `validateInbox`，与错误路径不对称 | 自查 | `unary_server.go:521-524`、`:663-681` | E | 待办 |
+
+### 2.3 P2（文档、供应链、性能与结构；1.0 前只做零风险部分）
+
+| ID | 问题 | 来源 | 处置 | 状态 |
+|---|---|---|---|---|
+| R-P2-01 | `Transport.Close` 可能无限等待；`poolRejection` 同类型旧错误会误判；丢包检测只在下一消息到达时；`NewTransport` flush 忽略调用方 ctx；双状态来源与注释矛盾 | 外部 C7 | 文档写明限制 + 测试钉住现状；加超时/`NewTransportContext` 留 1.0 后 | 待办 |
+| R-P2-02 | 流控逻辑两端复制、`clientStream` 状态机分散、长函数 | 外部 C8 | 1.0 后与 C6 一起重构；本轮只登记 | 1.0 后 |
+| R-P2-03 | 每次一元调用多一个 `watchContext` goroutine | 外部 P1 | 1.0 后可换 `context.AfterFunc`，先基准 | 1.0 后 |
+| R-P2-04 | `runPool` 每条消息读 `Dropped()`（订阅锁争用） | 外部 P2 | 先 profile 证明，未证明前不改 | 1.0 后 |
+| R-P2-05 | 单连接吞吐瓶颈更可能是 nats.go 读协程，而非 `runPool` | 外部 P3 | 文档补「一个 Transport = 一条连接 + 一个读协程」+ 饱和基准 | 待办 |
+| R-P2-06 | 每帧 header 分配可再省约 3 次 | 外部 P4 | 微优化，1.0 后 | 1.0 后 |
+| R-P2-07 | 默认内存上界偏大（1024×16×1 MiB ≈ 16 GiB） | 外部 P7 | `Mount` 在默认配置打 WARN；不改默认值 | 待办 |
+| R-P2-08 | 编码/解压缓冲未池化；压缩项已被证伪 | 外部 P8 | 只做 `encodeMessage` 预估容量 + 解压初值；压缩先实测 | 待办 |
+| R-P2-09 | 没有调用方身份，`Connect-Req-*` 身份 header 不可信 | 外部 S3 | README/`design.md` 单列一节；不改代码 | 待办 |
+| R-P2-10 | Actions 用 tag 固定，`nats:2` 浮动 | 外部 E1 | 固定 SHA + Dependabot；需联网，单独提交 | 待办 |
+| R-P2-11 | 缺 `SECURITY.md`、`dependabot.yml`、`CODEOWNERS` | 外部 E2 | 补前两项；`CODEOWNERS` 单人项目可免 | 待办 |
+| R-P2-12 | 根模块带测试/示例依赖（`nats-server`、`otel*`） | 外部 E4 | 1.0 后拆模块；先记 ADR | 1.0 后 |
+| R-P2-13 | 提交信息与注释用内部编号，脱离计划文档不可读 | 外部 E6 | 提交信息自描述；注释引用改文档锚点 | 待办 |
+| R-P2-14 | 计划类文档与使用者文档混在 `docs/` | 外部 E7 | 本轮加状态头与索引，不做大搬迁 | 待办 |
+| R-P2-15 | 根目录 60+ 测试文件 | 外部 E8 | 1.0 后按主题合并 + 重量级加 build tag | 1.0 后 |
+| R-P2-16 | `Option` 的 0 值语义不一致（不限/关闭） | 外部 E9 | 文档列矩阵；API 收敛留 v2.x | 待办 |
+| R-P2-17 | README 的「已冻结」口径与预览定位冲突 | 外部 E10 | 统一为「协议 v1 冻结、API 预览」，本轮复核 | 待办 |
+| R-P2-18 | `end` 之后、ctx 取消前迟到帧未统一拦截 | 自查 | `handleInbound` 入口加 `endSent`/`terminating` 判定 + 计数 | 待办 |
+| R-P2-19 | 终结帧发布失败被静默吞掉，无日志 | 自查 | 记 WARN + 计数；不改返回语义 | 待办 |
+| R-P2-20 | `WithReadBuffer` 文档称「仅 `WithWindow(0)` 生效」，实际无条件影响池队列容量 | 自查 | 修 README 与 `connectnats.go` 注释 | 待办 |
+| R-P2-21 | 陈旧注释：`M6 adds the timer`、`reader 退订` | 自查 | 直接改注释 | 待办 |
+
+### 2.4 不采纳 / 已证伪
+
+| 编号 | 结论 | 裁决 | 记录 |
+|---|---|---|---|
+| N-01 | 预览版也打 `v0.x` tag（E3） | 维持不打任何 tag；1.0.0 才打 | ADR |
+| N-02 | `go.mod` 降到真实最低版本（E5） | 维持 `go 1.27.4`（GO-2026-6859） | ADR |
+| N-03 | connectgzip 未池化 | 证伪，不改 | 台账 §1 |
+| N-04 | ping 不携带 credit | 证伪；只修「失败不回滚」 | 台账 §1 |
+
+---
+
+## 3. 修复批次
+
+每批 = 一个签名提交（B 拆两次）+ 全套门禁 + 两份证据 + 同步台账状态。
+
+### P18-A 一次性语义与失败路径（P0，1.0）
+
+| 子项 | 改动 | 关键测试 |
+|---|---|---|
+| A-1 R-P0-01 | `cleanup` 只做资源释放；新增 `notifyEnd()`，用 `mu` 下的 `ended` 标志在锁外调用回调；客户端流与一元客户端各一份 | `TestStreamEndedCallbackMayClose`、`TestUnaryStreamEndedCallbackMayClose`；回调内 `Close` 并发 `Receive` 跑 `-race` |
+| A-2 R-P0-02 | 增加 `sending bool` + `abortPending *connect.Error`：`Send` 锁内置位，成功后置 `sent`；`abortWith` 见 `sending` 只记 pending，失败后补偿发布 | `TestUnaryAbortWhileSendingSkipsPublish`、`TestUnarySendAbortRaceExactlyOneResponse`（200 轮断言恰 1 条） |
+| A-3 R-P0-03 | 先算 `next := sendSeq+1` → 编码 → 发布 → 成功后提交 `sendSeq`/`recordSent`/`headersFlushed`；客户端 `Send` 同构 | `TestServerSendSeqNotConsumedOnHeaderEncodeFailure`、`TestClientSendSeqNotConsumedOnPublishFailure` |
+
+验收：`StreamEnded` 每流恰好一次；回调内 `Close`/`Send` 不死锁；`respInbox` 至多一条响应；失败后重试不触发 `DataLoss`；`-race` 全绿。
+
+提交：`fix: make end callbacks and send counters single-shot`
+
+### P18-B-1 竞态与名额（P0/P1，1.0）
+
+| 子项 | 改动 | 关键测试 |
+|---|---|---|
+| B1-1 R-P0-04 | `opts` 在订阅前完全组合；先 `openPool()`，再方法订阅、`_cancel`、`$SRV`；`subs`/`poolSub` 读写全在 `service.mu` 下；错误路径统一 defer 回滚 | `TestMountConcurrentOpenRace`（Mount 中并发 open，`-race`）、`TestSubscriptionCountDuringMount` |
+| B1-2 R-P1-11 | 未命中路径加专用锁或 CAS 循环，保证 `len(subjects)` 与 `subjectCount` 同时 ≤ 4096；改注释 | `TestSubjectCacheConcurrentBound`（10⁴ procedure） |
+| B1-3 R-P1-01 | 名额释放拆 `slotOnce`：终止即还名额，响应路由保留到 opening 宽限期结束 | `maxConcurrent=1` 连续取消 opening 调用不出现 `ResourceExhausted`；名额计数归零 |
+
+提交：`fix: close mount and quota races`
+
+### P18-B-2 配额与保活（P1，1.0）
+
+| 子项 | 改动 | 关键测试 |
+|---|---|---|
+| B2-1 R-P1-02 | 新增 `WithMaxCallDuration(d)`：服务端取 `min(客户端声明, d)`；新增 `WithStreamIdleTimeout(d)`：只有数据/credit 进展刷新，ping 不算；默认关闭，不改现有行为 | 只发 ping 的流在 idle 超时内被回收；超长调用被截断为 `DeadlineExceeded` |
+| B2-2 R-P1-03 | `unregister` 锁内置 `entry.peer = nil`（过期路径先取局部变量，避免 nil-deref）；活动时间改相对起点的 `time.Duration` 单调比较；ping 用 `TryLock`，失败即跳过 | 高频建流后堆条目不再持有流对象；注入时钟跳变不误杀；被阻塞的流不拖慢其他流保活 |
+
+提交：`fix: bound call lifetime and keepalive bookkeeping`
+
+### P18-C 标识随机化（P0 安全，1.0）
+
+| 子项 | 改动 | 关键测试 |
+|---|---|---|
+| C-1 R-P0-06 | 新增 `randomToken()`（`crypto/rand.Text()`，26 字符 base32），替换 `routeToken`/`instanceID`/`streamID`/池前缀；micro `id` 单独生成 | `TestTokensNotPredictableFromSamples`、`TestTokenShape`、`TestTokenNoCollision` |
+| C-2 R-P1-06（id 部分） | micro `id` 与路由 token 不同源 | micro 用例断言 `id` 不出现在路由 subject |
+| C-3 文档 | `protocol.md §13.3`、`production-deployment.md §2.5`、`decisions.md` 威胁结论改为「nuid 前缀共享 + 步长可推」 | 锚点复核；协议 v1 不变 |
+
+提交：`fix: draw routing tokens from crypto/rand`
+
+### P18-D 流控健壮性（P0，1.0）
+
+| 子项 | 改动 | 关键测试 |
+|---|---|---|
+| D-1 R-P0-05 | 锁内只算待发布 credit → 锁外发布 → 成功后才 `markCredited`；失败保持旧值，下一帧自动重带 | `TestCreditRollbackKeepsOutstanding`（flow 层） |
+| D-2 R-P0-05 | `window > 0` 时 ping 无条件携带当前累计 `dequeued`（幂等，只多一个 header） | `TestPingCarriesConsumedWhenWindowLimited` |
+| D-3 | 故障注入：丢弃第 N 个 credit 帧后流可恢复 | 可控失败注入（关闭订阅/断开连接）；做不到可靠丢帧时只保留单元覆盖并明确标注 |
+
+提交：`fix: do not lose credit when its publish fails`
+
+### P18-E 边界与防御（P1，1.0）
+
+| 子项 | 改动 | 关键测试 |
+|---|---|---|
+| E-1 R-P1-05 | 客户端对 `ready.reqInbox` 走 `validateInbox(opts.inboxPrefix, reqInbox, clientToServer)` | 伪造前缀外 `ready` → `InvalidArgument` |
+| E-2 R-P1-08 | `Connect-Timeout-Ms` 转换前做上界；`Connect-Window` 限幅到 int 安全范围；`ReadMaxBytes(0)`/`HeaderMaxBytes(0)` 语义写入文档（不改默认） | 极值负向用例：溢出、负值、超上限 |
+| E-3 R-P1-12 | 一元成功路径补 `validateInbox`，与 `rejectUnary` 对齐 | 异常 `Reply` 的一元调用被拒 |
+| E-4 R-P1-07 | `dispatch`/`dispatchCancel`/池 demux/micro 入口统一 `recover` + 日志 + 计数；fuzz 扩到 `validateOpen`/`validateInbox`/`streamIDFromResponseInbox`/`decodeMetadata`/一元 header 路径 | `TestCallbackPanicIsContained`；fuzz 冒烟无 crash |
+| E-5 R-P1-09 | 一元 `Receive` 解码后 `c.request = nil` | 白盒断言字段为 nil |
+| E-6 R-P2-18/19 | `handleInbound` 入口统一拦截 `endSent`/`terminating` 后的迟到帧并计数；终结帧发布失败记 WARN | 迟到帧不影响指标/预算；失败路径有日志 |
+
+提交：`fix: bound unparsed input and contain callback panics`
+
+### P18-F 文档、口径与供应链（P1/P2，1.0）
+
+| 项 | 内容 |
+|---|---|
+| F-1 R-P1-10 | 文档写死 `Shutdown` 语义：停止接新调用 + 立即中止在飞调用；`WithShutdownGrace` 作为 1.0 后增强登记 |
+| F-2 R-P2-09 | README「已知限制」补：无调用方身份、`Connect-Req-*` 身份 header 不可信、回调串行执行、Mount 修复前不要滚动发布 |
+| F-3 R-P2-01/05/16 | 补 `Transport.Close` 可能阻塞、慢消费者爆炸半径、单连接单读协程、Option 0 值矩阵 |
+| F-4 R-P2-20/21 | 修 `WithReadBuffer` 文档与 `M6`/「reader 退订」陈旧注释 |
+| F-5 R-P2-07 | `Mount` 默认配置内存上界 WARN |
+| F-6 R-P2-10/11/13/14/17 | Actions 固定 SHA（需联网，可拆单独提交）、`SECURITY.md`、`dependabot.yml`、提交信息自描述约定、`docs/` 索引与状态头、冻结口径复核 |
+| F-7 | 三份评审加状态头（快照 `f7d3940`、行号会漂移）+ 稳定 ID + 修复状态列 |
+| F-8 | `decisions.md` 追加 ADR：token 随机化、一元单响应守卫、Shutdown 语义、版本与 tag 口径、配额选项、1.0 后重构登记 |
+| F-9 | `v1.0-release-checklist.md` 增加「已知问题」行，链接台账 |
+
+提交：`docs: track the reviews, decisions and known limits`
+
+### P18-G 1.0 后（登记，不阻塞）
+
+`C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
+
+每项在 `decisions.md` 记一条「为什么现在不做 + 触发条件」，避免被误读为遗漏。
+
+---
+
+## 4. `trustlab` 规格与证据
+
+### 4.1 新增变异（每批递增，`min_valid_mutants` 必须等于当前总数）
+
+| 批次 | 变异 | 目标 | 对应测试 | 默认规格总数 |
+|---|---|---|---|---|
+| A | `stream-ended-outside-once` | `client_stream.go` | `TestStreamEndedCallbackMayClose` | 19 → 20 |
+| A | `unary-sending-guard` | `unary_server.go` | `TestUnaryAbortWhileSendingSkipsPublish` | → 21 |
+| A | `server-seq-commit-after-publish` | `server_stream.go` | `TestServerSendSeqNotConsumedOnHeaderEncodeFailure` | → 22 |
+| A | `client-seq-commit-after-publish` | `client_stream.go` | `TestClientSendSeqNotConsumedOnPublishFailure` | → 23 |
+| B | `mount-pool-first` | `server.go` | `TestMountConcurrentOpenRace` | → 24 |
+| B | `subject-cache-serialized` | `transport.go` | `TestSubjectCacheConcurrentBound` | → 25 |
+| D | `credit-rollback` | `client_stream.go`/`server_stream.go` | `TestCreditRollbackKeepsOutstanding` | → 26 |
+| D | `ping-always-consumed` | `client_stream.go`/`server_stream.go` | `TestPingCarriesConsumedWhenWindowLimited` | → 27 |
+| E | `ready-inbox-prefix-check` | `client_stream.go` | 伪造前缀 `ready` 用例 | → 28 |
+
+- token 随机性无法用文本变异表达，改用 **gate + claim**：`TestTokensNotPredictableFromSamples` 进默认规格，claim 记入 `C16`。
+- 新增 claim：`C16` 回调一次性、`C17` Mount 安全、`C18` token 不可预测、`C19` credit 不丢失、`C20` 输入有界。
+- 夜间规格保持 6 个变异；若要加 `mount-pool-first`，需先确认夜间 13–16 分钟预算。
+
+### 4.2 证据
+
+- 每个提交后：`trustlab run` 默认 + 夜间 → `trustlab verify` 两份。
+- 证据目录锚定提交哈希，`sourcehash` 只哈希 `git ls-files`，要求干净树。
+- 若某批只有文档/注释改动，仍重跑两份（源码锚点会变）。
+- 证据提交按路径 stage，禁止 `git add -A`。
+
+---
+
+## 5. 每批执行节奏
+
+1. 先写复现用例，确认在旧实现上失败（除纯文档批）。
+2. 改实现，`gofmt -l .` 为空。
+3. WSL 门禁：`go vet ./...`、`golangci-lint run ./...`（0 issue）、`go test -race ./...`。
+4. 默认 + 夜间 `trustlab run`，`verify` 两份。
+5. 签名提交；`trustlab` 规格与新证据单独提交。
+6. 回填台账「状态」列 + `development-plan.md` 的 `V2-P18-*` 行。
+
+---
+
+## 6. 风险与边界
+
+| 风险 | 处置 |
+|---|---|
+| `C6` 不修，背压时单流尾延迟仍可能拉长 | F 批文档写明限制；P16-H 跨机器测量仍是未验证边界 |
+| `TryLock` 跳过 ping 可能让空闲流误判 | 发送本身会刷新活动时间；补一个「流被发送阻塞时保活不误杀」用例 |
+| Mount 重排改变 flush 时序 | 保持「全部订阅完成后再一次 Flush」；`ready` 前必须有 pool 路由的断言 |
+| token 改源破坏测试里的格式假设 | 先 grep `nuid`/长度断言，再改 |
+| credit 回滚造成重复值 | 接收端 `markCredited` 取最大值，幂等 |
+| `S2` 新选项在预览期引入 | 默认关闭，`WithMaxCallDuration(0)`/`WithStreamIdleTimeout(0)` 表示不启用 |
+| 证据成本（6 批 × 2 次 ≈ 2.5 小时机器时间） | 接受；每批提交后必须重跑，不用「下批一起跑」替代 |
+
+---
+
+## 7. 已裁决（2026-12-06）
+
+| # | 事项 | 裁决 |
+|---|---|---|
+| D1 | `WithMaxCallDuration` / `WithStreamIdleTimeout` 是否进 1.0 | 进 1.0，默认关闭，不改现有行为 |
+| D2 | `Dropped()` 降频 | 先 profile 证明，未证明前不改 |
+| D3 | 缓冲池化 | 只做 `encodeMessage` 预估容量与解压初值；压缩先实测 |
+| D4 | 三份评审文档落点 | 留在 `docs/`，加状态头与稳定 ID，不改写历史 |
+| D5 | `P18-B` 拆两次提交 | 同意，拆 `B-1`（竞态与名额）与 `B-2`（配额与保活） |
+| D6 | `C6` 是否 1.0 前做 | 不做；文档写死后果，基准留 1.0 后 |
+
+---
+
+## 8. 完成判据
+
+- P0 六项、1.0 范围内 P1 全部关闭；`P18-G` 每项有登记与触发条件。
+- 默认规格变异 28/28 杀死、逃逸率 0；夜间 6/6；两份 `verify` pass。
+- `HEAD` 有对应证据目录；工作树干净；所有新提交签名。
+- `decisions.md`、`protocol.md`、`README`、发布清单、三份评审状态头互不矛盾。
+- 台账每行状态为 `已修`/`已裁决不修`/`1.0 后`，无 `待办` 遗留（1.0 范围外除外）。

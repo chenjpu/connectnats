@@ -562,3 +562,20 @@ go test -run Example ./...        # 文档示例可编译
 - 分片会把每实例订阅数乘以 N，必须与 `max_subscriptions` 预算一起验收，保持“订阅足迹与并发无关”。
 - 任何方案不得破坏同流内顺序、取消路由与 `Dropped`→`DataLoss` 语义。
 
+### 19.8 代码评审问题跟踪（V2-P18，2026-12-06）
+
+来源：`code-review-external.md`、`code-review-self-implementation.md`、`code-review-self-crosscheck.md` 三份评审合并后的 P0/P1/P2。台账、锚点、测试与验收细则见 [code-review-tracker.md](code-review-tracker.md)；本节只登记批次与状态，避免两处口径分叉。
+
+| 任务 ID | 优先级 | 内容 | 验收标准 | 状态 |
+|---|---|---|---|---|
+| V2-P18-A | P0 | 一次性语义与失败路径：`StreamEnded` 移出 `cleanupOnce.Do`；一元 `Send`/`abortWith` 单响应守卫；序号与发送计数改为发布成功后再提交 | 回调内 `Close()` 不死锁；`respInbox` 至多一条响应；编码/发布失败后重试不触发 `DataLoss`；新增 4 个变异全杀 | 待办 |
+| V2-P18-B-1 | P0 | `Mount` 竞态（opts 不可变、先建池订阅、赋值加锁）；`subjectCount` 上限原子化；opening 取消立即还名额 | Mount 期间并发 open 跑 `-race`；并发 procedure ≤ 4096；`maxConcurrent=1` 连续取消不返回 `ResourceExhausted` | 待办 |
+| V2-P18-B-2 | P1 | 新增 `WithMaxCallDuration` / `WithStreamIdleTimeout`（默认关闭）；keepalive 释放 peer 引用、改单调时间、ping 用 `TryLock` | 只发 ping 的流在 idle 超时内回收；时钟跳变不误杀；堆条目不长期持有流对象 | 待办 |
+| V2-P18-C | P0 | 路由 token 与实例/micro 标识改 `crypto/rand.Text()`；同步 `protocol.md §13.3`、`production-deployment.md §2.5`、`decisions.md` 威胁结论 | 由样本推不出第三个 token；协议 v1 不变；新增 gate 与 claim | 待办 |
+| V2-P18-D | P0 | credit 发布失败回滚、ping 无条件携带累计 consumed、丢帧恢复用例 | 丢一次 credit 发布后流可恢复；`lastCredited` 只反映已成功发布的值 | 待办 |
+| V2-P18-E | P1 | `ready.reqInbox` 前缀校验、timeout/window 上界、回调 `recover` 与计数、一元请求体置空、fuzz 扩充 | 伪造前缀被拒；极值负向用例；回调 panic 不崩进程 | 待办 |
+| V2-P18-F | P2 | 评审状态头与稳定 ID、ADR（tag/版本/`Shutdown`/配额）、README 已知限制、发布清单已知问题、供应链文件 | 文档互链一致；ADR 与代码同批；陈旧注释 grep 为空 | 待办 |
+| V2-P18-G | P2 | 1.0 后：锁分离与流控结构收敛、`context.AfterFunc`、header 分配、缓冲池化、测试依赖拆模块 | 每项有触发条件与登记；不阻塞 1.0 | 1.0 后 |
+
+**建议顺序**：A → B-1 → B-2 → C → D → E → F；G 只登记。A 未落地前不要滚动发布（`StreamEnded` 死锁与一元双发布都在终止路径上）。每批单独签名提交，提交后重跑默认与夜间两份证据，并按路径单独提交 `trustlab` 证据。
+
