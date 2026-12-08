@@ -244,7 +244,7 @@ docs/                                             设计、协议、决策与部
 | [docs/observability.md](docs/observability.md) | 用 `otelconnect` 接入 OpenTelemetry：接线、默认行为、NATS 专有属性与开销 |
 | [docs/stream-lifecycle.md](docs/stream-lifecycle.md) | 四种流型的终止原因、对端通知、清理与注册表不变量，以及已声明缺口 |
 | [docs/production-deployment.md](docs/production-deployment.md) | 生产部署清单：账号与 ACL、前缀与队列组、inbox、尺寸与订阅预算、重连、滚动升级、日志与验收 |
-| [docs/dev-environment.md](docs/dev-environment.md) | 本机工具链、提交前门禁、Windows 坑与 WSL `-race` 路径 |
+| [docs/dev-environment.md](docs/dev-environment.md) | 本机工具链、提交前门禁、Windows 坑与 `-race` 的两条路径 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更与预览说明 |
 | [SECURITY.md](SECURITY.md) | 漏洞报告渠道与安全边界 |
 
@@ -270,7 +270,7 @@ golangci-lint run ./...
 go test ./...
 ```
 
-CI 另外跑 `go test -race -count=1 -timeout=20m ./...`。`-race` 需要 cgo：Windows 本机没有可用的 gcc 时跑不了，用 WSL 执行（命令见 `dev-environment.md` §5）；「本机 `go test` 通过」不能当作 `-race` 证据。
+CI 另外跑 `go test -race -count=1 -timeout=20m ./...`。`-race` 需要 cgo：本机 Windows 原生与 WSL 都能跑，但验收以 WSL/Linux 为准——fd 门禁只在该平台生效，CI 也用 `ubuntu-latest`（命令与原因见 `dev-environment.md` §5）。「本机 `go test` 通过」不能当作 `-race` 证据。
 
 测试通过 `internal/natstest` 在本进程内启动 NATS（loopback、随机端口，基线版本 2.15.3），不需要本机另装 `nats-server`。
 

@@ -10,7 +10,7 @@
 | [production-deployment.md](production-deployment.md) | 运维 | 随实现更新 | 账号与 ACL、前缀、inbox、尺寸预算、重连、滚动升级与验收 |
 | [micro-adapter.md](micro-adapter.md) | 设计 | 预览 | 默认关闭的 `$SRV` 发现与统计适配器 |
 | [observability.md](observability.md) | 使用 | 预览 | 用 `otelconnect` 接入 OpenTelemetry |
-| [dev-environment.md](dev-environment.md) | 开发 | 随环境更新 | 工具链、提交前门禁、Windows 坑与 WSL `-race` |
+| [dev-environment.md](dev-environment.md) | 开发 | 随环境更新 | 工具链、提交前门禁、Windows 坑与 `-race` 的两条路径 |
 | [decisions.md](decisions.md) | 决策 | 只追加 | ADR 与问题裁决；新决策不改写旧记录 |
 | [development-plan.md](development-plan.md) | 计划 | 历史 + 当前批次 | M0–M8 里程碑、V2 批次、验收标准与测试矩阵 |
 | [v0.2-gap-analysis.md](v0.2-gap-analysis.md) | 计划 | 历史快照 | v0.2 差异分析；不代表当前实现 |

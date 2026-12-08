@@ -2,7 +2,7 @@
 
 本文件记录本仓库在 Windows 上的可靠开发方式：工具链位置、逐次提交前的检查命令、以及几个会浪费时间的平台坑。目标是让「换一台机器」或「隔一周再来」时不必重新踩一遍。
 
-状态日期：2026-12-02。验证环境：Windows 11 + PowerShell 7，Go 1.27.4，golangci-lint v2.15.0，WSL2 Ubuntu（Go 1.27.4 linux/amd64）。
+状态日期：2026-12-08。验证环境：Windows 11 + PowerShell 7，Go 1.27.4（`go env CC` = `gcc`，MinGW-W64 16.2.0），golangci-lint v2.15.0，WSL 3.0.5（kernel 6.18.58.1-1）里的 Ubuntu，Go 1.27.4 linux/amd64，gcc 15.2。
 
 ## 1. 工具链与路径
 
@@ -15,6 +15,7 @@
 | `protoc-gen-go` | `D:\go-tpl\bin` | 生成消息 |
 | `protoc-gen-connect-go` | **未安装** | 示例的 connect 桩是手写/既有产物，重新生成前需先安装 |
 | nats-server | `D:\go-tpl\bin\nats-server.exe` | 手工探针；测试用进程内 server，不依赖它 |
+| gcc | `C:\Users\Administrator\scoop\apps\mingw-winlibs\current\bin\gcc.exe`（MinGW-W64 16.2.0） | Windows 原生 `-race` 的 cgo 链接器（`go env CC` 默认取 PATH 上的 `gcc`） |
 
 ## 2. 提交前门禁
 
@@ -63,11 +64,29 @@ go test -count=1 -timeout 10m ./...
 
 ## 5. 竞态检测（`-race`）
 
-本机 Windows 的 CGO 工具链是 zig，链接 `-race` 版本时报 `unable to find dynamic library "synchronization"`，因此 **Windows 上不能直接跑 `go test -race`**。替代路径是 WSL2：
+`-race` 需要 cgo。本机两条路径都可用，**验收以 Linux 为准**，Windows 原生跑法只作快速预检。
+
+Windows 原生（2026-12-08 起可用）：
+
+```powershell
+cd E:\Opensource\rpc-labs\connectnats-go
+$env:CGO_ENABLED = "1"
+go test -race -count=1 -timeout 20m ./...
+```
+
+前提是 cgo 工具链能链接 Go 的竞态运行时。`go env CC` 现在是 `gcc`（MinGW-W64 16.2.0）。此前本机用的是 zig 0.17.1，它的 sysroot 不带 Windows SDK 的 `synchronization.lib`——竞态运行时要用 `WaitOnAddress`/`WakeByAddress*`，于是链接期报 `unable to find dynamic library "synchronization"`，测试二进制根本生成不出来。换成 gcc 后该错误消失：2026-12-08 用一个故意写数据竞争的最小程序复验，竞态检测器正常报出 `WARNING: DATA RACE`；随后全量 `go test -race -count=1 ./...` 也在 Windows 上跑通（不含 fd 门禁，见下）。
+
+WSL2（与 CI 同判据）：
 
 ```powershell
 wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/e/Opensource/rpc-labs/connectnats-go && export CGO_ENABLED=1 GOMODCACHE=/mnt/d/go-tpl/pkg/mod && go test -race -count=1 -timeout 20m ./...'
 ```
+
+为什么验收仍走 WSL/Linux：
+
+- `internal/testgate` 的 fd 泄漏检查读 `/proc/self/fd`（`descriptors_linux.go` 带 `//go:build linux`），Windows 只有堆与监听检查（§2）。同一条命令在 Windows 上绿，覆盖范围比 Linux 少一项。
+- CI 的 `test` job 跑在 `ubuntu-latest`；本地再造一条 Windows/gcc 竞态路径，等于多一个「本地绿、CI 红」的分叉点。
+- `trustlab` 两份规格的 `runner.kind` 都是 `wsl`，证据链只认这条路径。
 
 前提与说明：
 
@@ -75,6 +94,7 @@ wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/e/Opensource/rpc-labs/connectnats-go && e
 - `GOMODCACHE` 指向 Windows 侧模块缓存（`/mnt/d/go-tpl/pkg/mod`）可以省掉重复下载；go.mod 要求 1.27.4 时，WSL 会自动下载 linux/amd64 工具链到同一缓存。这个补丁号不是随手写的：更低的 1.27.x 带 GO-2026-6859（`net/http`），`govulncheck` 会判失败。
 - 测试用进程内 nats-server，不依赖 Windows 的 `nats-server.exe`，WSL 下无需额外二进制。
 - 首次带 `-race` 编译较慢；之后的增量编译走 WSL 内的构建缓存。
+- WSL 偶尔起不来，报 `Wsl/Service/CreateInstance/ERROR_TIMEOUT`；`wsl.exe --shutdown` 后重试通常恢复。
 
 ### 5.1 取消落在 `opening` 宽限期
 
@@ -103,7 +123,7 @@ D:\go-tpl\bin\nats-server.exe -m 8222 -js -sd C:\tmp\js
 | `git add` 大量 CRLF 警告 | `core.autocrlf=true` 且无 `.gitattributes` | 忽略；git 会归一化为 LF |
 | 提交信息里的 `$SRV` 变成空/异常 | PowerShell 双引号展开变量 | 用单引号 `-m '...'` |
 | 控制台中文乱码 | 代码页非 UTF-8 | `chcp 65001`；文档读写用编辑工具 |
-| `go test -race` 链接失败 | zig CGO 缺 `synchronization` 库 | 用 WSL 跑（见 §5） |
+| `go test -race` 链接失败（`unable to find dynamic library "synchronization"`） | cgo 工具链是 zig，sysroot 缺 Windows SDK 的 `synchronization.lib` | 让 `go env CC` 指向 gcc（MinGW-W64）；本机 2026-12-08 起已如此，见 §5。仍不行就回 WSL |
 | 全量测试偶发 `TestCommittedButCanceled` 失败 | 高并发下 handler 未及时观察取消，重跑通过 | 单独重跑确认；持续出现再查 |
 | 全量测试报 `address already in use` / 临时端口不足 | 端口被占：本套件内的泄漏会被 `TestMain` 直接报出；其余来自机器上其他进程 | 先看失败包是否给出 `natstest: ... still running`；没有就用 `Get-NetTCPConnection -State Listen` 按 `OwningProcess` 聚合后清理外部进程 |
 | `git checkout` 后 diff 显示整文件变化 | 检出为 CRLF | 是换行差异，不是内容变化 |
