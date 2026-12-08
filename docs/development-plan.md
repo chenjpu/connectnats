@@ -578,7 +578,8 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P18-F2 | P1 | 延迟的 ping 不记已发（`errPingDeferred` + 短退避重排）、空闲进展只认前进的 `Connect-Consumed`、`WithMaxCallDuration` 覆盖一元、空闲终结帧失败 WARN + 计数、`Service.closed` 原子化 | 只接收的流仍能在对端 timeout 内发出 ping；重复 credit 不能续命 idle；无 `Connect-Timeout-Ms` 的一元按上限过期；gate `liveness-budget` + claim `C22`，3 个变异全杀 | 已修 |
 | V2-P18-G | P2 | 1.0 后：锁分离与流控结构收敛、`context.AfterFunc`、header 分配、缓冲池化、测试依赖拆模块 | 每项有触发条件与登记；不阻塞 1.0 | 1.0 后 |
 | V2-P18-G2 | P1 | 第二轮评审 N4–N7：响应元数据首帧后封口 + 累计预算；`end` trailer 键校验；注册失败先取消 ctx；协议错误日志字段截断 | 晚到元数据 → `Internal`；超预算 → `ResourceExhausted`；非法 trailer 键丢弃；`adopt` 失败后 ctx 已取消；1 MiB procedure 的日志行 ≤ 4 KiB；gate `metadata-bound`/`call-hygiene` + claim `C23`/`C24`，5 个变异全杀 | 已修（2026-12-08） |
-| V2-P18-H | P2 | 状态机不变量测试（`invariants_test.go`）+ 第三方复杂度评审逐条裁决：只加测试、不改生产代码；8 条建议按「是否让 1.0 承诺失效」切分——`#3` 信封校验单一实现、`#4` 终止入口收敛排到 1.0 前，其余带硬触发排 1.0 后 | CI-1…CI-11、SI-1…SI-6 在 6 条客户端终止路径、24 轮四路并发终止、4 条服务端终止路径与逐次 `Receive` 采样中成立；gate `state-invariants` + claim `C25`，2 个变异全杀；计划见 `optimization-plan.md` | 不变量已做（2026-12-08）；`#3`/`#4` 1.0 前，其余 1.0 后 |
+| V2-P18-H | P2 | 状态机不变量测试（`invariants_test.go`）+ 第三方复杂度评审逐条裁决：只加测试、不改生产代码；8 条建议按「是否让 1.0 承诺失效」切分——`#3` 信封校验单一实现、`#4` 终止入口收敛排到 1.0 前，其余带硬触发排 1.0 后 | CI-1…CI-11、SI-1…SI-6 在 6 条客户端终止路径、24 轮四路并发终止、4 条服务端终止路径与逐次 `Receive` 采样中成立；gate `state-invariants` + claim `C25`，2 个变异全杀；计划见 `optimization-plan.md` | 不变量已做（2026-12-08）；`#3` 已做，`#4` 1.0 前，其余 1.0 后 |
+| V2-P18-I | P1 | `#3` 信封校验单一实现：抽出 `parseRequestEncoding`/`parseTimeoutHeader`（`envelope.go`），一元与帧式共用 codec、content-encoding、accept 列表与 timeout 校验；不合并投递路径 | 同一 header map 在两条路径给出同一 `Code` 与文案（`TestEnvelopeValidationMatchesBothForms`，11 组）；重复标量 header → `Internal`，非法 timeout → `InvalidArgument`；`window`/`timeout` 上限与 wire 格式不变；并入 `protocol` 门禁，计数不变 | 已修（2026-12-08） |
 
-**建议顺序**：A → B-1 → B-2 → C → D → E → F2 → F → G2 → H → `#3` → `#4`；G 与 H 之外的其余结构项只登记、排到 1.0 后。A 未落地前不要滚动发布（`StreamEnded` 死锁与一元双发布都在终止路径上）。每批单独签名提交，提交后重跑默认与夜间两份证据，并按路径单独提交 `trustlab` 证据。
+**建议顺序**：A → B-1 → B-2 → C → D → E → F2 → F → G2 → H → `#3`（已完成）→ `#4`；G 与 H 之外的其余结构项只登记、排到 1.0 后。A 未落地前不要滚动发布（`StreamEnded` 死锁与一元双发布都在终止路径上）。每批单独签名提交，提交后重跑默认与夜间两份证据，并按路径单独提交 `trustlab` 证据。
 

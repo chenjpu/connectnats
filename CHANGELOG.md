@@ -43,6 +43,8 @@
 
 - **结束载荷与错误日志补上边界（P18-G）**：`end` 的 trailer 键现在按 header 名规则校验，非 token 键直接丢弃（与一元 `applyTrailers` 一致），值含 CR/LF/NUL 仍是 `InvalidArgument`；被拒 `open` 的协议错误日志对 `stream`/`procedure`/`subject` 各封顶 256 字节、`error` 封顶 1 KiB 并带 `...` 标记，一条带 1 MiB `procedure` 的坏帧不再写出超长日志行。并发名额注册失败时先取消 stream 的 ctx 再回 `Unavailable`，`WithMaxCallDuration` 的 deadline 定时器不会一直持有到客户端给的期限。详见 ADR-046。
 
+- **信封校验单一实现（P18-I）**：一元单消息与帧式 `open` 现在共用 `parseRequestEncoding`/`parseTimeoutHeader`（`envelope.go`），codec、`Connect-Content-Encoding`、`Connect-Accept-Encoding` 与 `Connect-Timeout-Ms` 只有一份实现和一套文案。随之收紧两处此前不一致的边界：重复的 `Connect-Codec` / `Connect-Content-Encoding` 在两条路径都以 `Internal` 拒绝（此前一元把重复 codec 当作缺失、把重复 content-encoding 当作 identity 忽略）；带符号、前导零、负数或超出 int64 的 `Connect-Timeout-Ms` 在两条路径都以 `InvalidArgument` 拒绝（此前一元透出 `Internal` 与解析器文案，负数则被静默当作无 deadline）。窗口、`Connect-Has-Message` 与 payload 压缩标志属于帧形态，仍由帧式路径单独校验。`window`/`timeout` 上限、错误码与 wire 格式不变；新增 `TestEnvelopeValidationMatchesBothForms` 把 11 组 header 在两形态下的 code 与文案钉在一起。
+
 ### 新增
 
 - `connectnats.ProtocolName`：`CallInfo.Protocol` 的公开常量（值 `nats`），按协议分支的拦截器与指标不再需要硬编码字符串。

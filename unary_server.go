@@ -138,29 +138,17 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 	if err != nil {
 		return nil, err
 	}
-	codecName := singleHeaderValue(header, headerCodec)
-	if codecName == "" {
-		return nil, errorf(
-			connect.CodeInvalidArgument,
-			"missing required header %s",
-			headerCodec,
-		)
-	}
-	codec := s.opts.codec(codecName)
-	if codec == nil {
-		return nil, errorf(
-			connect.CodeUnimplemented,
-			"unknown codec %q: supported codecs are %v",
-			codecName,
-			s.opts.codecNames(),
-		)
-	}
-	acceptEncoding, err := headerList(header)
+	codecName, requestCoding, acceptEncoding, err := parseRequestEncoding(
+		header,
+		s.opts.codecNames(),
+		s.opts.compressionNames(),
+	)
 	if err != nil {
 		return nil, err
 	}
-	requestCoding, responseCoding, err := negotiateCompression(
-		singleHeaderValue(header, headerContentEncoding),
+	codec := s.opts.codec(codecName)
+	_, responseCoding, err := negotiateCompression(
+		requestCoding,
 		acceptEncoding,
 		s.opts.compressionNames(),
 	)
@@ -168,7 +156,7 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 		return nil, err
 	}
 	decompressor := s.opts.compressor(requestCoding)
-	millis, hasTimeout, err := headerInt(header, headerTimeoutMs)
+	clientTimeout, err := parseTimeoutHeader(header)
 	if err != nil {
 		return nil, err
 	}
@@ -176,19 +164,6 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 		ctx    context.Context
 		cancel context.CancelFunc
 	)
-	if millis > maxTimeoutMillis {
-		return nil, errorf(
-			connect.CodeInvalidArgument,
-			"%s %d exceeds the implementation limit %d",
-			headerTimeoutMs,
-			millis,
-			maxTimeoutMillis,
-		)
-	}
-	var clientTimeout time.Duration
-	if hasTimeout && millis > 0 {
-		clientTimeout = time.Duration(millis) * time.Millisecond
-	}
 	// The handler sees the tighter of the client's deadline and the service's
 	// cap, so a single-message client that omits its header cannot hold a
 	// concurrency slot forever (ADR-040).

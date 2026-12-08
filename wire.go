@@ -287,50 +287,11 @@ func (p openPolicy) validateOpenEnvelope(f *frame, service, subject, reply strin
 	return procedure, method, nil
 }
 
-// validateOpenEncoding applies protocol.md §11 steps 8-9: the codec and the
-// request compression.
+// validateOpenEncoding applies protocol.md §11 steps 8-9 with the same checks
+// the single-message form uses. window and has-message are frame shape and stay
+// in validateOpenPayload.
 func (p openPolicy) validateOpenEncoding(f *frame) (codec, contentCoding string, acceptEncoding []string, err error) {
-	// Step 8: codec must be one we can decode.
-	var ok bool
-	codec, ok, err = f.string(headerCodec)
-	if err != nil {
-		return "", "", nil, err
-	}
-	if !ok {
-		return "", "", nil, errorf(connect.CodeInvalidArgument, "missing required header %s", headerCodec)
-	}
-	if !containsString(p.codecs, codec) {
-		return "", "", nil, errorf(
-			connect.CodeUnimplemented,
-			"unknown codec %q: supported codecs are %v",
-			codec,
-			p.codecs,
-		)
-	}
-	// Step 9: the request encoding must be supported. The accept list is
-	// advisory: identity is always acceptable, so an unservable list degrades
-	// to identity instead of failing, exactly like connect's
-	// negotiateCompression.
-	contentCoding, ok, err = f.string(headerContentEncoding)
-	if err != nil {
-		return "", "", nil, err
-	}
-	if !ok {
-		contentCoding = encodingIdentity
-	}
-	if contentCoding != encodingIdentity && !containsString(p.encodings, contentCoding) {
-		return "", "", nil, errorf(
-			connect.CodeUnimplemented,
-			"unknown compression %q: supported encodings are %v",
-			contentCoding,
-			append([]string{encodingIdentity}, p.encodings...),
-		)
-	}
-	acceptEncoding, err = headerList(f.header)
-	if err != nil {
-		return "", "", nil, err
-	}
-	return codec, contentCoding, acceptEncoding, nil
+	return parseRequestEncoding(f.header, p.codecs, p.encodings)
 }
 
 // validateOpenPayload applies protocol.md §11 steps 10-11: the receive window,
@@ -378,23 +339,11 @@ func validateOpenPayload(f *frame, contentCoding string) (window int, hasMessage
 	if compressed && !hasMessage {
 		return 0, false, false, 0, errorf(connect.CodeInternal, "open frame is compressed but carries no message")
 	}
-	timeoutMillis, ok, err := f.int64(headerTimeoutMs)
+	timeout, err = parseTimeoutHeader(f.header)
 	if err != nil {
-		return 0, false, false, 0, errorf(connect.CodeInvalidArgument, "%s must be a decimal integer", headerTimeoutMs)
+		return 0, false, false, 0, err
 	}
-	if ok && timeoutMillis < 0 {
-		return 0, false, false, 0, errorf(connect.CodeInvalidArgument, "%s must not be negative", headerTimeoutMs)
-	}
-	if ok && timeoutMillis > maxTimeoutMillis {
-		return 0, false, false, 0, errorf(
-			connect.CodeInvalidArgument,
-			"%s %d exceeds the implementation limit %d",
-			headerTimeoutMs,
-			timeoutMillis,
-			maxTimeoutMillis,
-		)
-	}
-	return int(rawWindow), hasMessage, compressed, time.Duration(timeoutMillis) * time.Millisecond, nil
+	return int(rawWindow), hasMessage, compressed, timeout, nil
 }
 
 // readyFrame is a validated ready frame.

@@ -248,6 +248,19 @@
 
 提交：`test: pin stream state invariants`
 
+### P18-I 信封校验单一实现（P1/已修）
+
+| 项 | 内容 |
+|---|---|
+| I-1 | 新增 `envelope.go`：`parseRequestEncoding`（codec、`Connect-Content-Encoding`、`Connect-Accept-Encoding`）与 `parseTimeoutHeader`（整数、int64 范围、`maxTimeoutMillis` 上限）成为两条路径唯一实现 |
+| I-2 | 帧式 `validateOpenEncoding` 改为调用共用函数；`validateOpenPayload` 的 timeout 段改为 `parseTimeoutHeader`，窗口、`Connect-Has-Message` 与 payload 压缩标志仍留在帧形态 |
+| I-3 | 一元 `newServerUnaryCall` 改为调用共用函数；重复标量 header 与非法 timeout 的错误码/文案随帧式路径对齐（见 CHANGELOG「变更」） |
+| I-4 | 新增 `TestEnvelopeValidationMatchesBothForms`：同一 header map 走两条入口，比较客户端看到的 `Code` 与 `Message`；11 组用例覆盖缺失/未知/重复 codec、未知/重复 content-encoding、非 token accept 元素、带符号/前导零/负数/超 int64/超上限 timeout |
+
+状态：已修（2026-12-08）。只统一受检逻辑，不合并投递路径，一元单消息形态未回退为帧；无 API 与 wire 格式变化。测试入口并入既有 `protocol` 门禁（`C4`），不新增 gate、claim 或变异，规格计数保持 27/38/25 与 8/8/8。
+
+提交：`fix: share request envelope validation`
+
 ### P18-G 1.0 后（登记，不阻塞）
 
 `C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
@@ -290,6 +303,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 - F2 的三条改动由 gate `liveness-budget` + claim `C22` 锚定，并各加一条文本变异；`min_valid_mutants` 随之 28 → 31。
 - G2 的五条改动由 gate `metadata-bound`/`call-hygiene` + claim `C23`/`C24` 锚定，并各加一条文本变异；`min_valid_mutants` 31 → 36。`register-failure-skip-cancel` 依赖新抽出的 `Service.adopt`，因此 `adopt` 同时是测试入口。
 - H 批次新增 gate `state-invariants` + claim `C25`，两条文本变异锚定 `receiveOne` 的出队记账与 `peerCanceled` 的 `aborted`；`min_valid_mutants` 36 → 38。
+- I 批次把 `TestEnvelopeValidationMatchesBothForms` 并入既有 `protocol` gate（claim `C4` 增加一句「两种形态对同一信封 header 给出同一错误码与文案」），不新增 gate、claim 或变异；计数保持 27/38/25 与 8/8/8，`window-upper-bound` 等既有锚点不需要重写。
 - B-2 的两个新选项由 gate `lifetime-bounds` + claim `C21` 锚定，不加变异；因此下表 D→26/27、E→28 的编号不变。
 - 夜间规格保持 8 个变异（H 起，此前 6）；若要加 `mount-pool-first`，需先确认夜间预算。
 

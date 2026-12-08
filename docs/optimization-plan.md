@@ -4,7 +4,7 @@
 |---|---|
 | 来源 | 2026-12-08 第三方复杂度评审（按 `f7d3940` 基线用脚本近似，非 `gocyclo`；沙箱无 Go 工具链） |
 | 复核基线 | `5e15a9d`（P18-G2 后） |
-| 状态 | 计划。**1.0 前只做两项与正确性相关的收敛（#3、#4）**，其余全部 1.0 后并带硬触发；不变量测试（`state-invariants.md`）已实施 |
+| 状态 | 计划。**1.0 前只做两项与正确性相关的收敛（#3、#4）**，其余全部 1.0 后并带硬触发；`#3` 已完成（2026-12-08），`#4` 待做；不变量测试（`state-invariants.md`）已实施 |
 | 裁决 | `decisions.md` ADR-047 |
 | 记账 | `code-review-tracker.md` §3 `P18-H` |
 
@@ -50,8 +50,10 @@
 | 步 | 内容 | 前置 | 验收 |
 |---|---|---|---|
 | 0 | 已完成：不变量测试 | — | gate `state-invariants` + claim `C25`；CI/SI 全部通过 |
-| 1 | #3 信封校验共用 | 跨路径一致性表驱动测试先绿 | 同一非法 header 在两条路径给出同一 `Code` 与文案；`wire.go`/`unary_server.go` 各自的变异仍被杀 |
+| 1 | #3 信封校验共用（**已落地，P18-I**） | 跨路径一致性表驱动测试先绿 | 同一非法 header 在两条路径给出同一 `Code` 与文案；`wire.go`/`unary_server.go` 各自的变异仍被杀 |
 | 2 | #4 `terminateLocked` | 步 0；与步 1 无依赖 | 不变量测试全绿且不改断言；`Close`/`abort`/`ctx`/`end` 四条路径的既有用例不改断言 |
+
+步 1 的落地记录：`envelope.go` 的 `parseRequestEncoding`/`parseTimeoutHeader` 由一元与帧式共用，`TestEnvelopeValidationMatchesBothForms` 钉住 11 组 header 的 code 与文案；窗口、`Connect-Has-Message` 与 payload 压缩标志仍属帧形态。该测试并入既有 `protocol` 门禁，未新增 gate、claim 或变异（`code-review-tracker.md` §3 `P18-I`）。
 
 ### 3.2 1.0 后（带硬触发）
 
