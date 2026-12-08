@@ -236,6 +236,18 @@
 
 提交：`fix: seal response metadata and bound protocol logs`
 
+### P18-H 状态机不变量与重构计划（P2/计划）
+
+| 项 | 内容 |
+|---|---|
+| H-1 | 新增 `invariants_test.go`：锁内一次采样 `clientStream`/`serverStream`，锁外断言 CI-1…CI-11、SI-1…SI-6（见 `docs/state-invariants.md`）；只加测试，不改生产代码 |
+| H-2 | 两条刻意偏差不写成断言：本地终止不回滚 `recv` 计数；`timeout`/`abortWith`/`keepaliveIdleExpired` 发的 `end` 不先 flush headers |
+| H-3 | 第三方复杂度评审 8 条建议逐条裁决：#3 优先、#4 次之、#5 采纳、#6 最低优先、#2 需 supersede ADR-039、#7 1.0 前否决、#8 并入 `C8#6`、#1 的 `inbox` 已由 `frameQueue` 覆盖（`docs/optimization-plan.md`、ADR-047） |
+
+状态：测试已做（2026-12-08）；结构性重构全部排到 1.0 后，触发条件与验收见 `optimization-plan.md` §3。不变量只证明实现自洽，不覆盖跨机器时序、`sync.Once` 内部状态与泄漏（后者由 `goleak`/`testgate` 负责）。
+
+提交：`test: pin stream state invariants`
+
 ### P18-G 1.0 后（登记，不阻塞）
 
 `C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
@@ -267,14 +279,17 @@
 | G2 | `end-trailer-key-unchecked` | `status.go` | `TestEndStreamDropsInvalidTrailerKeys` | → 34 |
 | G2 | `register-failure-skip-cancel` | `server_dispatch.go` | `TestRegisterFailureCancelsTheStreamContext` | → 35 |
 | G2 | `protocol-error-log-untruncated` | `log.go` | `TestProtocolErrorLogIsBounded` | → 36 |
+| H | `state-queue-not-dequeued` | `server_stream.go` | `TestServerInvariantsWhenDrainingRequests` | → 37 |
+| H | `state-peer-cancel-not-aborted` | `server_stream.go` | `TestServerInvariantsAcrossTerminationPaths` | → 38 |
 
 - token 随机性无法用文本变异表达，改用 **gate + claim**：`TestTokenShape`/`TestTokenNoCollision`/`TestTokensNotPredictableFromSamples`/`TestMicroIDIsNotARoutingToken` 进默认规格，gate `token-random` 锚定 `token.go`，claim 记入 `C18`。
 - `Mount` 的竞态是顺序性质（`opts` 在首个可投递订阅前定稿、pool 先于方法订阅、`subs`/`poolSub` 在 `mu` 下），单条文本变异无法表达；改用 gate `mount-race`（`TestMountConcurrentOpenRace` 在 `-race` 下运行）+ claim `C17` 锚定，理由与 token 随机性相同。
-- 新增 claim：`C16` 回调一次性、`C17` Mount 安全、`C18` token 不可预测、`C19` credit 不丢失、`C20` 输入有界、`C21` 调用与空闲有界、`C22` 存活判定与一元预算、`C23` 响应元数据一次交付、`C24` 结束载荷与日志边界。
+- 新增 claim：`C16` 回调一次性、`C17` Mount 安全、`C18` token 不可预测、`C19` credit 不丢失、`C20` 输入有界、`C21` 调用与空闲有界、`C22` 存活判定与一元预算、`C23` 响应元数据一次交付、`C24` 结束载荷与日志边界、`C25` 两端状态不变量。
 - F2 的三条改动由 gate `liveness-budget` + claim `C22` 锚定，并各加一条文本变异；`min_valid_mutants` 随之 28 → 31。
 - G2 的五条改动由 gate `metadata-bound`/`call-hygiene` + claim `C23`/`C24` 锚定，并各加一条文本变异；`min_valid_mutants` 31 → 36。`register-failure-skip-cancel` 依赖新抽出的 `Service.adopt`，因此 `adopt` 同时是测试入口。
+- H 批次新增 gate `state-invariants` + claim `C25`，两条文本变异锚定 `receiveOne` 的出队记账与 `peerCanceled` 的 `aborted`；`min_valid_mutants` 36 → 38。
 - B-2 的两个新选项由 gate `lifetime-bounds` + claim `C21` 锚定，不加变异；因此下表 D→26/27、E→28 的编号不变。
-- 夜间规格保持 6 个变异；若要加 `mount-pool-first`，需先确认夜间 13–16 分钟预算。
+- 夜间规格保持 8 个变异（H 起，此前 6）；若要加 `mount-pool-first`，需先确认夜间预算。
 
 ### 4.2 证据
 
@@ -326,7 +341,7 @@
 ## 8. 完成判据
 
 - P0 六项、1.0 范围内 P1 全部关闭；`P18-G` 每项有登记与触发条件。
-- 默认规格变异 36/36 杀死、逃逸率 0；夜间 6/6；两份 `verify` pass。
+- 默认规格变异 38/38 杀死、逃逸率 0；夜间 8/8；两份 `verify` pass。
 - `HEAD` 有对应证据目录；工作树干净；所有新提交签名。
 - `decisions.md`、`protocol.md`、`README`、发布清单、三份评审状态头互不矛盾。
 - 台账每行状态为 `已修`/`部分修（剩余项已标 1.0 后）`/`已裁决不修`/`1.0 后`，无 `待办` 遗留（1.0 范围外除外）。

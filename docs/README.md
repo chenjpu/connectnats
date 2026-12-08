@@ -17,6 +17,8 @@
 | [v1.0-release-checklist.md](v1.0-release-checklist.md) | 计划 | 当前 | 发布门禁、已知问题与回滚 |
 | [pool-registry-audit.md](pool-registry-audit.md) | 计划 | 历史快照 + 结论 | 池化/注册表审计；三类泄漏边界与证据锚点 |
 | [code-review-tracker.md](code-review-tracker.md) | 计划 | 当前 | 三份评审的台账、批次、变异与完成判据 |
+| [state-invariants.md](state-invariants.md) | 设计 | 当前 | 两端状态机的锁内等式与蕴含、刻意不成立的偏差、对应用例 |
+| [optimization-plan.md](optimization-plan.md) | 计划 | 1.0 后 | 复杂度评审逐条裁决、重构顺序与变异锚点重写成本 |
 | [code-review-external.md](code-review-external.md) | 评审原文 | 归档（基线 `f7d3940`） | 外部静态评审；除状态头外不改写，行号会漂移 |
 | [code-review-self-implementation.md](code-review-self-implementation.md) | 评审原文 | 归档（基线 `f7d3940`） | 白盒自查；条目 ID `SI-1`–`SI-8` |
 | [code-review-self-crosscheck.md](code-review-self-crosscheck.md) | 评审原文 | 归档（基线 `f7d3940`） | 对外部评审的逐条核验 |

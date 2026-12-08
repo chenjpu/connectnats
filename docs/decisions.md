@@ -891,6 +891,24 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 **已否决**：只在锁内合并、不加封口（应用侧读取本来就不经过这把锁，N4 的竞态仍在）；把 `ResponseHeader` 换成每调用快照（`connect.CallInfo` 的 API 是 `*connect.Header`，改不动）；对 `headers` 帧按 credit 收费（控制帧不占窗口，会把协议改成流控的一部分）；注册失败只 `release()` 依赖 `Shutdown` 的等待（定时器仍持有 ctx）；对日志做全局限流（属于部署侧日志策略，库内限流会让排障丢证据）。
 
+## ADR-047 状态机不变量先行；结构性重构排到 1.0 后
+
+**背景**：第三方在 2026-12-08 给出一份复杂度评审（脚本近似度量，基线 `f7d3940`），列出 8 条结构建议，并指出两端状态字段膨胀：`clientStream` 约 60 个字段（11 bool、5 `sync.Once`、4 chan）、`serverStream` 约 48 个、`Mount` 149 行、`newServerUnaryCall` 112 行，估计重构可省 400–500 行。按 `5e15a9d` 复核，量级成立（59/45/150/119），但三处结论已过时：N1–N8 已由 P18-F2 与 P18-G2 全部关闭；「缺 `inbox`」不成立（`frame_queue.go` 的 `frameQueue` 就是有界队列 + 溢出一次唤醒 + 不阻塞 demux）；「28/28 变异」也过时（当时已是 36/36）。
+
+真正的问题不是字段数量，而是**字段之间的关系只存在于作者脑内**。两端各有 5 条以上终止入口，每条自行决定清不清队列、动不动 `recv` 计数、置不置 `peerEnded`/`aborted`；行为测试只证明「这条序列能走通」，不会在两行写点被调换的交错上采样。建议 #7（删 `armed`/`cleanupPending`）恰好打在这个盲区上：这两个字段守的是「`attach` 之后、`StreamStarted`/保活/goroutine 启动之前就有人 `Close`/`Shutdown`」的窗口，删掉要靠新的并发终止用例兜底，而不是靠静态观察。
+
+**决策**：
+
+1. **先钉不变量，再谈结构**：新增 `invariants_test.go`，只加测试，不改生产代码。检查方式是锁内一次快照、锁外断言等式与蕴含（客户端 CI-1…CI-11、服务端 SI-1…SI-6，见 `state-invariants.md`）。两条刻意不成立的关系（本地终止不回滚 `recv`、失败路径的 `end` 不 flush headers）写进该文档而不是断言。
+2. **8 条建议逐条裁决**：#1 `inbox` 已由 `frameQueue` 覆盖，只剩 `pump`/`latch` 的小收益；#2 共享 `flowCore` 与 ADR-039 冲突，必须显式 supersede 才能重开，且只拆 `recvFlow`/`sendFlow`，不合并 `handleInbound`/`receiveOne`；#3（一元与帧式共用信封校验）采纳并排第一，前置是先有跨路径一致性用例；#4（客户端 `terminateLocked`）采纳，只抽公共前缀；#5（`poolSub`）采纳；#6（拆长函数）最低优先；#7 在 1.0 前否决；#8 并入 ADR-045 已登记的 `C8#6`（指标参数惰性构造）。顺序、前置与验收见 `optimization-plan.md`。
+3. **每步都要重锚定变异**：38 条变异中 9 条在 `client_stream.go`、7 条在 `unary_server.go`、6 条在 `server_stream.go`，#2/#3/#4/#8 正好重写这些片段。每次重构的真实成本是「改代码 + 重写 `find` + 默认与夜间两份证据」，不是一次提交。
+
+**证据**：`invariants_test.go` 四条用例（6 条客户端终止路径、24 轮四路并发终止、4 条服务端终止路径、逐次 `Receive` 采样）在 `-race` 下通过；两条新变异各自被对应用例杀死（删 `receiveOne` 的 `recv.dequeue()` 后 `received-dequeued` 与队列脱钩；删 `peerCanceled` 的 `aborted = true` 后服务端对已取消的对端发出 end 帧）。`trustlab` 新增门禁 `state-invariants`、claim `C25` 与这两条变异，默认规格 `min_valid_mutants` 36 → 38，夜间 6 → 8。
+
+**做不到的部分**：不变量检查的是「实现自洽」，不是协议合规性证明；不覆盖 `sync.Once` 内部状态、goroutine 与堆泄漏（那是 `goleak` 与 `testgate` 的职责），也不覆盖跨机器时序。采样只发生在测试驱动到的交错上，未被驱动的写点仍是盲区。
+
+**已否决**：把状态机改成显式 `state` 枚举（`ready && sendClosed && !terminal` 与 `opened && !ready && sendClosed` 都是合法格，枚举会把合法格压成非法格）；先做大重构再补测试（评审的前提「N1–N8 未修」已不成立，重构还会同时移动测试与变异锚点）；删 `armed`/`cleanupPending`（见上）。
+
 ---
 
 ## 问题与裁决
