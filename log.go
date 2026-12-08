@@ -15,6 +15,7 @@
 package connectnats
 
 import (
+	"fmt"
 	"unicode/utf8"
 
 	"connectrpc.com/connect/v2"
@@ -30,6 +31,7 @@ const (
 	msgDroppedStatus   = "connectnats: dropping status for an invalid reply inbox"
 	msgMicroError      = "connectnats: dropping micro discovery response"
 	msgPublishFailure  = "connectnats: failed to publish a control frame"
+	msgDroppedMetadata = "connectnats: dropping unrepresentable response metadata"
 	msgShutdownResidue = "connectnats: shutdown timed out with calls still running"
 	msgMemoryBudget    = "connectnats: default memory budget is large"
 )
@@ -43,6 +45,11 @@ const logProtocolFieldMaxBytes = 256
 // logTruncationMark ends a field the logger cut. It counts toward the limit, so
 // a truncated field never exceeds its budget.
 const logTruncationMark = "..."
+
+// logStackMaxBytes bounds a panic stack. A real stack is a few KiB; a handler
+// that panics after deep recursion can produce far more, and the stack is
+// written on every occurrence.
+const logStackMaxBytes = 1 << 14
 
 // truncateLogValue cuts value to limit bytes on a UTF-8 boundary and marks the
 // cut, so operators can tell a real value from a shortened one.
@@ -82,8 +89,8 @@ func (o *options) logProtocolError(streamID, procedure, subject string, err erro
 
 // logPanic records a recovered handler panic with its stack. The panic value is
 // logged locally and never sent to the peer; the peer only sees CodeInternal.
-// The identity fields are bounded like logProtocolError's: an unregistered
-// procedure still comes from the peer, and a panic record must not become a
+// Every field is bounded: the identity fields come from the peer, and the panic
+// value can echo a whole request payload, so a panic record must not become a
 // log-amplification vector.
 func (o *options) logPanic(streamID, procedure, subject string, recovered any, stack []byte) {
 	if o == nil || o.logger == nil {
@@ -94,14 +101,15 @@ func (o *options) logPanic(streamID, procedure, subject string, recovered any, s
 		"stream", truncateLogValue(streamID, logProtocolFieldMaxBytes),
 		"procedure", truncateLogValue(procedure, logProtocolFieldMaxBytes),
 		"subject", truncateLogValue(subject, logProtocolFieldMaxBytes),
-		"panic", recovered,
-		"stack", string(stack),
+		"panic", truncateLogValue(fmt.Sprint(recovered), errorFieldMaxBytes),
+		"stack", truncateLogValue(string(stack), logStackMaxBytes),
 	)
 }
 
 // logCallbackPanic records a panic recovered from a user-supplied Metrics
 // callback. The callback name says which one fired; the panic value and stack
-// are logged locally and never sent to a peer.
+// are logged locally and never sent to a peer, and both are bounded like
+// logPanic's: a callback can panic with a message built from the call's data.
 func (o *options) logCallbackPanic(where string, recovered any, stack []byte) {
 	if o == nil || o.logger == nil {
 		return
@@ -109,19 +117,25 @@ func (o *options) logCallbackPanic(where string, recovered any, stack []byte) {
 	o.logger.Error(
 		msgCallbackPanic,
 		"callback", where,
-		"panic", recovered,
-		"stack", string(stack),
+		"panic", truncateLogValue(fmt.Sprint(recovered), errorFieldMaxBytes),
+		"stack", truncateLogValue(string(stack), logStackMaxBytes),
 	)
 }
 
 // logMicroError records a discovery response that could not be encoded or
 // published. Discovery is best-effort: the data path and the service's call
-// bookkeeping are unaffected, so this is a warning rather than an error.
+// bookkeeping are unaffected, so this is a warning rather than an error. The
+// subject comes from the $SRV.> wildcard subscription, so it is peer-chosen and
+// bounded like the rest.
 func (o *options) logMicroError(subject string, err error) {
 	if o == nil || o.logger == nil {
 		return
 	}
-	o.logger.Warn(msgMicroError, "subject", subject, "error", err.Error())
+	o.logger.Warn(
+		msgMicroError,
+		"subject", truncateLogValue(subject, logProtocolFieldMaxBytes),
+		"error", truncateLogValue(err.Error(), errorFieldMaxBytes),
+	)
 }
 
 // logControlPublishFailure records a headers or end frame whose publish failed.
@@ -138,6 +152,25 @@ func (o *options) logControlPublishFailure(streamID, procedure, kind string, err
 		"procedure", truncateLogValue(procedure, logProtocolFieldMaxBytes),
 		"frame", kind,
 		"error", truncateLogValue(err.Error(), errorFieldMaxBytes),
+	)
+}
+
+// logDroppedMetadata records one response header or trailer that cannot be
+// represented on the wire. Dropping it keeps the response itself deliverable: a
+// naming mistake in the handler must not fail a successful call with a code
+// that blames the caller. The name is handler-supplied and quoted again by the
+// reason, so both are bounded.
+func (o *options) logDroppedMetadata(streamID, procedure, kind, name, reason string) {
+	if o == nil || o.logger == nil {
+		return
+	}
+	o.logger.Warn(
+		msgDroppedMetadata,
+		"stream", truncateLogValue(streamID, logProtocolFieldMaxBytes),
+		"procedure", truncateLogValue(procedure, logProtocolFieldMaxBytes),
+		"kind", kind,
+		"name", truncateLogValue(name, logProtocolFieldMaxBytes),
+		"error", truncateLogValue(reason, errorFieldMaxBytes),
 	)
 }
 

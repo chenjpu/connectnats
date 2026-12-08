@@ -390,9 +390,9 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 
 ---
 
-## 9. 第三轮体检（2026-12-08）
+## 9. 第三、四轮体检（2026-12-08）
 
-范围：全部生产代码（31 个文件 / 9 678 行）与测试（70 个文件 / 22 791 行）通读，重点是规范、安全、逻辑错误三者交叉的位置。结论：无 `Critical`/`High`；一项中级可观测性缺陷（F1）与四项低危/可选（F2–F5），F1–F5 同批修复。
+范围：全部生产代码（31 个文件 / 9 678 行）与测试（70 个文件 / 22 791 行）通读，重点是规范、安全、逻辑错误三者交叉的位置；第四轮增量复核批次 M 并补查响应元数据编码与日志封顶。结论：无 `Critical`/`High`；第三轮一项中级可观测性缺陷（F1）与四项低危/可选（F2–F5），第四轮三项低危（F6–F8），均同批修复。
 
 | ID | 级别 | 位置 | 问题 | 处置 |
 |---|---|---|---|---|
@@ -401,7 +401,12 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | F3 | 低（防御） | `unary_client.go` `deliver` | 第二条响应被静默丢弃，无任何计数 | 已修（保守）：只计 `duplicateResponses`，不改变对端可见行为、不终止 |
 | F4 | 低（注释） | `unary_client.go` `Receive` | 校验失败的分支为什么不发 cancel 没有说明 | 已修：补注释（对端已产出唯一响应，`publishCancel` 也会跳过） |
 | F5 | 低（日志） | `log.go` `logPanic`/`logControlPublishFailure` | 身份字段与 error 未截断，是日志放大面 | 已修：三个身份字段过 `logProtocolFieldMaxBytes`，error 过 `errorFieldMaxBytes` |
+| F6 | 低（一致性） | `unary_server.go` `writeTrailers` | 只校验 trailer 的键；同一个 handler 写的 CRLF 值在 header 上报错、在 trailer 上被 nats.go 静默改写，与帧路径的严格校验也不一致 | 已修：键与值都校验，无法表示的条目逐条丢弃并记 `msgDroppedMetadata` |
+| F7 | 低（错误归属） | `unary_server.go` `Send` → `finishSend` | 非法 trailer 名让成功响应在发布前失败，客户端收到 `InvalidArgument`（实为服务端 bug） | 已修（与 F6 同批）：`writeTrailers` 不再返回错误，响应照发 |
+| F8 | 低（日志） | `log.go`、`server_dispatch.go`、`unary_server.go` | F5 只封了身份字段；`panic` 值（可含 4 MiB 回显）、`stack`、`logCallbackPanic`、`logMicroError`、两处非法 reply inbox 的 `subject` 仍无界 | 已修：panic 值 1 KiB、栈 16 KiB，其余字段过 `truncateLogValue` |
 
 撤回项：初判「`streamStarted` 缺 panic 守卫」不成立——`metrics.go` 的 `recoverCallback` 已覆盖所有回调。
 
 验证：`TestUnaryStatusPublishFailureIsLoggedAndCounted`、`TestUnaryTrailerNameFailureKeepsStatus`、`TestUnarySecondResponseIsCounted`；`trustlab` 规格锚点因 `log.go` 出现两处相同片段而改为带 `msgProtocolError` 前缀的唯一锚点（变异数不变，仍 39）。
+
+第四轮补充：`TestUnaryResponseMetadataIsDropped`、`TestPanicLogIsBounded`；`TestUnaryTrailerNameFailureKeepsStatus` 改为断言 `msgDroppedMetadata`。未修观察（记录在 `decisions.md`）：`cancelFromPeer` 不检查 `finishing`；运行时拒绝的 WARN 里 `stream` 可为空。

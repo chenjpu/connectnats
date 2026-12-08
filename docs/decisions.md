@@ -1668,6 +1668,20 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 **证据**：`unary_server.go` 的 `publishStatus`、`finish`、`finishSend`、`abortWith`、`rejectUnary`；`log.go` 的 `logPanic` 与 `logControlPublishFailure` 字段截断；`TestUnaryStatusPublishFailureIsLoggedAndCounted`、`TestUnaryTrailerNameFailureKeepsStatus`、`TestUnarySecondResponseIsCounted`。
 
+### 响应元数据尽力而为、日志字段统一封顶（第四轮体检 F6–F8，2026-12-08）
+
+**裁定**：一元响应的 header/trailer 无法表示为 NATS header 时（名字非法，或值含 CR/LF/NUL），逐条丢弃并记 WARN（`connectnats: dropping unrepresentable response metadata`），响应照发；同时把日志封顶补齐到 `logPanic` 的 `panic`/`stack`、`logCallbackPanic`、`logMicroError` 与两处「非法 reply inbox」WARN 的 `subject`。
+
+**理由**：`writeTrailers` 此前经 `encodeMetadata` 校验 header 的键与值，却只校验 trailer 的键。同一个 handler 设置的 CRLF 值在 `Connect-Res-*` 上报 `InvalidArgument`、在 `Connect-Trailer-*` 上被 nats.go 静默改写成空格；帧路径在客户端对 `end` 的 trailer 值却是严格校验并返回 `InvalidArgument`。更糟的是成功路径上这条错误会让 `Send` 在发布前失败，把一条本可成功的调用判成 `InvalidArgument`——把服务端 handler 的命名 bug 说成调用方参数错。逐条丢弃 + WARN 让两个形态、两个方向的取向一致，失败面收窄为「元数据缺失」这一条可观测事实。
+
+日志侧：F5 只封了 `logPanic` 的 256 B 身份字段，最大的 `panic` 值（handler 可回显 4 MiB 请求内容）与 `debug.Stack()`（深递归下无实际上限）反而没封；`logCallbackPanic` 是同一形状却完全没封；`logMicroError` 的 subject 来自 `$SRV.>` 通配订阅、由对端选；两处「非法 reply inbox」的 `subject` 本身就是「非法才被丢弃」的对端字段。统一过 `truncateLogValue`：身份字段 256 B、错误与 panic 值 1 KiB、栈 16 KiB。
+
+**边界**：丢弃是逐条的，合法条目照常写出；`publishFailures` 仍只统计状态响应本身发布失败（`frame=status`），元数据丢弃不计入。不改变 wire 格式，不新增 API；状态发布失败记录仍用 `stream`/`procedure`/`frame`，新增的元数据丢弃记录用 `stream`/`procedure`/`kind`/`name`/`error`，所有值都有上限。已知不再修：`cancelFromPeer` 不检查 `finishing`（只在极窄竞态里影响 Metrics 的 code 选择与一次无效发布）；运行时拒绝的 WARN 里 `stream` 可为空（reply 未校验前不解析 token）。
+
+**证据**：`TestUnaryResponseMetadataIsDropped`、`TestUnaryTrailerNameFailureKeepsStatus`、`TestPanicLogIsBounded`；`log.go`、`unary_server.go`、`server_dispatch.go`。
+
+**取代**：上一条 ADR（第三轮 F1/F3）中「trailer 名非法时只丢 trailer、状态照发，日志记 `frame="trailers"`」的处理方式。现在元数据丢弃由 `writeTrailers` 自行完成并记 `msgDroppedMetadata`，不再产生 `frame=trailers` 的发布失败记录；状态发布本身的 `frame=status` 记录不变。
+
 
 
 

@@ -328,12 +328,10 @@ func (c *serverUnaryCall) writeStatus(err *connect.Error) error {
 		payload = nil
 	}
 	// Trailers travel as headers, exactly as they do on the success path; the
-	// body carries only the error so details and message survive. An invalid
-	// trailer name still lets the status through: dropping the trailers is
-	// better than withholding the error, but it must not disappear silently.
-	if err := c.writeTrailers(header); err != nil {
-		c.opts.logControlPublishFailure(c.streamID, c.spec.Procedure, "trailers", err)
-	}
+	// body carries only the error so details and message survive. Metadata the
+	// wire cannot carry is dropped inside writeTrailers with a warning, so the
+	// status still reaches the peer.
+	c.writeTrailers(header)
 	return c.conn.PublishMsg(&nats.Msg{Subject: c.respInbox, Header: nats.Header(header), Data: payload})
 }
 
@@ -426,9 +424,7 @@ func (c *serverUnaryCall) Send(msg any) error {
 	if stats.CompressedSize > 0 {
 		setHeaderBool(header, headerCompressed, true)
 	}
-	if err := c.writeTrailers(header); err != nil {
-		return c.finishSend(err)
-	}
+	c.writeTrailers(header)
 	if err := c.conn.PublishMsg(&nats.Msg{
 		Subject: c.respInbox,
 		Header:  nats.Header(header),
@@ -471,19 +467,37 @@ func (c *serverUnaryCall) finishSend(cause error) error {
 }
 
 // writeTrailers adds response metadata and trailers to header. Trailer keys
-// carry a reserved prefix so one message can hold both.
-func (c *serverUnaryCall) writeTrailers(header map[string][]string) error {
-	if err := encodeMetadata(c.info.ResponseHeader(), headerResponsePrefix, header); err != nil {
-		return err
-	}
-	for key, values := range c.info.ResponseTrailer().All() {
-		canonical, ok := canonicalHeaderName(key)
-		if !ok {
-			return errorf(connect.CodeInvalidArgument, "trailer name %q is not a valid header name", key)
+// carry a reserved prefix so one message can hold both. An entry the wire cannot
+// carry (an invalid name, or CR/LF/NUL in a value) is dropped with a warning
+// instead of failing the call: the response is the point, and a naming mistake
+// in the handler must not surface to the caller as an InvalidArgument. The frame
+// path likewise drops trailer keys it cannot represent.
+func (c *serverUnaryCall) writeTrailers(header map[string][]string) {
+	add := func(prefix, kind string, src *connect.Header) {
+		for key, values := range src.All() {
+			canonical, ok := canonicalHeaderName(key)
+			if !ok {
+				c.opts.logDroppedMetadata(c.streamID, c.spec.Procedure, kind, key, "not a valid header name")
+				continue
+			}
+			representable := true
+			for _, value := range values {
+				if !validHeaderValue(value) {
+					representable = false
+					break
+				}
+			}
+			if !representable {
+				c.opts.logDroppedMetadata(c.streamID, c.spec.Procedure, kind, canonical, "value contains CR, LF, or NUL")
+				continue
+			}
+			value := make([]string, len(values))
+			copy(value, values)
+			header[prefix+canonical] = value
 		}
-		header[headerTrailerPrefix+canonical] = append([]string(nil), values...)
 	}
-	return nil
+	add(headerResponsePrefix, "header", c.info.ResponseHeader())
+	add(headerTrailerPrefix, "trailer", c.info.ResponseTrailer())
 }
 
 // cancelFromPeer records that the client cancelled. Only the replica that holds
@@ -731,7 +745,11 @@ func (s *Service) dispatchUnary(service string, msg *nats.Msg) {
 func (s *Service) rejectUnary(reply, streamID, procedure string, err error) {
 	if invalid := validateInbox(s.opts.inboxPrefix, reply, serverToClient); invalid != nil {
 		if s.opts.logger != nil {
-			s.opts.logger.Warn(msgDroppedStatus, "subject", reply, "error", invalid.Error())
+			s.opts.logger.Warn(
+				msgDroppedStatus,
+				"subject", truncateLogValue(reply, logProtocolFieldMaxBytes),
+				"error", truncateLogValue(invalid.Error(), errorFieldMaxBytes),
+			)
 		}
 		return
 	}

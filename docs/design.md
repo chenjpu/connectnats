@@ -509,7 +509,7 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 
 > `Server.Call` 的签名是 `Call(ctx, procedure string, info *CallInfo, stream ServerStream) error`（`connect.go:348`）——不接收 `Spec`，`CallInfo` 由传输层构造。`Procedure` 必须与 `CallInfo.Spec.Procedure` 一致。
 
-**单消息一元**不进入上述步骤：`dispatchUnary` 直接在方法 subject 的 queue group 回调里校验请求 header（版本、`Connect-Procedure`、`Connect-Stream-Type`、codec/编码与 `Reply` 合法性）、占用并发名额、构造 `CallInfo` 并调用 `server.Call`；handler 的 `Send` 或错误被写成那条唯一响应，然后释放名额与 `cancelRoutes` 条目。它没有 `ready`、`routeToken`、`reqInbox`、credit 或 keepalive。这条唯一响应没有重试，也没有 end 帧通道：发布失败不改变对端可见行为，但会写一条 `msgPublishFailure` WARN 并计入该调用的发布失败数，`StreamEnded` 仍报 handler 的终态。
+**单消息一元**不进入上述步骤：`dispatchUnary` 直接在方法 subject 的 queue group 回调里校验请求 header（版本、`Connect-Procedure`、`Connect-Stream-Type`、codec/编码与 `Reply` 合法性）、占用并发名额、构造 `CallInfo` 并调用 `server.Call`；handler 的 `Send` 或错误被写成那条唯一响应，然后释放名额与 `cancelRoutes` 条目。它没有 `ready`、`routeToken`、`reqInbox`、credit 或 keepalive。这条唯一响应没有重试，也没有 end 帧通道：发布失败不改变对端可见行为，但会写一条 `msgPublishFailure` WARN 并计入该调用的发布失败数，`StreamEnded` 仍报 handler 的终态。响应元数据里无法表示为 header 的条目（名字非法，或值含 CR/LF/NUL）逐条丢弃并记 WARN，响应照发。
 
 ### 6.3 ServerStream
 

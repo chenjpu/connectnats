@@ -167,7 +167,11 @@ func (s *Service) rejectOpen(msg *nats.Msg, err error) {
 func (s *Service) reject(reply string, err error) {
 	if invalid := validateInbox(s.opts.inboxPrefix, reply, serverToClient); invalid != nil {
 		if s.opts.logger != nil {
-			s.opts.logger.Warn(msgDroppedEnd, "subject", reply, "error", invalid.Error())
+			s.opts.logger.Warn(
+				msgDroppedEnd,
+				"subject", truncateLogValue(reply, logProtocolFieldMaxBytes),
+				"error", truncateLogValue(invalid.Error(), errorFieldMaxBytes),
+			)
 		}
 		return
 	}

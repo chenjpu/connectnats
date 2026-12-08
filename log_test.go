@@ -155,6 +155,31 @@ func TestLoggerRecordsHandlerPanic(t *testing.T) {
 	)
 }
 
+// TestPanicLogIsBounded pins the size bound on a panic record: a handler that
+// panics with a request-derived string, or after deep recursion, must not turn
+// one call into a multi-megabyte log line.
+func TestPanicLogIsBounded(t *testing.T) {
+	t.Parallel()
+	logs := &syncBuffer{}
+	opts := &options{logger: slog.New(slog.NewTextHandler(logs, nil))}
+	opts.logPanic(
+		"stream",
+		testPingProcedure,
+		"subject",
+		strings.Repeat("x", 4<<20),
+		[]byte(strings.Repeat("y", 256<<10)),
+	)
+	const wantAtMost = 32 << 10
+	if got := len(logs.String()); got > wantAtMost {
+		t.Fatalf("panic record is %d bytes, want at most %d", got, wantAtMost)
+	}
+	requireLogged(t, logs.String(),
+		`msg="`+msgHandlerPanic+`"`,
+		"panic="+strings.Repeat("x", 64),
+		logTruncationMark,
+	)
+}
+
 // TestLoggerRecordsClientProtocolError checks the client half: a frame that is
 // not Connect framing at all aborts the call with Internal and is logged with
 // the stream, procedure, and subject the client knows.
