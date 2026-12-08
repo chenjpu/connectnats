@@ -64,7 +64,7 @@
 | ID | 问题 | 来源 | 处置 | 状态 |
 |---|---|---|---|---|
 | R-P2-01 | `Transport.Close` 可能无限等待；`poolRejection` 同类型旧错误会误判；丢包检测只在下一消息到达时；`NewTransport` flush 忽略调用方 ctx；双状态来源与注释矛盾 | 外部 C7 | 文档写明 `Close` 无超时、慢消费者爆炸半径与单连接口径；`poolRejection`/丢包检测/`NewTransportContext` 留 1.0 后（ADR-045） | 部分修 |
-| R-P2-02 | 流控逻辑两端复制、`clientStream` 状态机分散、长函数 | 外部 C8 | 已抽出 `awaitCredit`（`stall.go`）、`recvWindow.stampOutstandingCredit`（`flow.go`）、`frameQueue`（`frame_queue.go`）三处机械重复；`sendLocked`/`receiveOne`/`handleInbound` 的对偶状态机刻意保留（ADR-039）；长函数留 1.0 后 | 部分修 |
+| R-P2-02 | 流控逻辑两端复制、`clientStream` 状态机分散、长函数 | 外部 C8 | 已抽出 `awaitCredit`（`stall.go`）、`recvWindow.stampOutstandingCredit`（`flow.go`）、`frameQueue`（`frame_queue.go`）三处机械重复；`sendLocked`/`receiveOne`/`handleInbound` 的对偶状态机刻意保留（ADR-039）；终止入口收敛（ADR-047 #4）提前到 1.0 前，长函数与其余结构项留 1.0 后 | 部分修 |
 | R-P2-03 | 每次一元调用多一个 `watchContext` goroutine | 外部 P1 | 1.0 后可换 `context.AfterFunc`，先基准 | 1.0 后 |
 | R-P2-04 | `runPool` 每条消息读 `Dropped()`（订阅锁争用） | 外部 P2 | 先 profile 证明，未证明前不改 | 1.0 后 |
 | R-P2-05 | 单连接吞吐瓶颈更可能是 nats.go 读协程，而非 `runPool` | 外部 P3 | 文档补「一个 Transport = 一条连接 + 一个读协程」+ 慢消费者共享池队列的爆炸半径；饱和基准见 `transport_bench_test.go` | 已修 |
@@ -242,15 +242,17 @@
 |---|---|
 | H-1 | 新增 `invariants_test.go`：锁内一次采样 `clientStream`/`serverStream`，锁外断言 CI-1…CI-11、SI-1…SI-6（见 `docs/state-invariants.md`）；只加测试，不改生产代码 |
 | H-2 | 两条刻意偏差不写成断言：本地终止不回滚 `recv` 计数；`timeout`/`abortWith`/`keepaliveIdleExpired` 发的 `end` 不先 flush headers |
-| H-3 | 第三方复杂度评审 8 条建议逐条裁决：#3 优先、#4 次之、#5 采纳、#6 最低优先、#2 需 supersede ADR-039、#7 1.0 前否决、#8 并入 `C8#6`、#1 的 `inbox` 已由 `frameQueue` 覆盖（`docs/optimization-plan.md`、ADR-047） |
+| H-3 | 第三方复杂度评审 8 条建议逐条裁决，按「是否能让 1.0 的承诺失效」切分：#3（信封校验单一实现）与 #4（`terminateLocked`）提到 1.0 前；#1/#5/#6 纯去重、#2 需 supersede ADR-039、#8 并入 `C8#6`，全部排到 1.0 后并带硬触发；#7 否决（`docs/optimization-plan.md`、ADR-047） |
 
-状态：测试已做（2026-12-08）；结构性重构全部排到 1.0 后，触发条件与验收见 `optimization-plan.md` §3。不变量只证明实现自洽，不覆盖跨机器时序、`sync.Once` 内部状态与泄漏（后者由 `goleak`/`testgate` 负责）。
+状态：不变量测试已做（2026-12-08）；#3、#4 排入 1.0 前（尚未动工），其余重构排到 1.0 后，触发条件与验收见 `optimization-plan.md` §3.1/§3.2。不变量只证明实现自洽，不覆盖跨机器时序、`sync.Once` 内部状态与泄漏（后者由 `goleak`/`testgate` 负责）。
 
 提交：`test: pin stream state invariants`
 
 ### P18-G 1.0 后（登记，不阻塞）
 
 `C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
+
+ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#3）提到 1.0 前（见 `optimization-plan.md` §3.1）；本节其余项仍为 1.0 后。
 
 每项在 `decisions.md` 记一条「为什么现在不做 + 触发条件」，避免被误读为遗漏。
 
@@ -344,4 +346,4 @@
 - 默认规格变异 38/38 杀死、逃逸率 0；夜间 8/8；两份 `verify` pass。
 - `HEAD` 有对应证据目录；工作树干净；所有新提交签名。
 - `decisions.md`、`protocol.md`、`README`、发布清单、三份评审状态头互不矛盾。
-- 台账每行状态为 `已修`/`部分修（剩余项已标 1.0 后）`/`已裁决不修`/`1.0 后`，无 `待办` 遗留（1.0 范围外除外）。
+- 台账每行状态为 `已修`/`部分修（剩余项已标 1.0 前或 1.0 后）`/`已裁决不修`/`1.0 前`/`1.0 后`，无 `待办` 遗留（1.0 范围外除外）。

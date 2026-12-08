@@ -891,7 +891,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 **已否决**：只在锁内合并、不加封口（应用侧读取本来就不经过这把锁，N4 的竞态仍在）；把 `ResponseHeader` 换成每调用快照（`connect.CallInfo` 的 API 是 `*connect.Header`，改不动）；对 `headers` 帧按 credit 收费（控制帧不占窗口，会把协议改成流控的一部分）；注册失败只 `release()` 依赖 `Shutdown` 的等待（定时器仍持有 ctx）；对日志做全局限流（属于部署侧日志策略，库内限流会让排障丢证据）。
 
-## ADR-047 状态机不变量先行；结构性重构排到 1.0 后
+## ADR-047 状态机不变量先行；只把两处与正确性相关的重构提前
 
 **背景**：第三方在 2026-12-08 给出一份复杂度评审（脚本近似度量，基线 `f7d3940`），列出 8 条结构建议，并指出两端状态字段膨胀：`clientStream` 约 60 个字段（11 bool、5 `sync.Once`、4 chan）、`serverStream` 约 48 个、`Mount` 149 行、`newServerUnaryCall` 112 行，估计重构可省 400–500 行。按 `5e15a9d` 复核，量级成立（59/45/150/119），但三处结论已过时：N1–N8 已由 P18-F2 与 P18-G2 全部关闭；「缺 `inbox`」不成立（`frame_queue.go` 的 `frameQueue` 就是有界队列 + 溢出一次唤醒 + 不阻塞 demux）；「28/28 变异」也过时（当时已是 36/36）。
 
@@ -900,7 +900,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 **决策**：
 
 1. **先钉不变量，再谈结构**：新增 `invariants_test.go`，只加测试，不改生产代码。检查方式是锁内一次快照、锁外断言等式与蕴含（客户端 CI-1…CI-11、服务端 SI-1…SI-6，见 `state-invariants.md`）。两条刻意不成立的关系（本地终止不回滚 `recv`、失败路径的 `end` 不 flush headers）写进该文档而不是断言。
-2. **8 条建议逐条裁决**：#1 `inbox` 已由 `frameQueue` 覆盖，只剩 `pump`/`latch` 的小收益；#2 共享 `flowCore` 与 ADR-039 冲突，必须显式 supersede 才能重开，且只拆 `recvFlow`/`sendFlow`，不合并 `handleInbound`/`receiveOne`；#3（一元与帧式共用信封校验）采纳并排第一，前置是先有跨路径一致性用例；#4（客户端 `terminateLocked`）采纳，只抽公共前缀；#5（`poolSub`）采纳；#6（拆长函数）最低优先；#7 在 1.0 前否决；#8 并入 ADR-045 已登记的 `C8#6`（指标参数惰性构造）。顺序、前置与验收见 `optimization-plan.md`。
+2. **8 条建议逐条裁决，按「是否能让 1.0 的承诺失效」切分**：`#3`（一元与帧式共用信封校验）与 `#4`（客户端 `terminateLocked`）在 **1.0 前**完成——前者守住输入边界这条安全承诺（E 批加限值时两处各改一遍，漂移真实发生过），后者守住终止原因的唯一性（四条终止入口各写一遍 sticky 语义与队列清空，新增入口就可能绕过 CI-3/CI-4）。其余：#1 的 `inbox` 已由 `frameQueue` 覆盖，只剩 `pump`/`latch`；#2 共享 `flowCore` 与 ADR-039 冲突，必须显式 supersede 才能重开，且只拆 `recvFlow`/`sendFlow`，不合并 `handleInbound`/`receiveOne`；#5（`poolSub`）、#6（拆长函数）是纯去重；#7 否决；#8 并入 ADR-045 已登记的 `C8#6`。这些排到 1.0 后，每项都带硬触发条件与验收（`optimization-plan.md` §3.2），不允许「以后再说」变成不做。
 3. **每步都要重锚定变异**：38 条变异中 9 条在 `client_stream.go`、7 条在 `unary_server.go`、6 条在 `server_stream.go`，#2/#3/#4/#8 正好重写这些片段。每次重构的真实成本是「改代码 + 重写 `find` + 默认与夜间两份证据」，不是一次提交。
 
 **证据**：`invariants_test.go` 四条用例（6 条客户端终止路径、24 轮四路并发终止、4 条服务端终止路径、逐次 `Receive` 采样）在 `-race` 下通过；两条新变异各自被对应用例杀死（删 `receiveOne` 的 `recv.dequeue()` 后 `received-dequeued` 与队列脱钩；删 `peerCanceled` 的 `aborted = true` 后服务端对已取消的对端发出 end 帧）。`trustlab` 新增门禁 `state-invariants`、claim `C25` 与这两条变异，默认规格 `min_valid_mutants` 36 → 38，夜间 6 → 8。

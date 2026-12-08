@@ -1,10 +1,10 @@
-# 复杂度评审与重构计划（1.0 后）
+# 复杂度评审与重构计划
 
 | 项目 | 内容 |
 |---|---|
 | 来源 | 2026-12-08 第三方复杂度评审（按 `f7d3940` 基线用脚本近似，非 `gocyclo`；沙箱无 Go 工具链） |
 | 复核基线 | `5e15a9d`（P18-G2 后） |
-| 状态 | 计划；1.0 前**不落任何重构代码**，仅本批的不变量测试（`state-invariants.md`）已实施 |
+| 状态 | 计划。**1.0 前只做两项与正确性相关的收敛（#3、#4）**，其余全部 1.0 后并带硬触发；不变量测试（`state-invariants.md`）已实施 |
 | 裁决 | `decisions.md` ADR-047 |
 | 记账 | `code-review-tracker.md` §3 `P18-H` |
 
@@ -30,29 +30,44 @@
 
 | # | 建议 | 判定 | 理由与边界 |
 |---|---|---|---|
-| 1 | 抽 `inbox` + `latch` | 部分已实现 | `inbox` 已由 `frameQueue` 覆盖；`latch` 与 `pump` 归 1.0 后可选微重构，收益约 40 行。`settled`/`finished` 保留 `Once` 是有意的（重入安全由 `cleanup` 的 `claimed` 局部标志保证） |
-| 2 | 共享 `flowCore` | **需重开 ADR-039** | ADR-039 已否决「一个大 flow 结构体」，只共享 `awaitCredit`/`stampOutstandingCredit`/`frameQueue`。若重开，拆成 `recvFlow`/`sendFlow` 两个结构，**不**合并 `handleInbound`/`receiveOne`（两端终止语义不同） |
-| 3 | 一元与帧式共用信封校验 | 采纳（1.0 后优先） | 真实的双实现漂移风险：E 批加 `Connect-Window`/`Connect-Timeout-Ms` 上限时改了两处。前置条件是先写「同一 header map 在两条路径产生同一错误码与文案」的表驱动测试，再合并 |
-| 4 | 客户端终止收敛为 `terminateLocked` | 采纳（1.0 后第 2 步） | 只抽公共前缀（置终止态、快照 pending、清空、广播），三个尾部策略保留。本批不变量 CI-1…CI-4 已把 sticky 语义与队列清空钉住，重构才有「不改变行为」的机器证据 |
+| 1 | 抽 `inbox` + `latch` | 1.0 后（可选） | `inbox` 已由 `frameQueue` 覆盖；`latch` 与 `pump` 是纯去重，行为不变，收益约 40 行。`settled`/`finished` 保留 `Once` 是有意的（重入安全由 `cleanup` 的 `claimed` 局部标志保证） |
+| 2 | 共享 `flowCore` | 1.0 后（需重开 ADR-039） | ADR-039 已否决「一个大 flow 结构体」，只共享 `awaitCredit`/`stampOutstandingCredit`/`frameQueue`。若重开，拆成 `recvFlow`/`sendFlow` 两个结构，**不**合并 `handleInbound`/`receiveOne`（两端终止语义不同） |
+| 3 | 一元与帧式共用信封校验 | **1.0 前** | 输入边界是 1.0 明写的安全承诺，而这两条路径各有一份校验：E 批加 `Connect-Window`/`Connect-Timeout-Ms` 上限时就改了两处，漂移真实发生过。前置是先写「同一 header map 在两条路径产生同一错误码与文案」的表驱动测试，再合并 |
+| 4 | 客户端终止收敛为 `terminateLocked` | **1.0 前** | 四条终止入口（`Close`、`abort`、ctx、opening 宽限）各自重复 sticky 语义与队列清空，新增一条入口就可能绕过 CI-3/CI-4。只抽公共前缀（置终止态、快照 pending、清空、广播），三个尾部策略保留；不变量 CI-1…CI-4 已把语义钉住，重构才有「不改变行为」的机器证据 |
 | 5 | 响应池抽 `poolSub` | 采纳（1.0 后） | `openPoolSubscription` 已共用，剩余 `runPool`（相似度 0.98）与 `flushShutdown`（0.95）；收益约 50 行，且把 `Dropped()` 检查收敛到一处 |
-| 6 | 拆长函数 | 采纳（最低优先） | 不减行、不改行为；只在正好要改这几个函数时顺带做。`unary_server.go` 有 7 条变异锚点，独立为「拆函数」批次不划算 |
-| 7 | 删 `armed`/`cleanupPending` | **否决（1.0 前）** | 这两个字段是「`attach` 之后、`StreamStarted`/保活/goroutine 启动之前就有人 `Close`/`Shutdown`」窗口的守卫；`metrics-panic-*` 与 `opening-slot-early-release` 变异正打在这里。要动必须先有构造期并发终止的新测试，且归 1.0 后 |
+| 6 | 拆长函数 | 1.0 后（最低优先） | 不减行、不改行为；只在正好要改这几个函数时顺带做。`unary_server.go` 有 7 条变异锚点，独立为「拆函数」批次不划算 |
+| 7 | 删 `armed`/`cleanupPending` | **否决** | 这两个字段是「`attach` 之后、`StreamStarted`/保活/goroutine 启动之前就有人 `Close`/`Shutdown`」窗口的守卫；`metrics-panic-*` 与 `opening-slot-early-release` 变异正打在这里。要动必须先有构造期并发终止的新测试，收益为负 |
 | 8 | 抽 `callMetrics` | 并入既有项 | 与 ADR-045 的 `C8#6`（指标参数惰性构造，8 处调用点）是同一件事，不新开条目 |
 
-## 3. 执行顺序与前置条件
+## 3. 执行顺序与硬触发
 
-每步都按仓库既有节奏：一次签名提交 → 重锚定受影响的变异 → 默认 + 夜间两份证据 → `verify`。因此每次重构的真实成本是「改动 + 变异锚点 + 约 40 分钟机器时间」。
+判断标准不是「结构是否整齐」，而是**这处重复会不会让 1.0 的承诺失效**：输入边界（#3）与终止原因唯一性（#4）会，其余只影响维护成本。因此 1.0 前只做这两项。
+
+每步都按仓库既有节奏：一次签名提交 → 重锚定受影响的变异 → 默认 + 夜间两份证据 → `verify`。每次重构的真实成本是「改动 + 变异锚点 + 约 35 分钟机器时间」。
+
+### 3.1 1.0 前
 
 | 步 | 内容 | 前置 | 验收 |
 |---|---|---|---|
-| 0 | 已完成：不变量测试（本批） | — | gate `state-invariants` + claim `C25`；CI/SI 全部通过 |
+| 0 | 已完成：不变量测试 | — | gate `state-invariants` + claim `C25`；CI/SI 全部通过 |
 | 1 | #3 信封校验共用 | 跨路径一致性表驱动测试先绿 | 同一非法 header 在两条路径给出同一 `Code` 与文案；`wire.go`/`unary_server.go` 各自的变异仍被杀 |
-| 2 | #4 `terminateLocked` | 步 0 | 不变量测试全绿；`Close`/`abort`/`ctx`/`end` 四条路径的既有用例不改断言 |
-| 3 | #5 `poolSub` | 无 | 丢包检测单点化；`pool_test.go` 不改断言 |
-| 4 | #2 `recvFlow`/`sendFlow` | **新增 ADR supersede ADR-039** | credit 语义只有一份实现；两端变异各自仍有锚点；`flow_test.go`/`credit_test.go` 不改断言 |
-| 5 | #6 拆长函数 / #1 `latch` | 步 4 之后 | 圈复杂度下降可复算；不减行；不新增不变量例外 |
+| 2 | #4 `terminateLocked` | 步 0；与步 1 无依赖 | 不变量测试全绿且不改断言；`Close`/`abort`/`ctx`/`end` 四条路径的既有用例不改断言 |
 
-`#7` 不做；`#8` 并入 `C8#6`，随该条目一起处理。
+### 3.2 1.0 后（带硬触发）
+
+「1.0 后」不等于「以后再说」：每一项都有触发条件，没有触发条件就不作为独立批次开工，只在正好碰到它时顺带做。
+
+| 顺序 | 内容 | 硬触发 | 验收 |
+|---|---|---|---|
+| 3 | #1 `latch`/`pump` | 1.0 冻结后第一个功能批次之前 | 收益约 40 行；不新增不变量例外 |
+| 4 | #5 `poolSub` | 下一次要改 `runPool`/`flushShutdown` 之前 | 丢包检测单点化；`pool_test.go` 不改断言 |
+| 5 | #6 拆长函数 | 只在该函数本来就要改时顺带 | 圈复杂度下降可复算；不减行 |
+| 6 | #2 `recvFlow`/`sendFlow` | 新增 ADR supersede ADR-039，且 #3/#4 已落地 | credit 语义只有一份实现；两端变异各自仍有锚点；`flow_test.go`/`credit_test.go` 不改断言 |
+| — | #8 `callMetrics` | 随 `C8#6`（ADR-045）一起 | 不单独排期 |
+
+`#7` 不做，除非先有构造期并发终止的新用例；它的收益是负的（删的是正确代码）。
+
+另有一条跨批次硬约束：**冻结后若再次改动信封（新增 header、收紧限值），必须确认校验只有一处实现**——这正是 #3 排到 1.0 前的原因，不要在冻结后把它重新拆开。
 
 ## 4. 保护清单（评审同意、也与既有裁决一致）
 
@@ -70,9 +85,11 @@
 |---|---|
 | 变异的文本锚点 | 38 条中 9 条在 `client_stream.go`、7 条在 `unary_server.go`、6 条在 `server_stream.go`；建议 2/3/4/8 正好重写这些文件的核心片段，锚点必然要重写 |
 | 变异与源码的一致性 | 每次改完先跑 `trustlab check`；`find` 对不上会直接失败，不会拖到证据阶段 |
-| 证据 | 默认规格约 17 分钟、夜间约 12–15 分钟；纯文档/测试提交同样要重跑，因为源码锚点变了 |
+| 证据 | 默认规格约 17 分钟、夜间约 12–15 分钟，一轮「改动 + 重锚定 + 两份证据 + `verify`」约 35 分钟；纯文档/测试提交同样要重跑，因为 `sourcehash` 覆盖全部跟踪文件 |
 | 回归基线 | 每步前后 `go test -race -count=3 ./...`，重点 `state_matrix_test`、`termination_matrix_test`、`credit_test`、`flow_test`、`lifetime_test`、`opening_slot_test`、`single_shot_test`、`FuzzProtocolValidation` |
 
 ## 6. 结论
 
-评审方向对，但它按旧基线度量，且「先修 N1–N8 再做结构」的前提已经不成立。1.0 前只做零行为改动的不变量测试；结构性重构按上表顺序，从 `#3` 开始，`#2` 必须显式 supersede ADR-039，`#7` 不做。
+评审方向对，但它按旧基线度量，且「先修 N1–N8 再做结构」的前提已不成立。1.0 前的结构工作只保留两项：`#3`（信封校验单一实现）与 `#4`（终止入口收敛）——它们能让 1.0 的承诺失效，其余只影响维护成本。`#2` 必须显式 supersede ADR-039，`#7` 不做，`#1`/`#5`/`#6`/`#8` 带硬触发排到 1.0 后。
+
+因此 1.0 的质量口径是「已知的正确性风险为零 + 每一处剩余债务都有触发条件与验收标准」，不是「结构债清零」。在跨机器、网络分区、24h soak 仍未验证的阶段，把预算从覆盖面挪到纯去重是错误的方向。
