@@ -326,3 +326,34 @@ func TestCallbackPanicInStreamEndedIsContained(t *testing.T) {
 		return transport.opts.callbackPanics.Load() == 1
 	})
 }
+
+// TestProtocolErrorLogIsBounded stops a rejected frame from turning into an
+// arbitrarily large log line: the procedure in an open frame can be as large as
+// max_payload, and the error message quotes it a second time.
+func TestProtocolErrorLogIsBounded(t *testing.T) {
+	t.Parallel()
+	logs := &syncBuffer{}
+	opts := &options{logger: slog.New(slog.NewTextHandler(logs, nil))}
+	procedure := strings.Repeat("P", 1<<20)
+	opts.logProtocolError(
+		strings.Repeat("s", 4096),
+		procedure,
+		strings.Repeat("u", 4096),
+		errorf(connect.CodeInternal, "bad open frame: %q", procedure),
+	)
+
+	out := logs.String()
+	if len(out) > 4096 {
+		t.Fatalf("protocol error record = %d bytes, want at most 4096", len(out))
+	}
+	requireLogged(t, out,
+		"level=WARN",
+		`msg="`+msgProtocolError+`"`,
+		"code=internal",
+		strings.Repeat("P", 32),
+		logTruncationMark,
+	)
+	if strings.Contains(out, strings.Repeat("P", 1<<10)) {
+		t.Fatal("the untruncated procedure reached the log")
+	}
+}

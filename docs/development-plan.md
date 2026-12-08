@@ -577,6 +577,7 @@ go test -run Example ./...        # 文档示例可编译
 | V2-P18-F | P2 | 评审状态头与稳定 ID、ADR（tag/版本/`Shutdown`/配额）、README 已知限制、发布清单已知问题、供应链文件 | 文档互链一致；ADR 与代码同批；陈旧注释 grep 为空；`Mount` 内存上界 WARN 有测试；Actions 固定 SHA、`SECURITY.md`/`dependabot.yml` 入库 | 已修（2026-12-08） |
 | V2-P18-F2 | P1 | 延迟的 ping 不记已发（`errPingDeferred` + 短退避重排）、空闲进展只认前进的 `Connect-Consumed`、`WithMaxCallDuration` 覆盖一元、空闲终结帧失败 WARN + 计数、`Service.closed` 原子化 | 只接收的流仍能在对端 timeout 内发出 ping；重复 credit 不能续命 idle；无 `Connect-Timeout-Ms` 的一元按上限过期；gate `liveness-budget` + claim `C22`，3 个变异全杀 | 已修 |
 | V2-P18-G | P2 | 1.0 后：锁分离与流控结构收敛、`context.AfterFunc`、header 分配、缓冲池化、测试依赖拆模块 | 每项有触发条件与登记；不阻塞 1.0 | 1.0 后 |
+| V2-P18-G2 | P1 | 第二轮评审 N4–N7：响应元数据首帧后封口 + 累计预算；`end` trailer 键校验；注册失败先取消 ctx；协议错误日志字段截断 | 晚到元数据 → `Internal`；超预算 → `ResourceExhausted`；非法 trailer 键丢弃；`adopt` 失败后 ctx 已取消；1 MiB procedure 的日志行 ≤ 4 KiB；gate `metadata-bound`/`call-hygiene` + claim `C23`/`C24`，5 个变异全杀 | 已修（2026-12-08） |
 
-**建议顺序**：A → B-1 → B-2 → C → D → E → F2 → F；G 只登记。A 未落地前不要滚动发布（`StreamEnded` 死锁与一元双发布都在终止路径上）。每批单独签名提交，提交后重跑默认与夜间两份证据，并按路径单独提交 `trustlab` 证据。
+**建议顺序**：A → B-1 → B-2 → C → D → E → F2 → F → G2；G 只登记。A 未落地前不要滚动发布（`StreamEnded` 死锁与一元双发布都在终止路径上）。每批单独签名提交，提交后重跑默认与夜间两份证据，并按路径单独提交 `trustlab` 证据。
 

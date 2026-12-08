@@ -16,6 +16,7 @@ package connectnats
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -199,6 +200,40 @@ func requireExhausted(t *testing.T, err error) {
 	t.Helper()
 	if code := connect.CodeOf(err); code != connect.CodeResourceExhausted {
 		t.Errorf("call error = %v (code %v), want resource_exhausted", err, code)
+	}
+}
+
+// TestRegisterFailureCancelsTheStreamContext pins the shutdown race: an open
+// that loses to Shutdown never runs, so its deadline timer must be stopped
+// before the peer is answered. Otherwise the timer keeps the stream context
+// alive until the client's deadline, which can be years out.
+func TestRegisterFailureCancelsTheStreamContext(t *testing.T) {
+	t.Parallel()
+	service := &Service{
+		opts:    &options{},
+		streams: map[*serverStream]struct{}{},
+	}
+	service.closed.Store(true)
+	if !service.acquire() {
+		t.Fatal("acquire: the zero limiter rejected a call")
+	}
+	stream := newServerStream(
+		service,
+		&openRequest{streamID: "closing", timeout: time.Hour},
+		bidiSpec(),
+		false,
+		encodingIdentity,
+		encodingIdentity,
+		testBidiProcedure,
+		"",
+		"route",
+		"inbox",
+	)
+	if service.adopt(stream, "") {
+		t.Fatal("adopt registered a stream while the service is closing")
+	}
+	if err := stream.ctx.Err(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stream context = %v, want canceled", err)
 	}
 }
 

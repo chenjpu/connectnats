@@ -261,7 +261,11 @@ payload:
 | `Connect-Seq` | int | `msg` | 该方向的消息序号，首个数据消息为 `1`，严格递增 1 |
 | `Connect-Consumed` | int | 任意 | 该方向累计已消费的消息条数，单调不减 |
 | `Connect-Req-<Key>` | string | `open`、`msg`、`headers` | 请求元数据（→ `CallInfo.RequestHeader`） |
-| `Connect-Res-<Key>` | string | `ready`、`msg`、`headers` | 响应头（→ `CallInfo.ResponseHeader`） |
+| `Connect-Res-<Key>` | string | `ready`、首个 `msg`、首个 `msg` 之前的 `headers` | 响应头（→ `CallInfo.ResponseHeader`）；首个 `msg` 之后出现的 `Connect-Res-*` MUST 判为协议错误 |
+
+- 响应元数据一次交付：接收方在 `ready`、首个 `msg`、以及首个 `msg` 之前的 `headers` 帧上把它们合并进 `CallInfo.ResponseHeader`，首个 `msg` 之后不再改动该 map。这条约束来自 connect 的调用约定（调用方在响应到达后读取一次头部），也让调用方的读取不必与 reader 的写入同步。
+- 接收方 MAY 对累计响应元数据设实现上界（本实现用 `WithHeaderMaxBytes`，超限以 `ResourceExhausted` 结束调用）；这是本地预算，不是线协议约束。
+- 响应 trailer 的键 MUST 是合法 header 名（RFC 7230 token）；不合法时接收方 MUST 丢弃该键。trailer 的值仍按 §7.3 校验，含 CR、LF 或 NUL 时 MUST 判为协议错误。
 
 - 响应 trailer **不占用 header**：它随 `end` 的 `metadata` 字段传递（§7.3）。
 - 状态码 **不占用 header**：它是 `end` payload 的一部分（§7.1）。
@@ -427,6 +431,7 @@ payload 为空（零长度）等价于「成功、无 trailer」，用于省略�
 - 客户端 MUST 在 `Receive` 返回 `io.EOF` **之前**把 `metadata` 写入 `ResponseTrailer`，因为 connect 约定「读到 `io.EOF` 后 trailer 可用」（`connect.go:437` 起）。
 - 服务端在 handler 返回后读取 `CallInfo.ResponseTrailer()` 并序列化；之后的修改 MUST 被忽略。
 - trailer 不参与压缩，也不进入 header，因此不受 header 总字节预算限制。
+- `metadata` 的键 MUST 是合法 header 名（RFC 7230 token）；不合法时接收方 MUST 丢弃该键，而不是终止调用。值不得含 CR、LF 或 NUL；违反时接收方 MUST 判为 `InvalidArgument`。帧式与一元路径使用同一条规则。
 
 ---
 
@@ -648,7 +653,7 @@ server: ← end
 | 帧 | 客户端 `new`/`opening` | 客户端 `open`/`send-closed` | 客户端 `ended`/`aborted` | 服务端 `starting`/`active` | 服务端 `rx-ended` | 服务端 `ending`/`aborted` |
 |---|---|---|---|---|---|---|
 | `ready` | 握手；重复 → `Internal` | `Internal`（重复） | 不可见 | `Internal`（方向错误） | `Internal` | 不可见 |
-| `headers` | `Internal` | 合并响应头 | 不可见 | `Internal`（方向错误） | `Internal` | 不可见 |
+| `headers` | `Internal` | 合并响应头；首个 `msg` 之后 → `Internal` | 不可见 | `Internal`（方向错误） | `Internal` | 不可见 |
 | `msg` | `Internal` | 入队（受窗口/字节预算约束） | 不可见 | 入队；single-request 首条后转 `rx-ended` | 见 §12.2 | 忽略/不可见 |
 | `close-send` | `Internal`（方向错误） | `Internal`（方向错误） | 不可见 | 标记 `rxEOF` | 幂等 | 忽略/不可见 |
 | `credit` | 携带 `Connect-Consumed` 则合并；缺失 → `Internal` | 推进发送窗口；缺失 → `Internal` | 不可见 | 推进发送窗口；缺失 → `Internal` | 同左 | 忽略/不可见 |

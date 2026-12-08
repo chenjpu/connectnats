@@ -428,11 +428,13 @@ for:
     if msg has no Connect-Frame and has Status: fail(Unavailable); return   // NATS 503 状态消息
     switch frame:
       ready:   window, codec, responseEncoding = parse(); ready = true
-               copy Connect-Res-* to CallInfo.ResponseHeader()
+               copy Connect-Res-* to CallInfo.ResponseHeader()（计入本调用元数据预算）
                flush outbox (close-send / credit / ping 按序发布); broadcast
-      headers: copy Connect-Res-* to CallInfo.ResponseHeader()
+      headers: // 首个 msg 之前才合法；之后 → fail(Internal)
+               copy Connect-Res-* to CallInfo.ResponseHeader()
       msg:     if seq != lastSeq+1: fail(DataLoss); return
                lastSeq = seq
+               copy Connect-Res-*（仅首个 msg；之后 → fail(Internal)）并封住 ResponseHeader
                pending.push(raw bytes + compressed flag); maybeCredit()
       credit:  consumed = max(consumed, n); broadcast
       ping:    // no-op，仅刷新 lastSeen
@@ -846,7 +848,7 @@ handler 返回 → 发 `end` → 从实例池移除该调用的路由。客户�
 | `Close` 幂等、可并发于 `Receive` | `sync.Once` + `cancel()` 先于移除池路由 |
 | `SendHeaders` 幂等，且 header 在 flush 后冻结 | `opened` 标志 + 发布前快照 header |
 | header 只在首帧发送一次 | `headersSent` 标志 |
-| `CallInfo.ResponseHeader` 在首帧后可用 | `ready`/首个 `msg`/`headers` 时写入 |
+| `CallInfo.ResponseHeader` 在首帧后可用，且此后不再变更 | `ready`/首个 `msg`/首个 `msg` 之前的 `headers` 时写入；首个 `msg` 后封住，晚到的元数据 → `Internal` |
 | `CallInfo.ResponseTrailer` 在 EOF 时可用 | `end` 的 `metadata` 在 `Receive` 返回 `io.EOF` **之前**写入 |
 | `CallInfo.Codec` / `RequestEncoding` / `ResponseEncoding` | 反映 `open`/`ready` 的协商结果，`identity` 也显式写入 |
 | `SendStats`/`ReceiveStats` | marshal/unmarshal 前后记录未压缩/压缩大小 |

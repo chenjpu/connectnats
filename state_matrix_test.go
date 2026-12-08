@@ -70,8 +70,15 @@ func publishMatrixReady(t *testing.T, conn *nats.Conn, subject string) {
 // publishes open and the test controls every inbound frame.
 func newMatrixClientStream(t *testing.T) (*clientStream, *nats.Conn) {
 	t.Helper()
+	return newMatrixClientStreamWith(t)
+}
+
+// newMatrixClientStreamWith is newMatrixClientStream with transport options, so
+// a test can lower the frame or metadata budgets.
+func newMatrixClientStreamWith(t *testing.T, opts ...Option) (*clientStream, *nats.Conn) {
+	t.Helper()
 	conn, _ := natstest.RunServer(t)
-	transport, err := NewTransport(conn)
+	transport, err := NewTransport(conn, opts...)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}

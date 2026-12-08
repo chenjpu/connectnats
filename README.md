@@ -135,7 +135,7 @@ WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，
 | `WithStreamMaxBytes(0)` | 关闭字节预算（默认） | 与 `WithWindow(0)` 组合会被拒绝 |
 | `WithReadMaxBytes(0)` | 不限接收大小 | 实际仍受服务端 `max_payload` 约束 |
 | `WithSendMaxBytes(0)` | 不限发送大小 | 实际仍受服务端 `max_payload` 约束 |
-| `WithHeaderMaxBytes(0)` | 不限 header 大小 | 默认 64 KiB |
+| `WithHeaderMaxBytes(0)` | 不限 header 大小 | 同时不限累计响应元数据；默认 64 KiB |
 | `WithReadBuffer(0)` | 仅在 `WithWindow(0)` 时非法 | 有限窗口时表示池队列取下限 256 |
 | `WithMaxConcurrentCalls(0)` | 不限并发 | 服务端与客户端共用这一口径；不排队 |
 | `WithSendStallTimeout(0)` | 无限等待窗口 | `Send` 仍可被调用 ctx 打断 |
@@ -195,6 +195,8 @@ core NATS 是 at-most-once，传输层无法判断业务是否已执行。调用
 - **`Shutdown` 是立即中止，不是排空**：`Service.Shutdown(ctx)` 先退订、再给在飞调用发 `Unavailable` 并取消 handler ctx，然后等它们返回；它不会「先让在飞请求做完」。要优雅排空，先在编排层摘流量，再调用 `Shutdown`。`Transport.Close()` 则没有超时，对端不释放时可能无限等待；需要预算时用 `Transport.Shutdown(ctx)`。
 - **慢消费者的爆炸半径是一条连接**：一个 `Transport` = 一条 `*nats.Conn` + 一条池订阅 + 一个 demux 协程，所有流的响应共用这条池队列。某条流的消费端长期不读、池队列被吃满时，`Dropped` 会波及同连接上的其他流并以 `DataLoss` 暴露，而不是只影响慢流。需要隔离时按业务拆分连接/`Transport`。
 - **指标回调在调用路径上同步执行**：`StreamStarted`/`StreamEnded` 等回调由处理该流的 goroutine 直接调用（`StreamEnded` 在清理路径上），慢回调会拖住该流的收尾；不要在回调里做阻塞 I/O 或等待同一流的操作。
+- **响应元数据只交付一次**：`CallInfo.ResponseHeader` 在首个响应消息之前填好（`ready`、首个 `msg`、或首个 `msg` 之前的 `headers` 帧），首个 `msg` 之后到达的 `Connect-Res-*` 视为协议错误并以 `Internal` 结束调用。这条规则来自 connect 的「响应到达后读取一次」约定，也意味着调用方的读取不必与 reader 加锁。累计大小受 `WithHeaderMaxBytes` 约束（`0` 表示不限），超限以 `ResourceExhausted` 结束；该上限只算元数据，不替代 `WithStreamMaxBytes`。
+- **协议错误日志有硬边界**：`WithLogger` 收到的协议违规记录中，`stream`/`procedure`/`subject` 各截断到 256 字节、`error` 截断到 1 KiB，并以 `...` 标记。被拒帧的 `procedure` 可以达到 `max_payload`，不截断就等于让一条坏帧写出超长日志行。
 
 ## 可观测性
 

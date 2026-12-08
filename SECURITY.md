@@ -21,6 +21,8 @@
 - **取消不绑定调用者**：能看到请求 `Reply` 或 cancel subject 的人就能取消该调用；边界由 ACL 决定。
 - **at-most-once**：core NATS 不重传，`DataLoss` 只表示消息缺失，不表示业务未执行。
 - **资源上界靠部署**：不返回的 handler、逐次抬高 `Connect-Consumed` 的对端、无限窗口 + 不消费的客户端，都需要 `WithMaxConcurrentCalls` / `WithMaxCallDuration` / `WithStreamMaxBytes` 等显式配置兜底。
+- **响应元数据可被单侧推高**：`WithHeaderMaxBytes` 同时约束 `Connect-Res-*` 的累计大小，`0` 表示不限；对端可以在首个消息之前一直发 `headers` 帧，未设上限时 `CallInfo.ResponseHeader` 的规模只受调用时长约束。
+- **单条协议错误日志有截断，但不做限流**：每个字段封顶（256 字节 / `error` 1 KiB），但持续发送坏帧仍会持续产生 WARN 记录，速率控制属于部署侧日志策略。
 
 完整清单见 [`README.md`](README.md) 的「硬限制」「已知限制与非目标」与 [`docs/production-deployment.md`](docs/production-deployment.md)。
 

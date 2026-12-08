@@ -113,16 +113,24 @@ func decodeEndStream(payload []byte) (*connect.Error, *connect.Header, error) {
 	}
 	trailer := &connect.Header{}
 	for key, values := range message.Metadata {
+		// Trailer keys follow the same rule as metadata keys: a name that
+		// cannot be canonicalized is dropped instead of landing in
+		// CallInfo.ResponseTrailer. The unary path filters through
+		// applyTrailers, so both directions now agree.
+		name, ok := canonicalHeaderName(key)
+		if !ok {
+			continue
+		}
 		for _, value := range values {
 			if !validHeaderValue(value) {
 				return nil, nil, errorf(
 					connect.CodeInvalidArgument,
 					"end metadata %q contains CR, LF, or NUL",
-					key,
+					name,
 				)
 			}
 		}
-		trailer.SetValues(key, values)
+		trailer.SetValues(name, values)
 	}
 	if message.Error == nil {
 		return nil, trailer, nil

@@ -117,13 +117,25 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 		s, req, spec, singleRequest, requestCoding, responseCoding,
 		msg.Subject, msg.Reply, routeToken, reqInbox,
 	)
-	if !s.register(stream) {
-		s.release()
-		s.reject(msg.Reply, errorf(connect.CodeUnavailable, "server is not accepting calls"))
+	if !s.adopt(stream, msg.Reply) {
 		return
 	}
 	s.opts.streamStarted(stream.metricsInfo())
 	go stream.run()
+}
+
+// adopt installs stream in the active set. When the service is already shutting
+// down nothing will run the stream, so its context is cancelled before the peer
+// is told the call failed: otherwise the deadline timer keeps that context
+// alive until the client's deadline, which can be years away.
+func (s *Service) adopt(stream *serverStream, reply string) bool {
+	if s.register(stream) {
+		return true
+	}
+	stream.cancel()
+	s.release()
+	s.reject(reply, errorf(connect.CodeUnavailable, "server is not accepting calls"))
+	return false
 }
 
 // rejectOpen logs a rejected open frame and, when the peer supplied a usable

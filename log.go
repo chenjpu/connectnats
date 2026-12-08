@@ -14,7 +14,11 @@
 
 package connectnats
 
-import "connectrpc.com/connect/v2"
+import (
+	"unicode/utf8"
+
+	"connectrpc.com/connect/v2"
+)
 
 // Log record messages. They are constants so tests and log-based alerts can
 // match them without parsing the attributes.
@@ -30,21 +34,49 @@ const (
 	msgMemoryBudget    = "connectnats: default memory budget is large"
 )
 
+// logProtocolFieldMaxBytes bounds each peer-controlled field in a protocol
+// error record. A rejected frame can carry a procedure header of up to
+// max_payload bytes, so an unbounded record turns one bad frame into a huge
+// log line and a cheap log-flooding vector.
+const logProtocolFieldMaxBytes = 256
+
+// logTruncationMark ends a field the logger cut. It counts toward the limit, so
+// a truncated field never exceeds its budget.
+const logTruncationMark = "..."
+
+// truncateLogValue cuts value to limit bytes on a UTF-8 boundary and marks the
+// cut, so operators can tell a real value from a shortened one.
+func truncateLogValue(value string, limit int) string {
+	if len(value) <= limit {
+		return value
+	}
+	cut := limit - len(logTruncationMark)
+	if cut < 0 {
+		cut = 0
+	}
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut] + logTruncationMark
+}
+
 // logProtocolError records a frame-level protocol violation. The record always
 // carries stream, procedure, and subject, plus the connect code and message.
 // streamID is empty when the frame was rejected before its headers could be
-// trusted.
+// trusted. Every peer-controlled field is bounded: the peer can put a
+// max_payload-sized procedure in a rejected frame, and the error message quotes
+// it again.
 func (o *options) logProtocolError(streamID, procedure, subject string, err error) {
 	if o == nil || o.logger == nil {
 		return
 	}
 	o.logger.Warn(
 		msgProtocolError,
-		"stream", streamID,
-		"procedure", procedure,
-		"subject", subject,
+		"stream", truncateLogValue(streamID, logProtocolFieldMaxBytes),
+		"procedure", truncateLogValue(procedure, logProtocolFieldMaxBytes),
+		"subject", truncateLogValue(subject, logProtocolFieldMaxBytes),
 		"code", connect.CodeOf(err).String(),
-		"error", err.Error(),
+		"error", truncateLogValue(err.Error(), errorFieldMaxBytes),
 	)
 }
 

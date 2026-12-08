@@ -39,6 +39,10 @@
 - **入站边界与回调 panic 隔离（P18-E）**：客户端现在用自己配置的 `inboxPrefix` 校验 `ready` 的 `reqInbox`（伪造的前缀外 subject 以 `Internal` 终止，删除只查形状的 `validateRequestSubject`）；`Connect-Window` 上限 `2^31-1`、`Connect-Timeout-Ms` 上限 `MaxInt64/1ms`，超界在 `open`/一元请求上返回 `InvalidArgument`、在 `ready` 上返回 `Internal`；一元成功路径补上 `validateInbox`，与错误路径对称；一元 `Receive` 取走请求后释放请求体。Metrics 运行期回调的 panic 现在被恢复、记 `connectnats: panic in callback` 并计数，服务端不再因用户回调 panic 终止进程；客户端构造期的 `StreamStarted` 仍清理后原样抛出（既有契约）。`end` 之后到达的迟到帧被丢弃且不推进窗口/pending；`headers`/`end` 发布失败记 WARN 并计数。micro 发现回复拒绝通配符与 `$` 根命名空间。新增 `FuzzProtocolValidation`。详见 ADR-038。
 - **存活判定与一元预算（P18-F2）**：`sendKeepalivePing` 拿不到发送锁时返回内部哨兵 `errPingDeferred`，**不推进发送时钟**，共享循环在 `min(interval/4, 1s)`（下限 10ms）后重试——只接收、不主动出帧的流不会再因为连续错过 ping 而被对端判死。`WithStreamIdleTimeout` 的进展只认数据帧，以及让发送窗口**前进**的 `Connect-Consumed`；重复同一累计值的 credit 帧不再为流续命。`WithMaxCallDuration` 现在同样作用于一元调用：客户端不带 `Connect-Timeout-Ms` 时，handler ctx 仍按该上限过期。空闲超时发出的 `end` 帧发布失败时与 `finalize` 一样记 WARN 并计入 `publishFailures`；`Service` 的关闭标志改为原子读取，逐消息 dispatch 不再为它取服务锁。详见 ADR-040。
 
+- **响应元数据一次交付，晚到按协议错误处理（P18-G）**：客户端在首个响应消息之前把 `ready`、首个 `msg`、以及首个 `msg` 之前的 `headers` 帧里的 `Connect-Res-*` 合并进 `CallInfo.ResponseHeader`，首个 `msg` 之后到达的响应元数据一律以 `Internal` 结束调用。connect 的契约是「调用方在响应到达后读取一次头部」，此前在锁内合并仍挡不住应用侧无锁读取与 reader 写入的竞态；封口后调用方不必与 reader 同步。合并也计入 `WithHeaderMaxBytes` 的累计预算（`0` 表示不限），超限以 `ResourceExhausted` 结束——`headers` 帧不占 credit、不带流字节，没有累计上限时这个 map 只受调用时长约束。详见 ADR-046。
+
+- **结束载荷与错误日志补上边界（P18-G）**：`end` 的 trailer 键现在按 header 名规则校验，非 token 键直接丢弃（与一元 `applyTrailers` 一致），值含 CR/LF/NUL 仍是 `InvalidArgument`；被拒 `open` 的协议错误日志对 `stream`/`procedure`/`subject` 各封顶 256 字节、`error` 封顶 1 KiB 并带 `...` 标记，一条带 1 MiB `procedure` 的坏帧不再写出超长日志行。并发名额注册失败时先取消 stream 的 ctx 再回 `Unavailable`，`WithMaxCallDuration` 的 deadline 定时器不会一直持有到客户端给的期限。详见 ADR-046。
+
 ### 新增
 
 - `connectnats.ProtocolName`：`CallInfo.Protocol` 的公开常量（值 `nats`），按协议分支的拦截器与指标不再需要硬编码字符串。

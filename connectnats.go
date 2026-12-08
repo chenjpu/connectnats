@@ -400,11 +400,15 @@ func WithSendMaxBytes(size int) Option {
 }
 
 // WithHeaderMaxBytes bounds the total size of one received frame's headers: the
-// sum of its keys and values, across every value. A frame over the limit fails
-// the call with CodeResourceExhausted: on the server when it arrives in the
-// open frame, on the client when it arrives in any response frame. Zero means
-// no limit; Default 64 KiB, which bounds request and response metadata without
-// being reached by normal RPCs.
+// sum of its keys and values, across every value. On the client it also bounds
+// the sum of all Connect-Res-* entries copied into CallInfo.ResponseHeader over
+// the life of a call: a headers frame carries no stream bytes and costs no
+// credit, so without a running total that map would only be limited by the
+// call's duration. A frame or a running total over the limit fails the call
+// with CodeResourceExhausted: on the server when it arrives in the open frame,
+// on the client when it arrives in any response frame. Zero means no limit;
+// default 64 KiB, which bounds request and response metadata without being
+// reached by normal RPCs.
 //
 // Trailers are not affected: they travel in the end frame's payload, not in
 // headers.

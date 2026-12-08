@@ -873,6 +873,26 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 ---
 
+## ADR-046 响应元数据一次交付；end 键、注册失败与错误日志补边界
+
+**背景**：第二轮评审在 P18-F2 之后又指出四条（N4–N7）。① 客户端的 `handleHeaders` 与 `handleMsg` 在锁内合并 `Connect-Res-*`，但应用读 `CallInfo.ResponseHeader()` 不经过 `s.mu`；connect 的契约是「client reads them once the response arrives」，服务端在首条消息之后继续发元数据时，调用方的无锁读取会与 reader 的写入并发。② `headers` 帧既不带 payload 也不占 credit，`WithHeaderMaxBytes` 只校验单帧，累计响应元数据没有上界。③ `decodeEndStream` 只校验值（CR/LF/NUL），键没有过 `canonicalHeaderName`，非法名会进入 `ResponseTrailer`，与一元 `applyTrailers` 不对称。④ 并发名额注册失败时直接 `release()` + `reject`，而 `newServerStream` 已按客户端 deadline 建好 ctx；`Shutdown` 之后没人 `run`，deadline 定时器会持有该 ctx 到客户端给的期限（可以是数年）。另外被拒 `open` 的协议错误日志把 `procedure`（可到 `max_payload`）原样写进 record，并再被错误消息引用一次。
+
+**决策**：
+
+1. **首帧后封口**：`clientStream` 增加 `responseMetaSealed`；`mergeResponseMetadataLocked` 在已封口时返回 `Internal`，在首个 `msg` 合并完成后置位。`handleHeaders` 整体进锁并在封口后拒绝；`ready` 的元数据同受预算约束。这样 `ResponseHeader` 的写入只发生在首个响应消息交付之前，晚到的元数据是协议错误而不是静默合并。
+2. **累计预算**：`responseMetadataUsage` 按 key+value 字节统计 `Connect-Res-*`，键也算，保证非法键不能绕过；总量超过 `WithHeaderMaxBytes`（`0` 表示不限）时以 `ResourceExhausted` 结束，错误文案指向该选项。
+3. **trailer 键过滤**：`decodeEndStream` 对每个键调 `canonicalHeaderName`，失败即丢弃；值继续按 `validHeaderValue` 校验并以 `InvalidArgument` 拒绝。键被丢弃不影响 `end` 的错误码。
+4. **注册失败先取消**：抽出 `Service.adopt(stream, reply)`，`register` 失败时先 `stream.cancel()`、再 `release()`、再 `reject(...)`。取消放在 `reject` 之前是刻意的：先停掉定时器，避免「已经告诉对端失败、本地却还挂着一个 ctx」。
+5. **日志字段封顶**：`logProtocolError` 的 `stream`/`procedure`/`subject` 各取 `truncateLogValue(value, 256)`，`error` 取 `truncateLogValue(err.Error(), 1 KiB)`；截断在 UTF-8 边界上做并带 `...`，标记计入上限。单条 record 的长度因此只由这些常量决定。
+
+**证据**：`TestClientSealsResponseMetadataAfterFirstMessage`（headers 帧与 msg 帧两条路径，断言 `Internal`、文案与晚到值未进 map）、`TestClientBoundsResponseMetadata`（三帧 100 字节元数据撞 300 字节预算 → `ResourceExhausted`）、`TestEndStreamDropsInvalidTrailerKeys`（非法键丢弃、合法键保留、CR 值仍报错）、`TestRegisterFailureCancelsTheStreamContext`（`closed` 服务 + `adopt` 失败后 `stream.ctx` 已取消）、`TestProtocolErrorLogIsBounded`（1 MiB procedure 的单条记录 ≤ 4 KiB 且含 `...`）。`gofmt`、`go vet`、`golangci-lint`（0 issue）、`go test -race ./...` 全绿；`trustlab` 新增 5 条变异（`late-response-metadata-accepted`、`response-metadata-unbounded`、`end-trailer-key-unchecked`、`register-failure-skip-cancel`、`protocol-error-log-untruncated`），`min_valid_mutants` 31 → 36，默认证据 36/36 杀死、逃逸率 0，夜间规格不变（6 变异）。
+
+**做不到的部分**：封口是本地收紧，第三方服务端若在首条消息后继续发 `Connect-Res-*` 会被判 `Internal`——这是 v1 的明确选择，不是兼容层；预算只约束元数据字节，不约束 trailer（它在 `end` 里，另受 `max_payload` 约束），也不覆盖 `CallInfo` 之外的结构；日志截断只限制单条记录，不限制记录速率，持续坏帧仍会持续写 WARN。
+
+**已否决**：只在锁内合并、不加封口（应用侧读取本来就不经过这把锁，N4 的竞态仍在）；把 `ResponseHeader` 换成每调用快照（`connect.CallInfo` 的 API 是 `*connect.Header`，改不动）；对 `headers` 帧按 credit 收费（控制帧不占窗口，会把协议改成流控的一部分）；注册失败只 `release()` 依赖 `Shutdown` 的等待（定时器仍持有 ctx）；对日志做全局限流（属于部署侧日志策略，库内限流会让排障丢证据）。
+
+---
+
 ## 问题与裁决
 
 | 编号 | 问题 | 影响 | 状态 |

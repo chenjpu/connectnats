@@ -204,7 +204,7 @@
 5. **F-6**：Actions 固定到提交 SHA（checkout v4.4.0、setup-go v5.6.0、golangci-lint-action v8.0.0、govulncheck-action v1.1.0）；新增 `SECURITY.md` 与 `.github/dependabot.yml`；`docs/README.md` 提供索引与状态；`dev-environment.md` §4 改为自描述提交标题。`nats:2` 的 digest 未固定，因为评审环境访问不到镜像仓库，登记为发布清单已知问题。
 6. **F-7**：三份评审加状态头（基线 `f7d3940`、行号会漂移）；自查条目标为 `SI-1`–`SI-8` 并附台账 ID 与状态表；外部评审沿用 `C*`/`S*`/`E*`/`P*` 稳定 ID。
 7. **F-8**：新增 ADR-041（一元单响应与计数后置）、ADR-042（`Shutdown` 语义）、ADR-043（tag/版本/`go 1.27.4`）、ADR-044（配额与 `0` 值）、ADR-045（1.0 后重构触发条件）；token 随机化仍由 ADR-036 覆盖。
-8. **F-9**：发布清单新增 §6「已知问题（未关闭）」并更新 ADR 范围到 001–045。
+8. **F-9**：发布清单新增 §6「已知问题（未关闭）」并更新 ADR 范围到 001–045（G2 后为 001–046）。
 
 提交：`docs: close the P18-F documentation and supply-chain items`
 
@@ -221,6 +221,20 @@
 状态：已修（2026-12-07）。如实记录：短退避的 `interval/4`、`1s` 上限与 `10ms` 下限是经验值，没有在极端锁争用下证明 ping 一定能在对端 timeout 内发出；`WithStreamIdleTimeout` 只拒绝重复同一累计值的 credit，逐次抬高 `Connect-Consumed` 的对端仍算进展，这种对抗性调用方必须配 `WithMaxCallDuration`。指标参数的惰性构造（C8#6，8 处调用点）仍未做。
 
 提交：`fix: keep deferred pings and idle progress honest`
+
+### P18-G2 第二轮评审 N4–N7（P1，1.0）
+
+| 项 | 内容 |
+|---|---|
+| G2-1 N4 | 客户端只在首个响应消息之前合并 `Connect-Res-*`：`responseMetaSealed` 封口，晚到的独立 `headers` 帧或 `msg` 上的元数据 → `Internal`；`handleHeaders` 整体进锁 |
+| G2-2 N4/N5 | 响应元数据累计计入 `WithHeaderMaxBytes`（`0` 不限），超限 → `ResourceExhausted`；`headers` 帧不占 credit，无上限时 map 只受调用时长约束 |
+| G2-3 N7 | `decodeEndStream` 的 trailer 键过 `canonicalHeaderName`，非法键丢弃（与一元 `applyTrailers` 同口径）；值仍拒绝 CR/LF/NUL |
+| G2-4 N6 | 抽出 `Service.adopt`：`register` 失败先 `stream.cancel()`（停 deadline 定时器）再 `release()` + `reject` |
+| G2-5 N5 | `logProtocolError` 的 `stream`/`procedure`/`subject` 封顶 256 字节、`error` 封顶 1 KiB，UTF-8 边界截断并带 `...` |
+
+状态：已修（2026-12-08）。`N8`（空闲终结帧发布失败只丢错误）已由 F2-4 修复，本批不再改动。如实记录：封口是 v1 的收紧，第三方服务端在首条消息后继续发元数据会被判 `Internal`，不提供兼容开关；预算只管元数据字节，不管 trailer；日志截断不限速率。
+
+提交：`fix: seal response metadata and bound protocol logs`
 
 ### P18-G 1.0 后（登记，不阻塞）
 
@@ -248,11 +262,17 @@
 | F2 | `ping-deferred-marks-sent` | `client_stream.go` | `TestKeepalivePingSkipsBlockedSender` | → 29 |
 | F2 | `credit-progress-repeated` | `server_stream.go` | `TestStreamIdleTimeoutIgnoresRepeatedCredit` | → 30 |
 | F2 | `unary-ignores-call-duration` | `unary_server.go` | `TestUnaryMaxCallDurationAppliesWithoutClientTimeout` | → 31 |
+| G2 | `late-response-metadata-accepted` | `client_stream.go` | `TestClientSealsResponseMetadataAfterFirstMessage` | → 32 |
+| G2 | `response-metadata-unbounded` | `client_stream.go` | `TestClientBoundsResponseMetadata` | → 33 |
+| G2 | `end-trailer-key-unchecked` | `status.go` | `TestEndStreamDropsInvalidTrailerKeys` | → 34 |
+| G2 | `register-failure-skip-cancel` | `server_dispatch.go` | `TestRegisterFailureCancelsTheStreamContext` | → 35 |
+| G2 | `protocol-error-log-untruncated` | `log.go` | `TestProtocolErrorLogIsBounded` | → 36 |
 
 - token 随机性无法用文本变异表达，改用 **gate + claim**：`TestTokenShape`/`TestTokenNoCollision`/`TestTokensNotPredictableFromSamples`/`TestMicroIDIsNotARoutingToken` 进默认规格，gate `token-random` 锚定 `token.go`，claim 记入 `C18`。
 - `Mount` 的竞态是顺序性质（`opts` 在首个可投递订阅前定稿、pool 先于方法订阅、`subs`/`poolSub` 在 `mu` 下），单条文本变异无法表达；改用 gate `mount-race`（`TestMountConcurrentOpenRace` 在 `-race` 下运行）+ claim `C17` 锚定，理由与 token 随机性相同。
-- 新增 claim：`C16` 回调一次性、`C17` Mount 安全、`C18` token 不可预测、`C19` credit 不丢失、`C20` 输入有界、`C21` 调用与空闲有界、`C22` 存活判定与一元预算。
+- 新增 claim：`C16` 回调一次性、`C17` Mount 安全、`C18` token 不可预测、`C19` credit 不丢失、`C20` 输入有界、`C21` 调用与空闲有界、`C22` 存活判定与一元预算、`C23` 响应元数据一次交付、`C24` 结束载荷与日志边界。
 - F2 的三条改动由 gate `liveness-budget` + claim `C22` 锚定，并各加一条文本变异；`min_valid_mutants` 随之 28 → 31。
+- G2 的五条改动由 gate `metadata-bound`/`call-hygiene` + claim `C23`/`C24` 锚定，并各加一条文本变异；`min_valid_mutants` 31 → 36。`register-failure-skip-cancel` 依赖新抽出的 `Service.adopt`，因此 `adopt` 同时是测试入口。
 - B-2 的两个新选项由 gate `lifetime-bounds` + claim `C21` 锚定，不加变异；因此下表 D→26/27、E→28 的编号不变。
 - 夜间规格保持 6 个变异；若要加 `mount-pool-first`，需先确认夜间 13–16 分钟预算。
 
@@ -306,7 +326,7 @@
 ## 8. 完成判据
 
 - P0 六项、1.0 范围内 P1 全部关闭；`P18-G` 每项有登记与触发条件。
-- 默认规格变异 31/31 杀死、逃逸率 0；夜间 6/6；两份 `verify` pass。
+- 默认规格变异 36/36 杀死、逃逸率 0；夜间 6/6；两份 `verify` pass。
 - `HEAD` 有对应证据目录；工作树干净；所有新提交签名。
 - `decisions.md`、`protocol.md`、`README`、发布清单、三份评审状态头互不矛盾。
 - 台账每行状态为 `已修`/`部分修（剩余项已标 1.0 后）`/`已裁决不修`/`1.0 后`，无 `待办` 遗留（1.0 范围外除外）。
