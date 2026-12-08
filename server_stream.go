@@ -802,7 +802,8 @@ func (s *serverStream) peerCanceled() {
 }
 
 // abortWith ends an in-flight call from the server side, as Shutdown does. The
-// handler context is canceled and a Send from the handler reports io.EOF.
+// handler context is canceled and a Send from the handler reports the abort
+// reason (for example Unavailable); only a normal end frame makes it io.EOF.
 //
 // A stream that already chose a terminal reason keeps it: a peer cancel, a
 // deadline, keepalive expiry, a protocol error, or an earlier abort owns the

@@ -21,6 +21,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -119,6 +120,11 @@ type serverUnaryCall struct {
 	finishing    bool
 	err          error
 	publishedErr *connect.Error
+	// publishFailures counts terminal statuses that never reached the peer. The
+	// single-message form has no retry and no end-frame channel, so the failure
+	// is logged and counted instead of returned; the verdict itself stays in
+	// publishedErr so StreamEnded does not report a clean completion.
+	publishFailures atomic.Int64
 
 	startedAt   time.Time
 	cleanupOnce sync.Once
@@ -299,12 +305,13 @@ func (c *serverUnaryCall) finish(handlerErr error) {
 		// verdict connecthttp's client would produce.
 		final = errorf(connect.CodeUnimplemented, "unary stream has zero messages")
 	}
-	if err := c.writeStatus(final); err != nil {
-		return
-	}
+	// Record the verdict before publishing. StreamEnded reports what the handler
+	// decided; a publish failure is logged and counted by publishStatus instead
+	// of turning the call into a clean completion.
 	c.mu.Lock()
 	c.publishedErr = final
 	c.mu.Unlock()
+	c.publishStatus(final)
 }
 
 // writeStatus publishes one status response: the error code and message as
@@ -321,9 +328,24 @@ func (c *serverUnaryCall) writeStatus(err *connect.Error) error {
 		payload = nil
 	}
 	// Trailers travel as headers, exactly as they do on the success path; the
-	// body carries only the error so details and message survive.
-	_ = c.writeTrailers(header)
+	// body carries only the error so details and message survive. An invalid
+	// trailer name still lets the status through: dropping the trailers is
+	// better than withholding the error, but it must not disappear silently.
+	if err := c.writeTrailers(header); err != nil {
+		c.opts.logControlPublishFailure(c.streamID, c.spec.Procedure, "trailers", err)
+	}
 	return c.conn.PublishMsg(&nats.Msg{Subject: c.respInbox, Header: nats.Header(header), Data: payload})
+}
+
+// publishStatus writes one terminal status. A single-message call has no retry
+// and no end-frame channel, so a publish failure is logged and counted rather
+// than returned: the call is over either way, and an operator still needs to
+// know the peer never learned why.
+func (c *serverUnaryCall) publishStatus(err *connect.Error) {
+	if pubErr := c.writeStatus(err); pubErr != nil {
+		c.publishFailures.Add(1)
+		c.opts.logControlPublishFailure(c.streamID, c.spec.Procedure, "status", pubErr)
+	}
 }
 
 // Receive reads the single request message. It never blocks: the payload was
@@ -443,7 +465,7 @@ func (c *serverUnaryCall) finishSend(cause error) error {
 	}
 	c.mu.Unlock()
 	if write {
-		_ = c.writeStatus(pending)
+		c.publishStatus(pending)
 	}
 	return cause
 }
@@ -504,7 +526,7 @@ func (c *serverUnaryCall) abortWith(err *connect.Error) {
 	c.cancel()
 	c.mu.Unlock()
 
-	_ = c.writeStatus(err)
+	c.publishStatus(err)
 }
 
 // cleanup unregisters the call, cancels the handler context, and releases the
@@ -675,11 +697,11 @@ func (s *Service) dispatchUnary(service string, msg *nats.Msg) {
 		return
 	}
 	if budgetErr := (streamBudget{limit: s.opts.streamMaxBytes}).admit(0, len(msg.Data)); budgetErr != nil {
-		s.rejectUnary(msg.Reply, budgetErr)
+		s.rejectUnary(msg.Reply, "", procedure, budgetErr)
 		return
 	}
 	if !s.acquire() {
-		s.rejectUnary(msg.Reply, errorf(
+		s.rejectUnary(msg.Reply, "", procedure, errorf(
 			connect.CodeResourceExhausted,
 			"server is already handling %d concurrent calls",
 			s.opts.maxConcurrent,
@@ -695,7 +717,7 @@ func (s *Service) dispatchUnary(service string, msg *nats.Msg) {
 	if err := s.registerUnary(call); err != nil {
 		call.cancel()
 		s.release()
-		s.rejectUnary(msg.Reply, err)
+		s.rejectUnary(msg.Reply, "", procedure, err)
 		return
 	}
 	s.opts.streamStarted(call.metricsInfo())
@@ -706,7 +728,7 @@ func (s *Service) dispatchUnary(service string, msg *nats.Msg) {
 // one message, no body. The reply subject came from the peer, so it is
 // validated before it is used as a publish target; an invalid one is dropped,
 // exactly as the frame reject path does.
-func (s *Service) rejectUnary(reply string, err error) {
+func (s *Service) rejectUnary(reply, streamID, procedure string, err error) {
 	if invalid := validateInbox(s.opts.inboxPrefix, reply, serverToClient); invalid != nil {
 		if s.opts.logger != nil {
 			s.opts.logger.Warn(msgDroppedStatus, "subject", reply, "error", invalid.Error())
@@ -723,7 +745,9 @@ func (s *Service) rejectUnary(reply string, err error) {
 	if encodeErr != nil {
 		payload = nil
 	}
-	_ = s.conn.PublishMsg(&nats.Msg{Subject: reply, Header: nats.Header(header), Data: payload})
+	if pubErr := s.conn.PublishMsg(&nats.Msg{Subject: reply, Header: nats.Header(header), Data: payload}); pubErr != nil {
+		s.opts.logControlPublishFailure(streamID, procedure, "status", pubErr)
+	}
 }
 
 // rejectUnaryRequest logs a request-validation failure and answers it with a
@@ -737,7 +761,7 @@ func (s *Service) rejectUnaryRequest(msg *nats.Msg, procedure string, err error)
 		streamID = id
 	}
 	s.opts.logProtocolError(streamID, procedure, msg.Subject, err)
-	s.rejectUnary(msg.Reply, err)
+	s.rejectUnary(msg.Reply, streamID, procedure, err)
 }
 
 // dispatchCancel routes one cancellation broadcast to the call that holds it.

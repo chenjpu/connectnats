@@ -82,15 +82,18 @@ func (o *options) logProtocolError(streamID, procedure, subject string, err erro
 
 // logPanic records a recovered handler panic with its stack. The panic value is
 // logged locally and never sent to the peer; the peer only sees CodeInternal.
+// The identity fields are bounded like logProtocolError's: an unregistered
+// procedure still comes from the peer, and a panic record must not become a
+// log-amplification vector.
 func (o *options) logPanic(streamID, procedure, subject string, recovered any, stack []byte) {
 	if o == nil || o.logger == nil {
 		return
 	}
 	o.logger.Error(
 		msgHandlerPanic,
-		"stream", streamID,
-		"procedure", procedure,
-		"subject", subject,
+		"stream", truncateLogValue(streamID, logProtocolFieldMaxBytes),
+		"procedure", truncateLogValue(procedure, logProtocolFieldMaxBytes),
+		"subject", truncateLogValue(subject, logProtocolFieldMaxBytes),
 		"panic", recovered,
 		"stack", string(stack),
 	)
@@ -131,10 +134,10 @@ func (o *options) logControlPublishFailure(streamID, procedure, kind string, err
 	}
 	o.logger.Warn(
 		msgPublishFailure,
-		"stream", streamID,
-		"procedure", procedure,
+		"stream", truncateLogValue(streamID, logProtocolFieldMaxBytes),
+		"procedure", truncateLogValue(procedure, logProtocolFieldMaxBytes),
 		"frame", kind,
-		"error", err.Error(),
+		"error", truncateLogValue(err.Error(), errorFieldMaxBytes),
 	)
 }
 

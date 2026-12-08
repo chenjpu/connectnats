@@ -21,6 +21,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -76,6 +77,11 @@ type unaryCall struct {
 	terminal    bool
 	terminalErr error
 	inbound     *nats.Msg
+	// duplicateResponses counts responses that arrived after the first one. A
+	// unary call has exactly one response, so a second is a peer protocol
+	// violation; it is counted rather than fatal because the caller already has
+	// a usable answer and aborting would only replace it with an error.
+	duplicateResponses atomic.Int64
 
 	startedAt   time.Time
 	releaseSlot func()
@@ -218,9 +224,13 @@ func (c *unaryCall) id() string { return c.streamID }
 // subscription callback, so it only stores the message and wakes Receive.
 func (c *unaryCall) deliver(msg *nats.Msg) {
 	c.mu.Lock()
-	if !c.received && !c.terminal {
-		c.inbound = msg
-		c.received = true
+	if !c.terminal {
+		if c.received {
+			c.duplicateResponses.Add(1)
+		} else {
+			c.inbound = msg
+			c.received = true
+		}
 	}
 	c.cond.Broadcast()
 	c.mu.Unlock()
@@ -367,6 +377,12 @@ func (c *unaryCall) Receive(msg any) (retErr error) {
 	c.consumed = true
 	c.mu.Unlock()
 
+	// Everything below validates the one response. A failure ends the call
+	// locally without publishing a cancel: the peer already produced its single
+	// response, so there is nothing left to stop, and publishCancel skips a call
+	// that received a message anyway. The frame path cancels because a rejected
+	// frame can still have a live handler behind it.
+	//
 	// A NATS status message carries Status instead of Connect-Error-Code. It is
 	// how a publish with no subscribers reports itself.
 	if status := raw.Header.Get(natsStatusHeader); status != "" {
