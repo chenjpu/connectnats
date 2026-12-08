@@ -202,7 +202,7 @@ core NATS 是 at-most-once，传输层无法判断业务是否已执行。调用
 
 库本身不引入 OpenTelemetry 依赖，只提供两个 opt-in 钩子：
 
-- `WithLogger`：协议违规、handler panic、回调 panic（`connectnats: panic in callback`）、控制帧发布失败、`Shutdown` 超时残留；默认静默。
+- `WithLogger`：协议违规、handler panic、回调 panic（`connectnats: panic in callback`）、控制帧与一元状态发布失败、`Shutdown` 超时残留；默认静默。
 - `WithMetrics`：成对的 `StreamStarted`/`StreamEnded`、终止码、credit 阻塞、一元阶段；零值不回调。回调 panic 在运行期被隔离并记日志，构造期 `StreamStarted` 仍会清理后抛出。
 
 追踪与指标推荐用 `otelconnect` 挂在 `connect.NewClient` / `connect.NewServer` 上；`CallInfo` 已带好 `traceparent` 的往返通道与 `ServerInfo`/`ClientInfo`。接线方式、三个默认行为与 NATS 专有属性见 [`docs/observability.md`](docs/observability.md)。

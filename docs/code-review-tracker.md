@@ -387,3 +387,21 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 - `HEAD` 有对应证据目录；工作树干净；所有新提交签名。
 - `decisions.md`、`protocol.md`、`README`、发布清单、三份评审状态头互不矛盾。
 - 台账每行状态为 `已修`/`部分修（剩余项已标 1.0 前或 1.0 后）`/`已裁决不修`/`1.0 前`/`1.0 后`，无 `待办` 遗留（1.0 范围外除外）。
+
+---
+
+## 9. 第三轮体检（2026-12-08）
+
+范围：全部生产代码（31 个文件 / 9 678 行）与测试（70 个文件 / 22 791 行）通读，重点是规范、安全、逻辑错误三者交叉的位置。结论：无 `Critical`/`High`；一项中级可观测性缺陷（F1）与四项低危/可选（F2–F5），F1–F5 同批修复。
+
+| ID | 级别 | 位置 | 问题 | 处置 |
+|---|---|---|---|---|
+| F1 | 中（可观测性） | `unary_server.go` `finish`/`writeStatus` | `writeStatus` 失败时 `finish` 直接返回、不设 `publishedErr`，`outcome()` 返回 nil，`StreamEnded` 把未送达的终态报成干净完成；`abortWith`/`finishSend` 却在发布前就设 `publishedErr`，三处策略不一致 | 已修：新增 `publishStatus`（失败计数 + `logControlPublishFailure`），`finish` 先记终态再发布；`writeTrailers` 失败改为记 WARN 后照发状态 |
+| F2 | 低（注释） | `server_stream.go` `abortWith` 注释 | 注释写「Send 报 io.EOF」，实际报中止原因 | 已修：注释改为「只有正常 end 帧才是 io.EOF」 |
+| F3 | 低（防御） | `unary_client.go` `deliver` | 第二条响应被静默丢弃，无任何计数 | 已修（保守）：只计 `duplicateResponses`，不改变对端可见行为、不终止 |
+| F4 | 低（注释） | `unary_client.go` `Receive` | 校验失败的分支为什么不发 cancel 没有说明 | 已修：补注释（对端已产出唯一响应，`publishCancel` 也会跳过） |
+| F5 | 低（日志） | `log.go` `logPanic`/`logControlPublishFailure` | 身份字段与 error 未截断，是日志放大面 | 已修：三个身份字段过 `logProtocolFieldMaxBytes`，error 过 `errorFieldMaxBytes` |
+
+撤回项：初判「`streamStarted` 缺 panic 守卫」不成立——`metrics.go` 的 `recoverCallback` 已覆盖所有回调。
+
+验证：`TestUnaryStatusPublishFailureIsLoggedAndCounted`、`TestUnaryTrailerNameFailureKeepsStatus`、`TestUnarySecondResponseIsCounted`；`trustlab` 规格锚点因 `log.go` 出现两处相同片段而改为带 `msgProtocolError` 前缀的唯一锚点（变异数不变，仍 39）。

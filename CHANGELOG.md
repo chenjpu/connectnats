@@ -47,6 +47,8 @@
 
 - **客户端终止入口收敛（P18-J）**：`Close`、本地 `abort`（含 keepalive 超时与协议违规）与 ctx 取消现在共用 `terminateLocked`——在锁内置终止态、写 sticky 错误、快照并清空未投递响应。此前这段语义抄了三份，新增一条终止入口就可能漏掉 CI-3/CI-4。三条路径的尾部策略保持原样：`Close` 在 `ready` 之前保留开窗宽限并只在服务端未结束时发 cancel，`abort` 记协议错误并写日志，ctx 入口静默返回。`handleEnd` 是 peer 路径，仍保留 pending 供 `Receive` 排空。无 API、wire 格式或错误码变化；不变量测试断言未改。
 
+- **一元状态发布失败不再被吞（第三轮体检）**：单消息一元只有一条响应，没有重试，也没有 `end` 帧通道。此前 `finish` 在状态发布失败时直接返回，`StreamEnded` 仍报「干净完成」。现在先记录 handler 的终态再发布；发布失败写一条 `connectnats: failed to publish a control frame`（`frame=status`）并计入该调用的发布失败数。trailer 名非法只丢 trailer、状态照发（`frame=trailers`）；第一条之后到达的响应只计入内部计数，不改变对端可见行为。`logPanic` 与发布失败日志的 `stream`/`procedure`/`subject`/`error` 字段一并做与协议错误相同的截断。无 API、wire 格式或错误码变化。
+
 ### 新增
 
 - `connectnats.ProtocolName`：`CallInfo.Protocol` 的公开常量（值 `nats`），按协议分支的拦截器与指标不再需要硬编码字符串。

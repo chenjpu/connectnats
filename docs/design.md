@@ -467,7 +467,7 @@ for:
 
 - 构造时先检查 ctx 是否带 deadline（开启 `WithUnaryDeadlineRequired()` 时缺失直接 `InvalidArgument`，见 ADR-035），再解析 method subject、占用并发名额，并把 `<streamToken>` 路由注册进 `Transport.routes`；
 - `Send` 只发布一条请求消息：header 携带 `Connect-Protocol-Version`、`Connect-Procedure`、`Connect-Codec`、`Connect-Stream-Type`、`Connect-Timeout-Ms` 与用户元数据，正文是 codec 编码后的请求。请求发到 `<prefix>.<service>.<method>`（queue group），`Reply` 是 `<inboxPrefix>.<transportToken>.<streamToken>.resp`；
-- `Receive` 等待响应池 demux 投递的那一条消息：成功响应解析消息与响应 header/trailer，错误响应从 header 取 code、从正文取 end-stream JSON。第二次 `Receive` 返回 `io.EOF`；
+- `Receive` 等待响应池 demux 投递的那一条消息：成功响应解析消息与响应 header/trailer，错误响应从 header 取 code、从正文取 end-stream JSON。第二次 `Receive` 返回 `io.EOF`；第一条之后到达的响应仍被丢弃，但会计入内部 `duplicateResponses`，不改变对端可见行为（设计上由服务端保证恰好一条，计数只是防御性诊断）；
 - `SendHeaders` 与 `CloseSend` 都是一元的 no-op：没有独立的 header 帧，请求方向在请求消息发布时已经结束；
 - 取消：`Close`/ctx 取消时尽力发布一条 `<prefix>.<service>._cancel.<streamToken>`（`protocol.md` §13.3），然后释放路由与名额；
 - 指标：`StreamStarted`/`StreamEnded`，`UnaryStage` 记录 `Created`/`Sent`/`Responded`；服务端回调的 `UnaryStage` 恒为 `None`（§11）。
@@ -509,7 +509,7 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 
 > `Server.Call` 的签名是 `Call(ctx, procedure string, info *CallInfo, stream ServerStream) error`（`connect.go:348`）——不接收 `Spec`，`CallInfo` 由传输层构造。`Procedure` 必须与 `CallInfo.Spec.Procedure` 一致。
 
-**单消息一元**不进入上述步骤：`dispatchUnary` 直接在方法 subject 的 queue group 回调里校验请求 header（版本、`Connect-Procedure`、`Connect-Stream-Type`、codec/编码与 `Reply` 合法性）、占用并发名额、构造 `CallInfo` 并调用 `server.Call`；handler 的 `Send` 或错误被写成那条唯一响应，然后释放名额与 `cancelRoutes` 条目。它没有 `ready`、`routeToken`、`reqInbox`、credit 或 keepalive。
+**单消息一元**不进入上述步骤：`dispatchUnary` 直接在方法 subject 的 queue group 回调里校验请求 header（版本、`Connect-Procedure`、`Connect-Stream-Type`、codec/编码与 `Reply` 合法性）、占用并发名额、构造 `CallInfo` 并调用 `server.Call`；handler 的 `Send` 或错误被写成那条唯一响应，然后释放名额与 `cancelRoutes` 条目。它没有 `ready`、`routeToken`、`reqInbox`、credit 或 keepalive。这条唯一响应没有重试，也没有 end 帧通道：发布失败不改变对端可见行为，但会写一条 `msgPublishFailure` WARN 并计入该调用的发布失败数，`StreamEnded` 仍报 handler 的终态。
 
 ### 6.3 ServerStream
 

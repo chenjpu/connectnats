@@ -670,6 +670,7 @@ server: ← end
 - 服务端 `finalize` 发布 `end`、收到 `cancel`、deadline、keepalive 或 `Shutdown` 之后，`cleanup` 把该调用从实例池的路由表移除；池订阅本身仍在，但此后到达的帧在 demux 处被丢弃，同样不可见。
 - 服务端还存在一个**路由已移除之前**的窗口：`end` 已发布或已进入 `terminating`，但 reader 仍可能收到已入队的帧。`handleInbound` 在入口处直接丢弃这些帧并计入内部 `lateFrames`；它们不推进接收窗口、不增加 pending、不触发任何指标。路由移除之后到达的帧仍由 demux 丢弃且不计数（那属于 NATS 层，不能算作传输层指标）。
 - `end`/`headers` 这类终结帧发布失败时，调用仍然结束（没有重试），但会记一条 WARN（`connectnats: failed to publish a control frame`，含 stream、procedure、帧类型与错误）并计入内部 `publishFailures`，解释对端为何没看到终止帧。
+- 单消息一元没有帧通道：唯一响应发布失败时记同一条 WARN（`frame=status`），由该调用自己计数；trailer 名非法只丢 trailer、状态照发（`frame=trailers`，不计数）。`StreamEnded` 仍报 handler 的终态，发布失败只体现为 WARN 与计数，不改变对端可见行为。
 - `opening` 阶段的取消不是迟到帧：按 §10.5 的宽限期处理，宽限期内收到 `ready` 仍会发布 `cancel`。
 
 `lateFrames` 与 `publishFailures` 目前是内部计数，不对外暴露 API；1.0 只冻结日志字段（`stream`、`procedure`、`frame`），不冻结计数方法。

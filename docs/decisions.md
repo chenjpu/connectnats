@@ -1658,6 +1658,16 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 **证据**：`flow.go` 的 `recordConsumed` 与两侧 `mergeConsumed`；`TestSendWindowRejectsCreditBeyondSent`、`TestFlowControlClientRejectsCreditBeyondSent`、`TestServerRejectsCreditBeyondSent`；`protocol.md` §8.3 与 §14 第 9 条；`trustlab` 变异 `credit-beyond-sent`（38 → 39）。
 
+### 一元状态发布失败改为「记录 + 计数 + WARN」（第三轮体检 F1/F3，2026-12-08）
+
+**裁定**：单消息一元服务端把状态响应的发布失败从「静默丢弃」改为「先记终态、再发布；失败写 `msgPublishFailure` 并计数」；不改协议、不改线上字节，对端可见行为不变。
+
+**理由**：`serverUnaryCall.finish` 原来在 `writeStatus` 失败时直接返回，且不设置 `publishedErr`，`outcome()` 因此返回 nil；而 `metrics.go` 的契约是「nil = 干净完成」。对端一个字节都没收到，指标却报成功，属于可观测性缺陷（非安全问题）。帧路径的 `abortWith`/`finishSend` 本来就在发布前设置 `publishedErr`，一元路径与之不一致。单消息形状既没有重试，也没有 end 帧通道，失败无法返回给调用方，所以只能：先记 handler 的终态，再由 `publishStatus` 在失败时计数并写日志，运维仍能发现「对端没学到原因」。
+
+**边界**：`Metrics.StreamEnded` 报的是 handler 的终态，不用 `Unavailable` 覆盖；发布失败通过计数与 WARN 单独观察。trailer 名非法时只丢 trailer、状态照发，日志记 `frame="trailers"`，不计入 `publishFailures`（状态已送达）。一元路径的第二条响应不改变对端可见行为，只计入内部 `duplicateResponses`（保守：只计数、不终止）。`rejectUnary` 的发布失败同样写 WARN，但它不属于某个已注册 call，不参与计数。
+
+**证据**：`unary_server.go` 的 `publishStatus`、`finish`、`finishSend`、`abortWith`、`rejectUnary`；`log.go` 的 `logPanic` 与 `logControlPublishFailure` 字段截断；`TestUnaryStatusPublishFailureIsLoggedAndCounted`、`TestUnaryTrailerNameFailureKeepsStatus`、`TestUnarySecondResponseIsCounted`。
+
 
 
 
