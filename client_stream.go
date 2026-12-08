@@ -414,6 +414,38 @@ func (s *clientStream) Receive(msg any) error {
 	return s.receiveOne(msg)
 }
 
+// terminateLocked moves the stream into its sticky terminal state, snapshots
+// the pending queue for StreamMetrics, and discards responses that were never
+// delivered. It reports false when the stream already terminated, so each
+// caller keeps its own tail policy: Close keeps the opening grace period and
+// sends cancel unless the server ended, abort logs a protocol error, and the
+// context watcher returns without either.
+//
+// This prefix is the executable form of CI-3/CI-4: no local transition may
+// leave pending messages behind, and no transition may skip the snapshot that
+// StreamEnded reports. A new termination entry point only has to call it. The
+// caller must hold mu.
+func (s *clientStream) terminateLocked(err error) bool {
+	if s.terminal {
+		return false
+	}
+	s.terminal = true
+	s.terminalErr = err
+	s.snapshotPendingLocked()
+	s.pending = nil
+	s.pendingBytes = 0
+	return true
+}
+
+// closeTerminalErrorLocked picks the error Close records: the RPC context's
+// error when it already ended, otherwise Canceled. The caller must hold mu.
+func (s *clientStream) closeTerminalErrorLocked() error {
+	if ctxErr := s.ctx.Err(); ctxErr != nil {
+		return contextError(ctxErr)
+	}
+	return contextError(context.Canceled)
+}
+
 // Close abandons the RPC. It is idempotent, may run concurrently with Receive,
 // and publishes cancel when the server has already answered ready. After a
 // server end it only releases local resources. Closing before ready follows the
@@ -425,17 +457,7 @@ func (s *clientStream) Close() error {
 		return nil
 	}
 	s.closed = true
-	if !s.terminal {
-		s.terminal = true
-		if ctxErr := s.ctx.Err(); ctxErr != nil {
-			s.terminalErr = contextError(ctxErr)
-		} else {
-			s.terminalErr = contextError(context.Canceled)
-		}
-		s.snapshotPendingLocked()
-		s.pending = nil
-		s.pendingBytes = 0
-	}
+	s.terminateLocked(s.closeTerminalErrorLocked())
 	opened, ready, peerEnded := s.opened, s.ready, s.peerEnded
 	s.cond.Broadcast()
 	s.mu.Unlock()
@@ -1091,7 +1113,7 @@ func (s *clientStream) handleEnd(frame *frame) bool {
 func (s *clientStream) abort(err error) {
 	final := contextError(err)
 	s.mu.Lock()
-	if s.terminal {
+	if !s.terminateLocked(final) {
 		s.mu.Unlock()
 		// A stream can already be terminal while it is still releasing, for
 		// example a cancel during the opening grace window. Release it now so
@@ -1099,14 +1121,9 @@ func (s *clientStream) abort(err error) {
 		s.cleanup()
 		return
 	}
-	s.terminal = true
-	s.terminalErr = final
 	if isProtocolViolation(final) {
 		s.protocolErrors++
 	}
-	s.snapshotPendingLocked()
-	s.pending = nil
-	s.pendingBytes = 0
 	ready := s.ready
 	opened := s.opened
 	s.cond.Broadcast()
@@ -1134,15 +1151,10 @@ func (s *clientStream) watchContext() {
 func (s *clientStream) onContextDone() {
 	ctxErr := s.ctx.Err()
 	s.mu.Lock()
-	if s.terminal {
+	if !s.terminateLocked(contextError(ctxErr)) {
 		s.mu.Unlock()
 		return
 	}
-	s.terminal = true
-	s.terminalErr = contextError(ctxErr)
-	s.snapshotPendingLocked()
-	s.pending = nil
-	s.pendingBytes = 0
 	opened, ready := s.opened, s.ready
 	s.cond.Broadcast()
 	s.mu.Unlock()

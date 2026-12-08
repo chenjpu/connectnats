@@ -69,3 +69,5 @@
 | 门禁 | `trustlab/specs/connectnats-go.json` 的 `state-invariants`，claim `C25` |
 | 变异 | `state-queue-not-dequeued`（删 `serverStream.receiveOne` 的 `recv.dequeue()`）、`state-peer-cancel-not-aborted`（删 `peerCanceled` 的 `aborted = true`） |
 | 决策 | `decisions.md` ADR-047 |
+
+2026-12-08：ADR-047 `#4` 已落地（`client_stream.go` 的 `terminateLocked` 统一 `Close`/`abort`/ctx 三条本地入口）。本表的等式与断言一条未改，四条用例全绿；`handleEnd` 的 peer 路径仍保留 pending 供 `Receive` 排空，因此「`terminal ∧ ¬peerEnded ⇒ pending 空`」的适用范围不变。

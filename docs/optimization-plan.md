@@ -4,7 +4,7 @@
 |---|---|
 | 来源 | 2026-12-08 第三方复杂度评审（按 `f7d3940` 基线用脚本近似，非 `gocyclo`；沙箱无 Go 工具链） |
 | 复核基线 | `5e15a9d`（P18-G2 后） |
-| 状态 | 计划。**1.0 前只做两项与正确性相关的收敛（#3、#4）**，其余全部 1.0 后并带硬触发；`#3` 已完成（2026-12-08），`#4` 待做；不变量测试（`state-invariants.md`）已实施 |
+| 状态 | 计划。**1.0 前只做两项与正确性相关的收敛（#3、#4）**，其余全部 1.0 后并带硬触发；`#3`（P18-I）与 `#4`（P18-J）均已完成（2026-12-08）；不变量测试（`state-invariants.md`）已实施 |
 | 裁决 | `decisions.md` ADR-047 |
 | 记账 | `code-review-tracker.md` §3 `P18-H` |
 
@@ -33,7 +33,7 @@
 | 1 | 抽 `inbox` + `latch` | 1.0 后（可选） | `inbox` 已由 `frameQueue` 覆盖；`latch` 与 `pump` 是纯去重，行为不变，收益约 40 行。`settled`/`finished` 保留 `Once` 是有意的（重入安全由 `cleanup` 的 `claimed` 局部标志保证） |
 | 2 | 共享 `flowCore` | 1.0 后（需重开 ADR-039） | ADR-039 已否决「一个大 flow 结构体」，只共享 `awaitCredit`/`stampOutstandingCredit`/`frameQueue`。若重开，拆成 `recvFlow`/`sendFlow` 两个结构，**不**合并 `handleInbound`/`receiveOne`（两端终止语义不同） |
 | 3 | 一元与帧式共用信封校验 | **1.0 前** | 输入边界是 1.0 明写的安全承诺，而这两条路径各有一份校验：E 批加 `Connect-Window`/`Connect-Timeout-Ms` 上限时就改了两处，漂移真实发生过。前置是先写「同一 header map 在两条路径产生同一错误码与文案」的表驱动测试，再合并 |
-| 4 | 客户端终止收敛为 `terminateLocked` | **1.0 前** | 四条终止入口（`Close`、`abort`、ctx、opening 宽限）各自重复 sticky 语义与队列清空，新增一条入口就可能绕过 CI-3/CI-4。只抽公共前缀（置终止态、快照 pending、清空、广播），三个尾部策略保留；不变量 CI-1…CI-4 已把语义钉住，重构才有「不改变行为」的机器证据 |
+| 4 | 客户端终止收敛为 `terminateLocked` | **1.0 前（已落地，P18-J）** | 四条终止入口（`Close`、`abort`、ctx、opening 宽限）各自重复 sticky 语义与队列清空，新增一条入口就可能绕过 CI-3/CI-4。只抽公共前缀（置终止态、快照 pending、清空、广播），三个尾部策略保留；不变量 CI-1…CI-4 已把语义钉住，重构才有「不改变行为」的机器证据 |
 | 5 | 响应池抽 `poolSub` | 采纳（1.0 后） | `openPoolSubscription` 已共用，剩余 `runPool`（相似度 0.98）与 `flushShutdown`（0.95）；收益约 50 行，且把 `Dropped()` 检查收敛到一处 |
 | 6 | 拆长函数 | 1.0 后（最低优先） | 不减行、不改行为；只在正好要改这几个函数时顺带做。`unary_server.go` 有 7 条变异锚点，独立为「拆函数」批次不划算 |
 | 7 | 删 `armed`/`cleanupPending` | **否决** | 这两个字段是「`attach` 之后、`StreamStarted`/保活/goroutine 启动之前就有人 `Close`/`Shutdown`」窗口的守卫；`metrics-panic-*` 与 `opening-slot-early-release` 变异正打在这里。要动必须先有构造期并发终止的新测试，收益为负 |
@@ -51,9 +51,11 @@
 |---|---|---|---|
 | 0 | 已完成：不变量测试 | — | gate `state-invariants` + claim `C25`；CI/SI 全部通过 |
 | 1 | #3 信封校验共用（**已落地，P18-I**） | 跨路径一致性表驱动测试先绿 | 同一非法 header 在两条路径给出同一 `Code` 与文案；`wire.go`/`unary_server.go` 各自的变异仍被杀 |
-| 2 | #4 `terminateLocked` | 步 0；与步 1 无依赖 | 不变量测试全绿且不改断言；`Close`/`abort`/`ctx`/`end` 四条路径的既有用例不改断言 |
+| 2 | #4 `terminateLocked`（**已落地，P18-J**） | 步 0；与步 1 无依赖 | 不变量测试全绿且不改断言；`Close`/`abort`/`ctx`/`end` 四条路径的既有用例不改断言 |
 
 步 1 的落地记录：`envelope.go` 的 `parseRequestEncoding`/`parseTimeoutHeader` 由一元与帧式共用，`TestEnvelopeValidationMatchesBothForms` 钉住 11 组 header 的 code 与文案；窗口、`Connect-Has-Message` 与 payload 压缩标志仍属帧形态。该测试并入既有 `protocol` 门禁，未新增 gate、claim 或变异（`code-review-tracker.md` §3 `P18-I`）。
+
+步 2 的落地记录：`client_stream.go` 新增 `terminateLocked`，由 `Close`、`abort`、`onContextDone` 三条本地入口共用；它只做「置终止态 + 写 sticky 错误 + 快照并清空 pending」，三条尾部策略（开窗宽限/发 cancel、协议日志、静默返回）原样保留，`handleEnd` 的 peer 路径不并入。`-race -count=3` 全绿、`FuzzProtocolValidation` 30 s 通过、不变量四条用例未改断言，`client_stream.go` 的 9 条变异锚点无需重写；计数仍为 27/38/25 与 8/8/8（`code-review-tracker.md` §3 `P18-J`）。
 
 ### 3.2 1.0 后（带硬触发）
 

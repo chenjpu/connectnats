@@ -64,7 +64,7 @@
 | ID | 问题 | 来源 | 处置 | 状态 |
 |---|---|---|---|---|
 | R-P2-01 | `Transport.Close` 可能无限等待；`poolRejection` 同类型旧错误会误判；丢包检测只在下一消息到达时；`NewTransport` flush 忽略调用方 ctx；双状态来源与注释矛盾 | 外部 C7 | 文档写明 `Close` 无超时、慢消费者爆炸半径与单连接口径；`poolRejection`/丢包检测/`NewTransportContext` 留 1.0 后（ADR-045） | 部分修 |
-| R-P2-02 | 流控逻辑两端复制、`clientStream` 状态机分散、长函数 | 外部 C8 | 已抽出 `awaitCredit`（`stall.go`）、`recvWindow.stampOutstandingCredit`（`flow.go`）、`frameQueue`（`frame_queue.go`）三处机械重复；`sendLocked`/`receiveOne`/`handleInbound` 的对偶状态机刻意保留（ADR-039）；终止入口收敛（ADR-047 #4）提前到 1.0 前，长函数与其余结构项留 1.0 后 | 部分修 |
+| R-P2-02 | 流控逻辑两端复制、`clientStream` 状态机分散、长函数 | 外部 C8 | 已抽出 `awaitCredit`（`stall.go`）、`recvWindow.stampOutstandingCredit`（`flow.go`）、`frameQueue`（`frame_queue.go`）三处机械重复；`sendLocked`/`receiveOne`/`handleInbound` 的对偶状态机刻意保留（ADR-039）；终止入口已收敛为 `terminateLocked`（ADR-047 #4，P18-J），长函数与其余结构项留 1.0 后 | 部分修 |
 | R-P2-03 | 每次一元调用多一个 `watchContext` goroutine | 外部 P1 | 1.0 后可换 `context.AfterFunc`，先基准 | 1.0 后 |
 | R-P2-04 | `runPool` 每条消息读 `Dropped()`（订阅锁争用） | 外部 P2 | 先 profile 证明，未证明前不改 | 1.0 后 |
 | R-P2-05 | 单连接吞吐瓶颈更可能是 nats.go 读协程，而非 `runPool` | 外部 P3 | 文档补「一个 Transport = 一条连接 + 一个读协程」+ 慢消费者共享池队列的爆炸半径；饱和基准见 `transport_bench_test.go` | 已修 |
@@ -244,7 +244,7 @@
 | H-2 | 两条刻意偏差不写成断言：本地终止不回滚 `recv` 计数；`timeout`/`abortWith`/`keepaliveIdleExpired` 发的 `end` 不先 flush headers |
 | H-3 | 第三方复杂度评审 8 条建议逐条裁决，按「是否能让 1.0 的承诺失效」切分：#3（信封校验单一实现）与 #4（`terminateLocked`）提到 1.0 前；#1/#5/#6 纯去重、#2 需 supersede ADR-039、#8 并入 `C8#6`，全部排到 1.0 后并带硬触发；#7 否决（`docs/optimization-plan.md`、ADR-047） |
 
-状态：不变量测试已做（2026-12-08）；#3、#4 排入 1.0 前（尚未动工），其余重构排到 1.0 后，触发条件与验收见 `optimization-plan.md` §3.1/§3.2。不变量只证明实现自洽，不覆盖跨机器时序、`sync.Once` 内部状态与泄漏（后者由 `goleak`/`testgate` 负责）。
+状态：不变量测试已做（2026-12-08）；#3 已做（P18-I）、#4 已做（P18-J），其余重构排到 1.0 后，触发条件与验收见 `optimization-plan.md` §3.1/§3.2。不变量只证明实现自洽，不覆盖跨机器时序、`sync.Once` 内部状态与泄漏（后者由 `goleak`/`testgate` 负责）。
 
 提交：`test: pin stream state invariants`
 
@@ -261,11 +261,24 @@
 
 提交：`fix: share request envelope validation`
 
+### P18-J 客户端终止入口收敛（P1/已修）
+
+| 项 | 内容 |
+|---|---|
+| J-1 | 新增 `terminateLocked`：在 `mu` 内把流置为 sticky 终止态、写入 `terminalErr`、快照 pending 并清空；已经终止时返回 `false`，调用方保留各自尾部策略 |
+| J-2 | `Close`、`abort`（含 keepalive 超时与协议违规）、`onContextDone` 三条本地入口改用它；`handleEnd` 是 peer 路径（保留 pending 供 `Receive` 排空、置 `peerEnded`），不并入 |
+| J-3 | 尾部差异保持原样：`Close` 在未 ready 时走 `stopInOpening` 宽限、否则在 peer 未 end 时发 cancel；`abort` 记协议违规计数并写协议日志；ctx 入口静默返回；开窗宽限的槽位释放与后台 goroutine 未改 |
+| J-4 | 不变量断言未改：CI-3/CI-4 在 6 条客户端终止路径、24 轮四路并发终止与逐次 `Receive` 采样下继续成立；`-race -count=3` 全绿，`FuzzProtocolValidation` 30 s 通过 |
+
+状态：已修（2026-12-08）。只收敛公共前缀，未合并投递路径，未动 `sendLocked`/`handleInbound`/`receiveOne`/构造函数与 P18-A/B-1 构造期守卫；无 API、wire 格式或错误码变化。不新增 gate、claim 或变异，计数保持 27/38/25 与 8/8/8；`client_stream.go` 的 9 条变异锚点全部未受影响。
+
+提交：`refactor: funnel local termination through one helper`
+
 ### P18-G 1.0 后（登记，不阻塞）
 
 `C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
 
-ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#3）提到 1.0 前（见 `optimization-plan.md` §3.1）；本节其余项仍为 1.0 后。
+ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#3）提到 1.0 前（见 `optimization-plan.md` §3.1），两项均已落地（P18-I、P18-J）；本节其余项仍为 1.0 后。
 
 每项在 `decisions.md` 记一条「为什么现在不做 + 触发条件」，避免被误读为遗漏。
 

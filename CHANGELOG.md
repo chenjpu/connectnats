@@ -45,6 +45,8 @@
 
 - **信封校验单一实现（P18-I）**：一元单消息与帧式 `open` 现在共用 `parseRequestEncoding`/`parseTimeoutHeader`（`envelope.go`），codec、`Connect-Content-Encoding`、`Connect-Accept-Encoding` 与 `Connect-Timeout-Ms` 只有一份实现和一套文案。随之收紧两处此前不一致的边界：重复的 `Connect-Codec` / `Connect-Content-Encoding` 在两条路径都以 `Internal` 拒绝（此前一元把重复 codec 当作缺失、把重复 content-encoding 当作 identity 忽略）；带符号、前导零、负数或超出 int64 的 `Connect-Timeout-Ms` 在两条路径都以 `InvalidArgument` 拒绝（此前一元透出 `Internal` 与解析器文案，负数则被静默当作无 deadline）。窗口、`Connect-Has-Message` 与 payload 压缩标志属于帧形态，仍由帧式路径单独校验。`window`/`timeout` 上限、错误码与 wire 格式不变；新增 `TestEnvelopeValidationMatchesBothForms` 把 11 组 header 在两形态下的 code 与文案钉在一起。
 
+- **客户端终止入口收敛（P18-J）**：`Close`、本地 `abort`（含 keepalive 超时与协议违规）与 ctx 取消现在共用 `terminateLocked`——在锁内置终止态、写 sticky 错误、快照并清空未投递响应。此前这段语义抄了三份，新增一条终止入口就可能漏掉 CI-3/CI-4。三条路径的尾部策略保持原样：`Close` 在 `ready` 之前保留开窗宽限并只在服务端未结束时发 cancel，`abort` 记协议错误并写日志，ctx 入口静默返回。`handleEnd` 是 peer 路径，仍保留 pending 供 `Receive` 排空。无 API、wire 格式或错误码变化；不变量测试断言未改。
+
 ### 新增
 
 - `connectnats.ProtocolName`：`CallInfo.Protocol` 的公开常量（值 `nats`），按协议分支的拦截器与指标不再需要硬编码字符串。
