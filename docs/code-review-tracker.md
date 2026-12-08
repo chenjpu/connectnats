@@ -9,7 +9,7 @@
 | 目标 | 1.0.0 前清掉全部 P0 与 1.0 范围内的 P1；其余进入显式待办 |
 | 约定 | 行号为 2026-12-06 快照，会随修复漂移；定位以符号名为主，行号为辅 |
 
-状态取值：`待办` / `进行中` / `已修` / `已裁决不修` / `1.0 后`。
+状态取值：`待办` / `进行中` / `已修` / `部分修` / `已裁决不修` / `1.0 后`。
 
 ---
 
@@ -52,7 +52,7 @@
 | R-P1-07 | 中 | NATS 回调入口无 `recover`；fuzz 只覆盖 `parseFrame`/`decodeEndStream` | 外部 S7 | `server_dispatch.go`、`micro_server.go:60`、`unary_server.go:521` | E | 已修 |
 | R-P1-08 | 中 | 输入上界缺失：`Connect-Timeout-Ms` 乘法溢出、`Connect-Window` 32 位截断 | 外部 S6 | `wire.go:365`、`unary_server.go:169` | E | 已修 |
 | R-P1-09 | 中 | 一元服务端请求体滞留：`Receive` 解码后未置空 `c.request` | 外部 P10 | `unary_server.go:340` | E | 已修 |
-| R-P1-10 | 高 | `Shutdown` 是立即中止而非排空，命名与 README 暗示不一致 | 外部 C3 | `server.go:386-397`；`README` 示例 | F | 待办 |
+| R-P1-10 | 高 | `Shutdown` 是立即中止而非排空，命名与 README 暗示不一致 | 外部 C3 | `server.go:386-397`；`README` 示例 | F | 已修（ADR-042） |
 | R-P1-11 | 中低 | `subjectCount` 上限存在并发竞态，注释「never exceeds」不准确 | 自查 | `transport.go:355-376`、`:88-91` | B-1 | 已修 |
 | R-P1-12 | 中低 | 一元成功路径未走 `validateInbox`，与错误路径不对称 | 自查 | `unary_server.go:521-524`、`:663-681` | E | 已修 |
 | R-P1-13 | 中 | keepalive 的 `TryLock` 失败后 `markSent`：只接收、不出帧的流会连续错过 ping，被对端按 timeout 判死 | 外部 N1 | `client_stream.go` `sendKeepalivePing`、`server_stream.go` `sendKeepalivePing`、`keepalive.go` `step` | F2 | 已修 |
@@ -63,27 +63,27 @@
 
 | ID | 问题 | 来源 | 处置 | 状态 |
 |---|---|---|---|---|
-| R-P2-01 | `Transport.Close` 可能无限等待；`poolRejection` 同类型旧错误会误判；丢包检测只在下一消息到达时；`NewTransport` flush 忽略调用方 ctx；双状态来源与注释矛盾 | 外部 C7 | 文档写明限制 + 测试钉住现状；加超时/`NewTransportContext` 留 1.0 后 | 待办 |
+| R-P2-01 | `Transport.Close` 可能无限等待；`poolRejection` 同类型旧错误会误判；丢包检测只在下一消息到达时；`NewTransport` flush 忽略调用方 ctx；双状态来源与注释矛盾 | 外部 C7 | 文档写明 `Close` 无超时、慢消费者爆炸半径与单连接口径；`poolRejection`/丢包检测/`NewTransportContext` 留 1.0 后（ADR-045） | 部分修 |
 | R-P2-02 | 流控逻辑两端复制、`clientStream` 状态机分散、长函数 | 外部 C8 | 已抽出 `awaitCredit`（`stall.go`）、`recvWindow.stampOutstandingCredit`（`flow.go`）、`frameQueue`（`frame_queue.go`）三处机械重复；`sendLocked`/`receiveOne`/`handleInbound` 的对偶状态机刻意保留（ADR-039）；长函数留 1.0 后 | 部分修 |
 | R-P2-03 | 每次一元调用多一个 `watchContext` goroutine | 外部 P1 | 1.0 后可换 `context.AfterFunc`，先基准 | 1.0 后 |
 | R-P2-04 | `runPool` 每条消息读 `Dropped()`（订阅锁争用） | 外部 P2 | 先 profile 证明，未证明前不改 | 1.0 后 |
-| R-P2-05 | 单连接吞吐瓶颈更可能是 nats.go 读协程，而非 `runPool` | 外部 P3 | 文档补「一个 Transport = 一条连接 + 一个读协程」+ 饱和基准 | 待办 |
+| R-P2-05 | 单连接吞吐瓶颈更可能是 nats.go 读协程，而非 `runPool` | 外部 P3 | 文档补「一个 Transport = 一条连接 + 一个读协程」+ 慢消费者共享池队列的爆炸半径；饱和基准见 `transport_bench_test.go` | 已修 |
 | R-P2-06 | 每帧 header 分配可再省约 3 次 | 外部 P4 | 微优化，1.0 后 | 1.0 后 |
-| R-P2-07 | 默认内存上界偏大（1024×16×1 MiB ≈ 16 GiB） | 外部 P7 | `Mount` 在默认配置打 WARN；不改默认值 | 待办 |
-| R-P2-08 | 编码/解压缓冲未池化；压缩项已被证伪 | 外部 P8 | 只做 `encodeMessage` 预估容量 + 解压初值；压缩先实测 | 待办 |
-| R-P2-09 | 没有调用方身份，`Connect-Req-*` 身份 header 不可信 | 外部 S3 | README/`design.md` 单列一节；不改代码 | 待办 |
-| R-P2-10 | Actions 用 tag 固定，`nats:2` 浮动 | 外部 E1 | 固定 SHA + Dependabot；需联网，单独提交 | 待办 |
-| R-P2-11 | 缺 `SECURITY.md`、`dependabot.yml`、`CODEOWNERS` | 外部 E2 | 补前两项；`CODEOWNERS` 单人项目可免 | 待办 |
+| R-P2-07 | 默认内存上界偏大（1024×16×1 MiB ≈ 16 GiB） | 外部 P7 | `Mount` 在 `≥1 GiB` 时打 WARN；不改默认值（ADR-044） | 已修 |
+| R-P2-08 | 编码/解压缓冲未池化；压缩项已被证伪 | 外部 P8 | 微优化，1.0 后按 ADR-045 的 profile 触发条件处理；压缩先实测 | 1.0 后 |
+| R-P2-09 | 没有调用方身份，`Connect-Req-*` 身份 header 不可信 | 外部 S3 | README「已知限制」与 `production-deployment.md` §7 单列；不改代码 | 已修 |
+| R-P2-10 | Actions 用 tag 固定，`nats:2` 浮动 | 外部 E1 | Actions 固定到提交 SHA + Dependabot；镜像 digest 需访问镜像仓库，登记为发布清单已知问题 | 部分修 |
+| R-P2-11 | 缺 `SECURITY.md`、`dependabot.yml`、`CODEOWNERS` | 外部 E2 | 补前两项；`CODEOWNERS` 单人项目可免 | 已修 |
 | R-P2-12 | 根模块带测试/示例依赖（`nats-server`、`otel*`） | 外部 E4 | 1.0 后拆模块；先记 ADR | 1.0 后 |
-| R-P2-13 | 提交信息与注释用内部编号，脱离计划文档不可读 | 外部 E6 | 提交信息自描述；注释引用改文档锚点 | 待办 |
-| R-P2-14 | 计划类文档与使用者文档混在 `docs/` | 外部 E7 | 本轮加状态头与索引，不做大搬迁 | 待办 |
+| R-P2-13 | 提交信息与注释用内部编号，脱离计划文档不可读 | 外部 E6 | 提交信息改为自描述标题（`docs:`/`fix:` + 说明），内部编号只放正文；注释引用改符号名或文档锚点（`dev-environment.md` §4） | 已修 |
+| R-P2-14 | 计划类文档与使用者文档混在 `docs/` | 外部 E7 | 新增 `docs/README.md` 索引（类型/状态/入口），不搬迁文件 | 已修 |
 | R-P2-15 | 根目录 60+ 测试文件 | 外部 E8 | 1.0 后按主题合并 + 重量级加 build tag | 1.0 后 |
-| R-P2-16 | `Option` 的 0 值语义不一致（不限/关闭） | 外部 E9 | 文档列矩阵；API 收敛留 v2.x | 待办 |
-| R-P2-17 | README 的「已冻结」口径与预览定位冲突 | 外部 E10 | 统一为「协议 v1 冻结、API 预览」，本轮复核 | 待办 |
+| R-P2-16 | `Option` 的 0 值语义不一致（不限/关闭） | 外部 E9 | README「`0` 值语义」矩阵 + ADR-044；API 收敛留 v2.x | 已修 |
+| R-P2-17 | README 的「已冻结」口径与预览定位冲突 | 外部 E10 | 统一为「协议 v1 冻结、API 预览」；README/CHANGELOG/清单复核一致 | 已修 |
 | R-P2-18 | `end` 之后、ctx 取消前迟到帧未统一拦截 | 自查 | `handleInbound` 入口加 `endSent`/`terminating` 判定 + 计数 | 已修 |
 | R-P2-19 | 终结帧发布失败被静默吞掉，无日志 | 自查 | 记 WARN + 计数；不改返回语义；P18-E 覆盖 `finalize`/`abortWith`/`timeout`，F2 补齐空闲超时路径 | 已修 |
-| R-P2-20 | `WithReadBuffer` 文档称「仅 `WithWindow(0)` 生效」，实际无条件影响池队列容量 | 自查 | 修 README 与 `connectnats.go` 注释 | 待办 |
-| R-P2-21 | 陈旧注释：`M6 adds the timer`、`reader 退订` | 自查 | 直接改注释 | 待办 |
+| R-P2-20 | `WithReadBuffer` 文档称「仅 `WithWindow(0)` 生效」，实际无条件影响池队列容量 | 自查 | 修 `connectnats.go` 注释与 README：池队列下限 256，有限窗口时每流队列仍随窗口 | 已修 |
+| R-P2-21 | 陈旧注释：`M6 adds the timer`、`reader 退订` | 自查 | 改注释：keepalive 指向 `keepalive.go`，`design.md` §5.5 改为「停止收帧并清理路由」 | 已修 |
 | R-P2-22 | `Service.isClosed()` 每次 dispatch 取 `service.mu`；`metricsInfo()` 在判空之前求值 | 外部 C8#5/#6 | `closed` 改 `atomic.Bool`（本轮已做）；指标惰性构造涉及 8 处调用点、收益仅每次调用一次加锁，继续挂账 | 部分修 |
 
 ### 2.4 不采纳 / 已证伪
@@ -195,7 +195,18 @@
 | F-8 | `decisions.md` 追加 ADR：token 随机化、一元单响应守卫、Shutdown 语义、版本与 tag 口径、配额选项、1.0 后重构登记 |
 | F-9 | `v1.0-release-checklist.md` 增加「已知问题」行，链接台账 |
 
-提交：`docs: track the reviews, decisions and known limits`
+状态：已修（2026-12-08）。逐项落地：
+
+1. **F-1**：`Shutdown` 语义在 `decisions.md` ADR-042、README 硬限制、`production-deployment.md` §9 统一为「停止接新调用 + 立即中止」，`WithShutdownGrace` 明确登记为 1.0 后增强。
+2. **F-2/F-3**：README「已知限制与非目标」补无调用方身份、`Shutdown` 不排空、`Transport.Close` 可能无限等待、慢消费者共享池队列的爆炸半径、指标回调同步执行；新增「`0` 值语义」矩阵；`production-deployment.md` §7 同步同一口径。
+3. **F-4**：`WithReadBuffer` 注释与 README 改为「池队列（下限 256）+ 无限窗口时的每流容量」；`client_stream.go`/`server_stream.go` 的 `M6` 注释改指 `keepalive.go`；`design.md` §5.5 的「reader 退订」改为「停止收帧并清理路由」。
+4. **F-5**：`Mount` 在默认上界 ≥1 GiB 时打 `connectnats: default memory budget is large`，只提示、不改默认值；`TestMountWarnsAboutLargeDefaultMemoryBudget` 钉住「默认有、收窄后无」。
+5. **F-6**：Actions 固定到提交 SHA（checkout v4.4.0、setup-go v5.6.0、golangci-lint-action v8.0.0、govulncheck-action v1.1.0）；新增 `SECURITY.md` 与 `.github/dependabot.yml`；`docs/README.md` 提供索引与状态；`dev-environment.md` §4 改为自描述提交标题。`nats:2` 的 digest 未固定，因为评审环境访问不到镜像仓库，登记为发布清单已知问题。
+6. **F-7**：三份评审加状态头（基线 `f7d3940`、行号会漂移）；自查条目标为 `SI-1`–`SI-8` 并附台账 ID 与状态表；外部评审沿用 `C*`/`S*`/`E*`/`P*` 稳定 ID。
+7. **F-8**：新增 ADR-041（一元单响应与计数后置）、ADR-042（`Shutdown` 语义）、ADR-043（tag/版本/`go 1.27.4`）、ADR-044（配额与 `0` 值）、ADR-045（1.0 后重构触发条件）；token 随机化仍由 ADR-036 覆盖。
+8. **F-9**：发布清单新增 §6「已知问题（未关闭）」并更新 ADR 范围到 001–045。
+
+提交：`docs: close the P18-F documentation and supply-chain items`
 
 ### P18-F2 存活判定与一元预算（P1，1.0）
 
@@ -298,4 +309,4 @@
 - 默认规格变异 31/31 杀死、逃逸率 0；夜间 6/6；两份 `verify` pass。
 - `HEAD` 有对应证据目录；工作树干净；所有新提交签名。
 - `decisions.md`、`protocol.md`、`README`、发布清单、三份评审状态头互不矛盾。
-- 台账每行状态为 `已修`/`已裁决不修`/`1.0 后`，无 `待办` 遗留（1.0 范围外除外）。
+- 台账每行状态为 `已修`/`部分修（剩余项已标 1.0 后）`/`已裁决不修`/`1.0 后`，无 `待办` 遗留（1.0 范围外除外）。

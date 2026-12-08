@@ -27,6 +27,7 @@ const (
 	msgMicroError      = "connectnats: dropping micro discovery response"
 	msgPublishFailure  = "connectnats: failed to publish a control frame"
 	msgShutdownResidue = "connectnats: shutdown timed out with calls still running"
+	msgMemoryBudget    = "connectnats: default memory budget is large"
 )
 
 // logProtocolError records a frame-level protocol violation. The record always

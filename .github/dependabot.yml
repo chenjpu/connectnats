@@ -1,0 +1,16 @@
+version: 2
+
+# Actions are pinned to commit SHAs in the workflows; this keeps them moving
+# without letting a tag move underneath the build.
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

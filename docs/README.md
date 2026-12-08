@@ -1,0 +1,29 @@
+# 文档索引
+
+仓库当前处于预览期：协议 v1 的帧格式与 header 已冻结，Go API 与默认值仍可能调整（ADR-043）。本页只做导航与状态标注，不重复正文；正文口径以各文档与 `decisions.md` 为准。
+
+| 文档 | 类型 | 状态 | 说明 |
+|---|---|---|---|
+| [design.md](design.md) | 设计 | 随实现更新 | 总体架构、客户端/服务端、双向流、流控、错误与安全 |
+| [protocol.md](protocol.md) | 规范 | 协议 v1 冻结 | 唯一 v1 线协议：单消息一元、流式帧、header、状态载荷、序号与 credit |
+| [stream-lifecycle.md](stream-lifecycle.md) | 设计 | 随实现更新 | 四种流型的终止原因、对端通知、清理与注册表不变量 |
+| [production-deployment.md](production-deployment.md) | 运维 | 随实现更新 | 账号与 ACL、前缀、inbox、尺寸预算、重连、滚动升级与验收 |
+| [micro-adapter.md](micro-adapter.md) | 设计 | 预览 | 默认关闭的 `$SRV` 发现与统计适配器 |
+| [observability.md](observability.md) | 使用 | 预览 | 用 `otelconnect` 接入 OpenTelemetry |
+| [dev-environment.md](dev-environment.md) | 开发 | 随环境更新 | 工具链、提交前门禁、Windows 坑与 WSL `-race` |
+| [decisions.md](decisions.md) | 决策 | 只追加 | ADR 与问题裁决；新决策不改写旧记录 |
+| [development-plan.md](development-plan.md) | 计划 | 历史 + 当前批次 | M0–M8 里程碑、V2 批次、验收标准与测试矩阵 |
+| [v0.2-gap-analysis.md](v0.2-gap-analysis.md) | 计划 | 历史快照 | v0.2 差异分析；不代表当前实现 |
+| [v1.0-release-checklist.md](v1.0-release-checklist.md) | 计划 | 当前 | 发布门禁、已知问题与回滚 |
+| [pool-registry-audit.md](pool-registry-audit.md) | 计划 | 历史快照 + 结论 | 池化/注册表审计；三类泄漏边界与证据锚点 |
+| [code-review-tracker.md](code-review-tracker.md) | 计划 | 当前 | 三份评审的台账、批次、变异与完成判据 |
+| [code-review-external.md](code-review-external.md) | 评审原文 | 归档（基线 `f7d3940`） | 外部静态评审；除状态头外不改写，行号会漂移 |
+| [code-review-self-implementation.md](code-review-self-implementation.md) | 评审原文 | 归档（基线 `f7d3940`） | 白盒自查；条目 ID `SI-1`–`SI-8` |
+| [code-review-self-crosscheck.md](code-review-self-crosscheck.md) | 评审原文 | 归档（基线 `f7d3940`） | 对外部评审的逐条核验 |
+
+约定：
+
+- 使用者文档（README、`design.md`、`protocol.md`、`production-deployment.md`）用中文，代码注释用英文。
+- 基准数字只代表 loopback/单机，不是跨机器承诺；未验证拓扑见 `production-deployment.md` §12。
+- 历史评审与计划保持原文，修复状态写进 [code-review-tracker.md](code-review-tracker.md)，避免两处口径分叉。
+- 证据目录在 `trustlab/evidence/`，锚定提交哈希；纯文档提交也会改变源码锚点，需重跑默认与夜间证据。

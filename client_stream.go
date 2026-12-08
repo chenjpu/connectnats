@@ -770,7 +770,8 @@ func (s *clientStream) handleInbound(msg *nats.Msg) bool {
 	case frameCredit:
 		return s.handleCredit(frame)
 	case framePing:
-		// Receiving any frame proves the server is alive; M6 adds the timer.
+		// Receiving any frame proves the server is alive. The deadline that
+		// acts on this observation lives in keepalive.go, shared per Transport.
 		return true
 	case frameEnd:
 		return s.handleEnd(frame)

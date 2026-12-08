@@ -57,12 +57,22 @@
 - **测试门禁增加资源泄漏检查**：`internal/natstest` 记录每个进程内 NATS server，包级 `TestMain` 在全部测试后仍有监听者就失败并打印地址；`internal/testgate` 在同一时点检查堆增长（上限 32 MiB）与 Linux fd 增长（允许 +16）；根包继续用 `goleak` 查 goroutine 泄漏。Windows 的进程句柄计数混入 runtime 线程句柄，噪声过大，因此只检查堆与监听。CI 的 `test` 与 nightly `soak` job 另查残留 `nats-server` 进程。无 API、线协议或默认值变化。
 - **跨节点低订阅上限验收**：`TestClusterPoolLowSubscriptionLimit` 在真实集群上以 200 个并发一元调用验证池化订阅——客户端与服务端各连一个节点，全部成功且服务端连接订阅数不随调用数增长。nightly `cluster` job 现在通过配置文件给三个节点设 `max_subscriptions: 64`（该值没有命令行 flag），并在 `/varz` 逐节点断言其生效，否则 job 直接失败。此前这一项只在单节点 `TestServicePoolSurvivesLowSubscriptionLimit` 覆盖。无 API、线协议或默认值变化。
 - **故障注入与夜间长稳**：`fault_test.go` 覆盖「服务端在 `ready` 前消失」与「业务提交后实例失联」，两者都只能以 `Unavailable` 结束；`soak_test.go` 由 `CONNECTNATS_SOAK_DURATION` 开启，`nightly.yml` 新增独立 soak job（默认 1 小时、带 `-race`）。长稳在截止前停止发新调用，因此任何错误都判失败，并在运行中比对堆与 goroutine 增长。route/leaf 拓扑测试暂缓（2026-12-02 裁决，环境不具备）。
+- **内存上界 WARN**：`Mount` 在 `WithMaxConcurrentCalls × WithWindow × 有效接收上限 ≥ 1 GiB` 且配置了 `WithLogger` 时记录 `connectnats: default memory budget is large`，附带并发、窗口、有效上限与上界字节。只提示，不改变默认值，也不拒绝调用；默认组合约 16 GiB。
 
 ### 删除
 
 - `WithProtocolVersion3`（自一元改为单消息后一直是无效果的空操作）。
 - 帧式一元的服务端入口与测试开关；一元只能走单消息，流式只能走帧。
 - `Connect-Protocol-Version` 的 `2`/`3` 字面量与 `v3_*.go` 文件名；源码统一为 `unary_*` 与 `protocolVersion = 1`。
+
+### 文档与供应链
+
+- 三份评审（外部、自查、核验）加状态头与稳定 ID：基线 `f7d3940`、行号会漂移；自查条目标为 `SI-1`–`SI-8`，修复状态统一记在 `docs/code-review-tracker.md`。
+- `decisions.md` 新增 ADR-041（一元单响应与发送计数后置）、ADR-042（`Shutdown` 是立即中止，`WithShutdownGrace` 留 1.0 后）、ADR-043（预览期不打 tag、1.0.0 才冻结、维持 `go 1.27.4`）、ADR-044（配额默认值与 `0` 值语义）、ADR-045（1.0 后重构的触发条件）。
+- README 新增「`0` 值语义」矩阵与调用方身份、`Shutdown` 不排空、`Close` 无超时、慢消费者爆炸半径、回调同步执行等已知限制；`production-deployment.md` §7/§9 同步。
+- 新增 `docs/README.md` 文档索引（类型/状态/入口）；`dev-environment.md` §4 改为自描述提交标题。
+- 新增 `SECURITY.md` 与 `.github/dependabot.yml`；CI/nightly 的 Actions 固定到提交 SHA，由 Dependabot 每周提更新。
+- `v1.0-release-checklist.md` 新增 §6「已知问题（未关闭）」，覆盖跨机器/分区未验证、锁内 I/O、指标惰性构造、`nats:2` 未固定 digest、证据仅本地等边界。
 
 ### 升级说明（0.x → 1.0.0，破坏性）
 

@@ -56,7 +56,7 @@ go test -count=1 -timeout 10m ./...
 
 - 只显式 `git add <具体文件>`，**不要** `git add -A` 或 `git add .`。历史上一次 `git add -A` 把三份未跟踪的 RFC 输入文档带进了提交。
 - 提交前看 `git diff --cached --stat`，确认文件清单与行数；单个提交 ≤600 行（生成代码单独说明）。
-- 标题以任务 ID 开头，例如 `V2-P14-B: pin the $SRV control payload bytes`。
+- 标题自描述：`fix:`/`docs:`/`feat:` 前缀 + 一句说明（例如 `fix: keep deferred pings and idle progress honest`）；内部任务 ID 只在正文需要时出现，不能作为标题的唯一信息。
 - **PowerShell 双引号会展开 `$SRV`、`$?` 等变量**，提交信息里含 `$` 时一律用单引号：`git commit -S -m 'V2-P13-C: report $SRV.STATS ...'`。
 - 全部提交使用 GPG 签名，密钥 `3307FBCB216AE5B3590DA64277C7D345C0554C60`（`chenjpu <chenjpu@gmail.com>`）。用 `git log --show-signature -1` 核对。
 - 失败过的 amend 要重新跑 `git show --stat` 确认签名与文件清单。

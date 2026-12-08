@@ -444,9 +444,9 @@ for:
 
 `Receive` 只负责从 `pending` 取一条、解压与大小校验、解码、更新 `ReceiveStats`，然后返回。
 
-`end` 之后 reader 只退订、**不** cancel 派生的 ctx：已入队消息还要交给 `Receive` 解压和解码，而 codec 调用需要仍然存活的 ctx。终止态与 `cancel()` 由 `Receive` 消费终止态时统一回收（见 §5.6）。
+`end` 之后 reader 只停止收帧并清理路由、**不** cancel 派生的 ctx：已入队消息还要交给 `Receive` 解压和解码，而 codec 调用需要仍然存活的 ctx。终止态与 `cancel()` 由 `Receive` 消费终止态时统一回收（见 §5.6）。
 
-**连接关闭**：`ChanSubscribe` 的 channel 在 NATS 连接关闭时不会关闭，因此客户端给池订阅注册 `SetClosedHandler`。该回调运行在连接的关闭路径上（持有连接锁），只能关闭一个 channel；demux 协程醒来后把全部在飞流置为 `Unavailable`，并由各流 reader 退订与 `cancel()` 回收。否则一条跨 `conn.Close()` 存活的流会永久泄漏 reader 协程。单条流自然结束时也必须由 reader 自己 `cleanup`，因为池化后没有 per-stream channel 关闭来兜底。
+**连接关闭**：`ChanSubscribe` 的 channel 在 NATS 连接关闭时不会关闭，因此客户端给池订阅注册 `SetClosedHandler`。该回调运行在连接的关闭路径上（持有连接锁），只能关闭一个 channel；demux 协程醒来后把全部在飞流置为 `Unavailable`，并由各流 reader 清理路由与 `cancel()` 回收。否则一条跨 `conn.Close()` 存活的流会永久泄漏 reader 协程。单条流自然结束时也必须由 reader 自己 `cleanup`，因为池化后没有 per-stream channel 关闭来兜底。
 
 **不变式**：reader 只“记录终止状态”，不清空已入队的消息。`Receive` 必须先耗尽 `pending`，再返回终止错误。见 §5.6。
 

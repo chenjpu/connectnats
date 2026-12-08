@@ -9,6 +9,19 @@
 
 > 生产代码中未发现 `TODO` / `FIXME` / `XXX` / `HACK`。本地验证结果：构建、测试、`vet` 全绿，根包语句覆盖率 88.8%。`gofmt -l .` 有大量输出是本机 `core.autocrlf=true` 导致的 CRLF checkout，不是源码格式问题。
 
+> **状态头（2026-12-08）**：本文是 2026-12-06 对基线 `f7d3940` 的自查原文，除本状态头与下文 `SI-*` 编号外不改写；行号会随修复漂移，定位以符号名为准。`SI-*` 是本文条目的稳定 ID，与 [`code-review-tracker.md`](code-review-tracker.md) 的 `R-P*-*` 一一对应，修复状态以台账为准。
+
+| 本文 ID | 台账 ID | 条目 | 状态 |
+|---|---|---|---|
+| SI-1 | R-P0-01 | `StreamEnded` 回调内 `Close()` 死锁 | 已修（P18-A） |
+| SI-2 | R-P0-03 | 序号与发送窗口在失败前推进 | 已修（P18-A） |
+| SI-3 | R-P0-02 | 一元 `abortWith` 与在途 `Send` 双发布 | 已修（P18-A） |
+| SI-4 | R-P1-11 | `Transport.subjects` 上限竞态 | 已修（P18-B-1） |
+| SI-5 | R-P1-12 | 一元成功路径未 `validateInbox` | 已修（P18-E） |
+| SI-6 | R-P2-18 | `end` 后迟到帧未统一拦截 | 已修（P18-E） |
+| SI-7 | R-P2-19 | 终结帧发布失败被静默吞掉 | 已修（P18-E/F2） |
+| SI-8 | R-P2-20/21 | `WithReadBuffer` 文档与陈旧注释不一致 | 已修（P18-F） |
+
 ---
 
 ## 1. 核心文件职责与规模
@@ -31,7 +44,7 @@
 
 ## 2. 发现的问题（按严重度）
 
-### 🔴 高：`StreamEnded` 回调中调用同一流的 `Close()` 会死锁
+### SI-1 🔴 高：`StreamEnded` 回调中调用同一流的 `Close()` 会死锁
 
 `Metrics` 文档明确承诺 “Calling Close or Send on the reporting stream is safe”（`metrics.go:128-130`；`docs/design.md:945`），但实现违反了该契约：
 
@@ -42,36 +55,36 @@
 
 **建议**：把 `streamEnded` 移出 `cleanupOnce.Do`（例如 `Do` 之后用另一个 once 调用），保持“不持锁回调”的同时避免重入。
 
-### 🟠 中：序号与发送窗口在“可能失败的步骤”之前被推进
+### SI-2 🟠 中：序号与发送窗口在“可能失败的步骤”之前被推进
 
 - 服务端 `server_stream.go:601-615`：`sendSeq++`、`send.recordSent()` 先执行，随后 `encodeMetadata`（606）或 `publishLocked`（614）才可能失败。若用户设置了含 CR/LF/NUL 的响应 header，`encodeMetadata` 返回 `InvalidArgument`（`metadata.go:66-83`），帧从未上线但 seq=1 已消耗；handler 修正后重试发出 seq=2，对端 `seqGate.check`（`flow.go:155-165`）判为 `DataLoss`，且 `sent-consumed` 虚增可能让发送方永久等待不存在的 credit。
 - 客户端 `client_stream.go:358-368` 同类：`sendSeq++`/`recordSent()` 在 `publishLocked` 之前，`ErrMaxPayload` 失败后重试会留下相同缺口。
 
 **建议**：把计数推进移到所有可失败步骤之后、紧邻发布成功前；或失败时回滚计数并终止流。
 
-### 🟠 中：一元 `Shutdown` abort 与在途 `Send` 可能双发布
+### SI-3 🟠 中：一元 `Shutdown` abort 与在途 `Send` 可能双发布
 
 `serverUnaryCall.Send` 在 mu 外执行 `PublishMsg`（`unary_server.go:402-408`），之后才上锁置 `c.sent = true`（409-412）。`abortWith`（449-462）可在该窗口内通过 `!c.sent` 检查，置 `aborted` 并发布 `Unavailable`（461）。同一 `respInbox` 出现两条消息，违反 `serverUnaryCall` 文件头“恰好一条响应”的约束。客户端 `deliver`（`unary_client.go:217-225`）只保留第一条，语义勉强收敛，但不变量已被破坏。`termination_priority_test.go:294-359` 只测 abort vs `finish`，未测 abort vs `Send`。
 
 **建议**：发送前在 mu 内置“正在发送”标志；`abortWith` 见标志则跳过发布；或在 mu 内完成发布。
 
-### 🟡 中低：`Transport.subjects` 上限存在并发竞态
+### SI-4 🟡 中低：`Transport.subjects` 上限存在并发竞态
 
 `transport.go:367-374` 为 `Load() < 4096` → `LoadOrStore` → `Add(1)`：N 个并发调用不同 procedure 时都能通过检查，计数可超过 4096（`LoadOrStore` 只保证同一 key 不重复计数，不保证总量上限）。`transport.go:88-91` 注释却称 “never exceeds maxSubjectCache”。`transport_subject_cache_test.go:31-48` 是串行的。影响仅是缓存轻微超额，非功能错误。
 
-### 🟡 中低：一元成功路径未做 `validateInbox`
+### SI-5 🟡 中低：一元成功路径未做 `validateInbox`
 
 `validateInbox`（`subject.go:132-164`）拒绝通配符、空白、`/`、空 token，是“服务端发布前校验 reply”的契约。`reject`（`server_dispatch.go:156-162`）与 `rejectUnary`（`unary_server.go:663-681`）都用了它；但 `dispatchUnary`（`unary_server.go:521-524`）只检查 `msg.Reply != ""`，`newServerUnaryCall` 只用 `streamIDFromResponseInbox`（51-76，不校验通配符/空白），随后 `writeStatus`（324）与 `Send`（402-406）直接向 `respInbox` 发布。库内约束不对称，nats.go 的 subject 校验会兜底一部分。
 
-### 🟡 低：`end` 之后服务端入口未统一拦截迟到帧
+### SI-6 🟡 低：`end` 之后服务端入口未统一拦截迟到帧
 
 `finalize`（`server_stream.go:798-820`）发布 `end`（`publishEndLocked` 在 831 置 `endSent`）后、调用 `cleanup()` 取消 ctx 之前，`readLoop`（279-296）仍可能处理一帧。`handleInbound`（316-364）顶部没有 `endSent`/`terminating` 检查；`handleInboundMsg`（390）只查 `terminating`，`frameCloseSend`（338-345）也只查 `terminating`。客户端侧有对偶的 `terminal` 检查。影响限于指标与预算，不会发第二条 `end`。
 
-### 🟡 低：终结帧发布失败被静默吞掉
+### SI-7 🟡 低：终结帧发布失败被静默吞掉
 
 `server_stream.go:812-815` 的 `_ = flushHeadersLocked()` / `_ = publishEndLocked(...)`，`unary_server.go:300-302` 同样忽略 `writeStatus` 错误且不记日志。非连接类失败时调用方只能等超时且无日志线索。
 
-### 文档/注释不一致（低）
+### SI-8 文档/注释不一致（低）
 
 - `README.md:84` 与 `connectnats.go:380-384` 称 `WithReadBuffer` “仅当 `WithWindow(0)` 时生效/否则忽略”，但 `poolQueueCapacity`（`transport.go:157-164`）无条件在 `readBuffer > 256` 时用它分配共享池队列，`NewTransport`/`Mount` 均按此分配。该选项实际影响池容量。
 - 陈旧注释：`client_stream.go:800` “M6 adds the timer”、`server_stream.go:358` “M6's keepalive”，keepalive 已在 `keepalive.go` 落地。

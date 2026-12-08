@@ -774,6 +774,105 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 ---
 
+## ADR-041 一元响应与发送计数只在成功后提交
+
+**背景**：一元 `Send` 曾在锁外 `PublishMsg`、成功后才置 `sent`，`abortWith` 可在窗口内看到 `!sent` 再发一条 `Unavailable`，同一 `respInbox` 出现两条消息；帧式两侧的 `sendSeq++`/`recordSent()` 也发生在编码与发布之前，`encodeMetadata` 或 `PublishMsg` 失败后重试会跳过序号，对端判 `DataLoss`，`sent-consumed` 还会虚增。两者都破坏「每方向单发布者」与「序号连续」这两个不变量，且只在失败路径出现，正常路径测试看不出来。
+
+**决策**：
+
+1. **单响应守卫**：`serverUnaryCall` 增加 `sending` 与 `abortPending`。`Send` 在锁内置位 `sending`，发布成功后置 `sent`；`abortWith` 见 `sending` 只记录 pending，不发布；`Send` 失败时由补偿路径发布那一条 abort。`Send` 与 `abortWith` 仍然只有一个赢家，客户端不会看到第二条响应。
+2. **计数后置**：先计算 `next := sendSeq+1`，完成编码与发布，成功后才提交 `sendSeq`、`recordSent` 与 `headersFlushed`；客户端 `Send` 同构。失败即未发送，重试使用同一序号。
+3. **回调一次性**：`StreamEnded` 移出 `cleanupOnce.Do`，由 `Once` 的唯一执行者在 `Do` 返回后调用；回调内 `Close` 不再重入同一个 `sync.Once`（R-P0-01，ADR 层面与本节同批）。
+
+**证据**：`TestUnaryAbortWhileSendingSkipsPublish`、`TestUnarySendAbortRaceExactlyOneResponse`（40 轮断言恰一条）、`TestServerSendSeqNotConsumedOnHeaderEncodeFailure`、`TestClientSendSeqNotConsumedOnPublishFailure`、`TestStreamEndedCallbackMayClose`、`TestUnaryStreamEndedCallbackMayClose`；`trustlab` 变异 `unary-sending-guard`、`server-seq-commit-after-publish`、`client-seq-commit-after-publish`、`stream-ended-outside-once` 全部杀死。
+
+**做不到的部分**：守卫只保证「库自己不会发第二条」，不阻止对端把同一条响应重放；序号后置不改变 at-most-once，发布成功但网络上丢失仍以 `Unavailable`/`DataLoss` 呈现。
+
+**已否决**：在锁内完成网络发布（把 NATS I/O 放进状态锁，背压时拖住整条流）；失败后回滚 `sendSeq`（与并发 reader 的序号校验竞争，且掩盖真实缺口）；允许 `abortWith` 覆盖在途 `Send`（正是双发布的来源）。
+
+---
+
+## ADR-042 `Shutdown` 是立即中止，不是排空
+
+**背景**：`Service.Shutdown` 的命名和 README 示例容易被读成「等在飞请求做完」。实际实现是先退订、再给活跃调用发 `end` + `Unavailable` 并取消 handler ctx，然后等 handler 返回；不返回的 handler 直到进程退出仍占名额。用户若按「排空」预期安排滚动升级，会误判旧副本上的业务一定完成。
+
+**决策**：
+
+1. **语义写死为立即中止**：`Service.Shutdown(ctx)` 停止接新调用 + 立即中止在飞调用；`ctx` 只限制「等 handler 返回」的时间，不延长业务执行。需要优雅排空时先在编排层摘流量，再调用 `Shutdown`。
+2. **不新增 `WithShutdownGrace`**：1.0 不提供「先等 N 秒再中止」的库内开关；它会与 handler 不返回、ctx 到期、编排器 grace period 三者叠加，语义难以验证。登记为 1.0 后增强，触发条件是出现无法在编排层完成排空的真实部署。
+3. **`Transport.Close()` 与 `Transport.Shutdown(ctx)` 的关系写清**：`Close` 无限等待在飞流释放，`Shutdown` 有预算；两者都不关闭调用方的 `*nats.Conn`。
+
+**证据**：`shutdown_test.go` 覆盖退订顺序、活跃流收到 `Unavailable`、ctx 到期返回错误并记录残留、并发/重复调用共享完成；README「硬限制」与 `production-deployment.md` §9 使用同一措辞。
+
+**做不到的部分**：库无法终止忽略 ctx 的 goroutine；`Shutdown` 返回不代表进程内没有残留 handler，只代表库自己的注册表已清理到可观测的程度。
+
+**已否决**：把 `Shutdown` 改名为 `Abort`（破坏已发布的预览 API）；默认等待固定 grace 再中止（没有证据支持某个固定值）；用 `conn.Drain()` 代替服务级终止（NATS 连接可能被多个 Transport 共享，且 drain 不取消 handler）。
+
+---
+
+## ADR-043 预览期不打 tag，1.0.0 才冻结；维持 `go 1.27.4`
+
+**背景**：曾考虑先发 `v0.9.0` 让社区有版本可依赖，也有人建议把 `go.mod` 降到真实最低版本以放宽使用门槛。两者都与「预览期只以 `main` 提交 + `trustlab` 证据为锚点」的定位冲突；`go 1.27.4` 还是标准库漏洞 GO-2026-6859 的修复版本。
+
+**决策**：
+
+1. **预览期不打任何 tag**（包括 `v0.9.0`）：对外锚点是 `main` 上的提交哈希与 `trustlab/evidence/<UTC>-<commit>` 目录；`CHANGELOG.md` 的 `[0.9.0]（未发布）` 只是变更集合的名字，1.0.0 发布时改名为 `[1.0.0]`。
+2. **1.0.0 才冻结第一份公开规范**：协议 v1 的帧格式与 header 已冻结，但正式规范随 1.0.0 发布；1.x 只发布兼容变更，不兼容留到 v2.x。预览期内 Go API 与默认值仍可能调整。
+3. **`go 1.27.4` 不下调**：低于该补丁版本会被 `govulncheck` 判失败；这是安全基线，不是风格选择。
+
+**证据**：`git tag -l` 为空；`CHANGELOG.md` 状态头与 `README.md`「状态」使用同一口径；`docs/v1.0-release-checklist.md` 第 3 节把打 tag 标为搁置。
+
+**做不到的部分**：没有 tag 时，`go get` 只能取伪版本，社区无法用语义化版本锁定；这是预览期的有意代价。
+
+**已否决**：预览期发 `v0.9.0` 再在 1.0.0 前改动（会让 `go get` 用户以为有兼容承诺）；把 `go.mod` 降到 1.27.0（重新引入 GO-2026-6859 的判定失败）。
+
+---
+
+## ADR-044 配额与上界选项：默认值不变，`0` 值逐项写清
+
+**背景**：`Option` 的 `0` 在不同选项里分别表示「不限」「关闭」「默认」「非法」，复制配置时容易把「关闭保活」误当成「使用默认保活」，或把 `WithMaxConcurrentCalls(0)` 当成「不启用」。同时默认内存上界（1024 × 16 × 1 MiB ≈ 16 GiB）偏大，但直接收紧默认值会在预览期改变行为且缺少证据。
+
+**决策**：
+
+1. **默认值保持不变**：`WithReadMaxBytes` 4 MiB、`WithMaxConcurrentCalls` 1024、`WithWindow` 16、`WithStreamMaxBytes` 关闭、保活 30s/90s。
+2. **在 `Mount` 增加一条上界 WARN**：`maxConcurrent × window × 有效接收上限 ≥ 1 GiB` 且配置了 `WithLogger` 时记录 `connectnats: default memory budget is large`，附带各乘数与上界。只提示，不失败、不改默认值；`0`（不限）或无限窗口不参与估算。
+3. **`0` 值语义集中成表**：`WithWindow(0)` 关闭条数窗口且必须配 `WithStreamMaxBytes`；`WithReadBuffer(0)` 仅在无限窗口时非法；`WithMaxConcurrentCalls(0)` 不限；`WithSendStallTimeout(0)` 无限等待；`WithKeepalive(0, 0)` 关闭；`WithMaxCallDuration(0)`/`WithStreamIdleTimeout(0)` 关闭；大小上限的 `0` 表示不限。表在 `README.md`「`0` 值语义」，实现校验在 `options.validate`。
+
+**证据**：`TestMountWarnsAboutLargeDefaultMemoryBudget`（默认配置出现 WARN，收窄并发后不出现）；`TestReadLimitAboveMaxPayloadWarns` 保持原有口径；README 表与 `connectnats.go` 注释逐项对应。
+
+**做不到的部分**：WARN 是估算，不是 RSS 预测；它不知道实际消费速率、压缩与解压缓冲、nats.go 自身队列。真正的内存上界仍要靠 `WithStreamMaxBytes` 与部署侧限额。
+
+**已否决**：把默认并发降到 128（会改变已文档化的行为，且没有容量证据）；在 `0` 与「未设置」之间引入指针/`Option` 三态（API 复杂化，留到 v2.x）；把无限窗口当成「不限内存」放行（已在 `validate` 拒绝）。
+
+---
+
+## ADR-045 1.0 后重构与工程项的触发条件
+
+**背景**：评审中的锁分离、状态机收敛、指标惰性构造、缓冲池化、测试拆模块等属于结构收益，短期没有正确性缺陷；1.0 前改动面大、证据成本高。
+
+**决策**：逐项登记，不在 1.0 前做，触发条件如下：
+
+| 项 | 触发条件 |
+|---|---|
+| `C6` 网络 I/O 移出流状态锁 | 出现背压尾延迟的真实测量（跨机器或网关），且 `readLoop` 阻塞可复现 |
+| `C8` 流控/状态机收敛 | 同一缺陷在两个对偶实现里重复出现，或维护者无法在一次评审内同时读懂两侧 |
+| `C8#6` `metricsInfo` 惰性构造 | profile 显示每次调用的加锁进入热点；当前仅每次调用一次 |
+| `context.AfterFunc` 替代 `watchContext` | 基准证明每调用一个 goroutine 的成本可测，且 Go 版本下限允许 |
+| header/缓冲池化 | 分配 profile 排名靠前，且池化不引入跨流生命周期错误 |
+| 测试依赖拆模块 | 根模块依赖体积影响下游；当前只在测试/示例使用 |
+| 测试文件按主题合并、重量级加 build tag | 文件数量影响导航或 CI 选择，而不是为了好看 |
+| `Transport.Close` 超时 / `NewTransportContext` | 出现无法用 `Shutdown(ctx)` 解决的退出阻塞 |
+| `Dropped()` 检查降频 | profile 证明订阅锁争用来自这里 |
+| nightly `nats:2` 固定 digest | 评审环境可访问镜像仓库，且 digest 更新有流程 |
+
+**证据**：`code-review-tracker.md` §2.3 与 `development-plan.md` §19.8 的 `V2-P18-G` 行逐项引用本 ADR；台账状态只使用 `1.0 后`，不出现「待办」。
+
+**做不到的部分**：这些项目没有当前基准或故障样本，触发条件本身也可能随部署变化；登记不等于承诺。
+
+**已否决**：1.0 前一次性重构（无法在同等证据成本下验证）；只写「以后再说」而不写触发条件（会被误读为遗漏）。
+
+---
+
 ## 问题与裁决
 
 | 编号 | 问题 | 影响 | 状态 |

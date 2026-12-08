@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -225,6 +226,49 @@ func warnReadLimitAboveMaxPayload(conn *nats.Conn, opts *options) {
 	)
 }
 
+// memoryBudgetWarnBytes is the per-process upper bound at which Mount logs a
+// single warning. It is not a limit: the library never rejects a call because
+// of this number, and the real footprint depends on how fast peers send and
+// how fast handlers consume.
+const memoryBudgetWarnBytes int64 = 1 << 30
+
+// warnLargeMemoryBudget reports a configuration whose worst-case receive
+// footprint is at least memoryBudgetWarnBytes. The default (1024 concurrent
+// calls x window 16 x 1 MiB max_payload) is roughly 16 GiB, which is easy to
+// read as "normal" and hard to notice until the process is under pressure.
+//
+// The estimate is deliberately an upper bound: window messages per stream at
+// the effective receive limit, times the number of calls that may exist at
+// once. It ignores the fact that most streams never fill their window, and it
+// is not an RSS prediction. Mount only warns; changing defaults in a preview
+// release would alter documented behavior without evidence.
+func warnLargeMemoryBudget(conn *nats.Conn, opts *options) {
+	if opts.logger == nil || opts.maxConcurrent <= 0 || opts.window <= 0 || opts.readMaxBytes <= 0 {
+		return
+	}
+	effective := int64(opts.readMaxBytes)
+	if maxPayload := conn.MaxPayload(); maxPayload > 0 && effective > maxPayload {
+		effective = maxPayload
+	}
+	perStream := int64(opts.window) * effective
+	// Cap before multiplying so an extreme option value cannot overflow into a
+	// negative total that silently skips the warning.
+	if perStream <= 0 || perStream > math.MaxInt64/int64(opts.maxConcurrent) {
+		perStream = math.MaxInt64 / int64(opts.maxConcurrent)
+	}
+	upper := perStream * int64(opts.maxConcurrent)
+	if upper < memoryBudgetWarnBytes {
+		return
+	}
+	opts.logger.Warn(
+		msgMemoryBudget,
+		"maxConcurrentCalls", opts.maxConcurrent,
+		"window", opts.window,
+		"effectiveReadMaxBytes", effective,
+		"upperBoundBytes", upper,
+	)
+}
+
 // codec returns the registered codec with the given name, or nil.
 func (o *options) codec(name string) connect.Codec {
 	for _, candidate := range o.codecs {
@@ -394,8 +438,10 @@ func WithWindow(size int) Option {
 	return optionFunc(func(settings *options) { settings.window = size })
 }
 
-// WithReadBuffer sets the NATS subscription capacity used when the window is
-// unlimited. Ignored otherwise. Default 1024.
+// WithReadBuffer sets the capacity of the shared pool subscription's queue
+// (never below 256) and, when the window is unlimited (WithWindow(0)), the
+// per-stream data capacity. With a finite window the per-stream queue follows
+// the window instead. Default 1024.
 func WithReadBuffer(size int) Option {
 	return optionFunc(func(settings *options) { settings.readBuffer = size })
 }

@@ -374,9 +374,10 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 		}
 		return true
 	case framePing:
-		// A ping only proves the peer is alive, which is M6's keepalive. It
-		// deliberately does not refresh progress: a client that only pings
-		// must still be reaped by WithStreamIdleTimeout.
+		// A ping only proves the peer is alive; the shared keepalive loop in
+		// keepalive.go owns that judgement. It deliberately does not refresh
+		// progress: a client that only pings must still be reaped by
+		// WithStreamIdleTimeout.
 		return true
 	default:
 		s.terminate(errorf(connect.CodeInternal, "unexpected %s frame on the request inbox", frame.kind))

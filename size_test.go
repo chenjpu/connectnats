@@ -77,6 +77,46 @@ func TestReadLimitAboveMaxPayloadWarns(t *testing.T) {
 	}
 }
 
+// TestMountWarnsAboutLargeDefaultMemoryBudget pins the Mount-time warning for
+// the default worst-case receive budget: 1024 concurrent calls x 16-message
+// window x 1 MiB effective limit is about 16 GiB. That is an upper bound, not a
+// working set, but it is easy to mistake for one; a configuration below 1 GiB
+// must stay silent or the warning becomes background noise.
+func TestMountWarnsAboutLargeDefaultMemoryBudget(t *testing.T) {
+	t.Parallel()
+
+	largeConn, _ := natstest.RunServer(t)
+	large := &syncBuffer{}
+	largeService, err := Mount(
+		largeConn,
+		connect.NewServer(),
+		WithLogger(slog.New(slog.NewTextHandler(large, nil))),
+	)
+	if err != nil {
+		t.Fatalf("Mount (defaults): %v", err)
+	}
+	t.Cleanup(func() { _ = largeService.Shutdown(context.Background()) })
+	if !strings.Contains(large.String(), "memory budget") {
+		t.Fatalf("Mount log has no memory budget warning:\n%s", large.String())
+	}
+
+	smallConn, _ := natstest.RunServer(t)
+	small := &syncBuffer{}
+	smallService, err := Mount(
+		smallConn,
+		connect.NewServer(),
+		WithMaxConcurrentCalls(8),
+		WithLogger(slog.New(slog.NewTextHandler(small, nil))),
+	)
+	if err != nil {
+		t.Fatalf("Mount (narrow budget): %v", err)
+	}
+	t.Cleanup(func() { _ = smallService.Shutdown(context.Background()) })
+	if got := small.String(); strings.Contains(got, "memory budget") {
+		t.Fatalf("unexpected memory budget warning for a narrow configuration:\n%s", got)
+	}
+}
+
 // TestClientSendMaxBytes checks the client half of WithSendMaxBytes: a request
 // over the limit fails in Send before any frame is published, so the server
 // never sees the call, and the Transport still works for a later call.

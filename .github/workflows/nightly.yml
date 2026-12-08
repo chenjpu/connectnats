@@ -31,8 +31,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
 
@@ -53,6 +53,9 @@ jobs:
           # one-line config mounted into every node; the rest stays on flags.
           printf 'max_subscriptions: 64\n' > /tmp/nats-limit.conf
           docker network create nats-nightly
+          # nats:2 is a floating major tag. Pinning a digest needs registry
+          # access at review time; tracked as a known issue in
+          # docs/v1.0-release-checklist.md until then.
           start_node() {
             local node="$1" client="$2" monitor="$3" peers="$4"
             docker run -d --name "nats-$node" \
@@ -139,8 +142,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
 

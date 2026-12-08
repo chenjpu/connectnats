@@ -78,14 +78,14 @@ WithCompressMinBytes(1024)
 // 尺寸与流控
 WithReadMaxBytes(4 << 20)
 WithSendMaxBytes(0)          // 0 = 不限
-WithHeaderMaxBytes(64 << 10) // 0 = 关闭
+WithHeaderMaxBytes(64 << 10) // 0 = 不限
 WithStreamMaxBytes(0)        // 0 = 关闭；WithWindow(0) 时必须显式设置
 WithWindow(16)
-WithReadBuffer(1024)         // 仅当 WithWindow(0) 时生效
+WithReadBuffer(1024)         // 池队列容量；WithWindow(0) 时也是每流容量
 
 // 并发与保活
 WithMaxConcurrentCalls(1024) // 服务端与客户端通用；0 = 不限
-WithSendStallTimeout(0)      // 0 = 关闭
+WithSendStallTimeout(0)      // 0 = 无限等待窗口
 WithKeepalive(30*time.Second, 90*time.Second)
 WithMaxCallDuration(0)       // 0 = 关闭；服务端取 min(客户端 deadline, 该值)，一元与帧式都套用
 WithStreamIdleTimeout(0)     // 0 = 关闭；服务端在无数据/前进的 credit 进展时终止
@@ -125,6 +125,24 @@ WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，
 
 上表中「一元 deadline、handler 契约、keepalive 对称、procedure 来源、指标回调」五条，在 [`docs/production-deployment.md`](docs/production-deployment.md) §1.1 逐条给出了上线前的验收动作；其余三条（keepalive 余量、并发共用、`Shutdown` 残留）的验收见同文 §7、§8。
 
+### `0` 值语义
+
+同一个 `0` 在不同选项里含义不同，跨服务复制配置时最容易踩错：
+
+| 选项 | `0` 的含义 | 备注 |
+|---|---|---|
+| `WithWindow(0)` | 关闭条数窗口 | 必须同时设置 `WithStreamMaxBytes`，否则构造失败 |
+| `WithStreamMaxBytes(0)` | 关闭字节预算（默认） | 与 `WithWindow(0)` 组合会被拒绝 |
+| `WithReadMaxBytes(0)` | 不限接收大小 | 实际仍受服务端 `max_payload` 约束 |
+| `WithSendMaxBytes(0)` | 不限发送大小 | 实际仍受服务端 `max_payload` 约束 |
+| `WithHeaderMaxBytes(0)` | 不限 header 大小 | 默认 64 KiB |
+| `WithReadBuffer(0)` | 仅在 `WithWindow(0)` 时非法 | 有限窗口时表示池队列取下限 256 |
+| `WithMaxConcurrentCalls(0)` | 不限并发 | 服务端与客户端共用这一口径；不排队 |
+| `WithSendStallTimeout(0)` | 无限等待窗口 | `Send` 仍可被调用 ctx 打断 |
+| `WithKeepalive(0, 0)` | 关闭保活 | 两个参数必须同时为 0 |
+| `WithMaxCallDuration(0)` | 关闭调用总时长上限 | 仅服务端生效 |
+| `WithStreamIdleTimeout(0)` | 关闭空闲进展上限 | 仅服务端生效 |
+
 ### 尺寸与内存预算
 
 两个上限不是同一个旋钮，默认部署里先撞到的是服务端那个：
@@ -134,11 +152,11 @@ WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，
 | `max_payload` | 1 MiB | NATS 服务端配置 | 发送方在发布前被 nats.go 拒绝，`ResourceExhausted` |
 | `WithReadMaxBytes` | 4 MiB | 本库 | 解压后超过即 `ResourceExhausted`；未压缩的消息按原始大小 |
 
-因此**有效接收上限 = `min(WithReadMaxBytes, conn.MaxPayload())`**。默认组合（4 MiB / 1 MiB）的实际上限是 1 MiB；要收 4 MiB 的消息，必须先调大服务端的 `max_payload`。`NewTransport`/`Mount` 在 `WithReadMaxBytes` 大于 `conn.MaxPayload()` 且设置了 `WithLogger` 时打一条 WARN，但不失败——服务端设置可能正要调整，静默截断比一行日志更意外。
+因此**有效接收上限 = `min(WithReadMaxBytes, conn.MaxPayload())`**。默认组合（4 MiB / 1 MiB）的实际上限是 1 MiB；要收 4 MiB 的消息，必须先调大服务端的 `max_payload`。`NewTransport`/`Mount` 在 `WithReadMaxBytes` 大于 `conn.MaxPayload()` 且设置了 `WithLogger` 时打一条 WARN，但不失败——服务端设置可能正要调整，静默截断比一行日志更意外。`Mount` 还会在 `WithMaxConcurrentCalls × WithWindow × 有效接收上限 ≥ 1 GiB` 时再打一条 `connectnats: default memory budget is large`：默认值约 16 GiB，这只是上界提示，不改变默认值，也不拒绝任何调用。
 
 每流未消费字节上界 = `min(WithWindow × 有效接收上限, WithStreamMaxBytes)`；`WithStreamMaxBytes` 默认 0，表示只受窗口约束。默认窗口 16，因此每流约 16 MiB（服务端仍是默认 `max_payload` 时）；把 `max_payload` 提到 4 MiB 后是 64 MiB。服务端总量上界 ≈ `WithMaxConcurrentCalls × 每流上界`，默认 1024 时这个数字很大，是**上界而不是常态**：实际占用由发送与消费速率决定。内存敏感部署应显式收窄 `WithMaxConcurrentCalls` 或设置 `WithStreamMaxBytes`，不要依赖默认值。
 
-`WithWindow(0)` 关闭 credit（对端不再被逐条放行），此时每流唯一的上界是 `WithStreamMaxBytes`，所以该模式下必须显式设置；每流队列容量改用 `WithReadBuffer`（默认 1024）。
+`WithWindow(0)` 关闭 credit（对端不再被逐条放行），此时每流唯一的上界是 `WithStreamMaxBytes`，所以该模式下必须显式设置；每流队列容量改用 `WithReadBuffer`（默认 1024）。`WithReadBuffer` 同时决定共享池订阅的队列容量（下限 256），有限窗口时它不影响每流队列。
 
 credit 只在帧**发布成功**之后才记为已告知。发布失败，或帧在 NATS 之后被丢弃，都不会让发送方永久停在窗口边界：`window > 0` 时每个 `ping` 都携带当前累计 `Connect-Consumed`，下一个出站帧也会补带同一个值。这条补偿路径依赖保活开启（默认 `30s/90s`）；`WithKeepalive(0, 0)` 关闭保活后，补带只能等下一次业务帧。
 
@@ -173,6 +191,10 @@ core NATS 是 at-most-once，传输层无法判断业务是否已执行。调用
 - 不实现 NATS micro 的服务注册与端点模型（`micro.AddService`）；只提供默认关闭的 `$SRV` 发现与统计适配器（`WithMicroDiscovery`），不替代 NATS 自身的鉴权、TLS 与账号体系。`$SRV` 回复里的 `id` 是独立生成的随机串，与路由用的实例 token 不同源，monitor 读不到可拼 inbox 的标识。
 - **取消依赖 ACL**：调用方需 `publish: <prefix>.<service>._cancel.>`；方法名不得以 `_cancel/` 开头（`Mount` 以 `InvalidArgument` 拒绝）；取消不绑定调用者身份，边界见 [`docs/production-deployment.md`](docs/production-deployment.md) §2.5。所有 inbox 标识（实例、路由、流、池前缀）都由 `crypto/rand.Text()` 生成，旁观者猜不到下一个，但这是防瞎猜而不是防重放：能看到请求 `Reply` 的人已经拿到了取消键。
 - 账号 ACL 用 `allow_responses` 时默认每个请求只允许 1 个响应，服务端流/双向流需放宽 `max`。流式调用的请求 inbox 由服务端分配，客户端还需 `publish: <inboxPrefix>.>`（或收窄到 `*.req` 子树），因为后续帧不再是对 `open` 的响应；一元调用不需要这两项。
+- **没有调用方身份**：`Connect-Req-*` 等身份 header 不可信——任何能发布到方法 subject 的客户端都能伪造。可信边界是 NATS 账号/ACL 与连接本身，不是请求头；不要在 handler 里用它做授权。详见 [`docs/production-deployment.md`](docs/production-deployment.md) §7。
+- **`Shutdown` 是立即中止，不是排空**：`Service.Shutdown(ctx)` 先退订、再给在飞调用发 `Unavailable` 并取消 handler ctx，然后等它们返回；它不会「先让在飞请求做完」。要优雅排空，先在编排层摘流量，再调用 `Shutdown`。`Transport.Close()` 则没有超时，对端不释放时可能无限等待；需要预算时用 `Transport.Shutdown(ctx)`。
+- **慢消费者的爆炸半径是一条连接**：一个 `Transport` = 一条 `*nats.Conn` + 一条池订阅 + 一个 demux 协程，所有流的响应共用这条池队列。某条流的消费端长期不读、池队列被吃满时，`Dropped` 会波及同连接上的其他流并以 `DataLoss` 暴露，而不是只影响慢流。需要隔离时按业务拆分连接/`Transport`。
+- **指标回调在调用路径上同步执行**：`StreamStarted`/`StreamEnded` 等回调由处理该流的 goroutine 直接调用（`StreamEnded` 在清理路径上），慢回调会拖住该流的收尾；不要在回调里做阻塞 I/O 或等待同一流的操作。
 
 ## 可观测性
 
@@ -210,6 +232,7 @@ docs/                                             设计、协议、决策与部
 | 文档 | 内容 |
 |---|---|
 | [docs/design.md](docs/design.md) | 总体架构、客户端/服务端、双向流、流控、错误、安全 |
+| [docs/README.md](docs/README.md) | 文档索引：每份文档的类型、状态与入口 |
 | [docs/protocol.md](docs/protocol.md) | 唯一的 v1 线协议：单消息一元、流式帧、header、状态载荷、序号与 credit |
 | [docs/development-plan.md](docs/development-plan.md) | M0–M8 里程碑、任务 ID、验收标准、测试矩阵、CI 门禁 |
 | [docs/decisions.md](docs/decisions.md) | 关键取舍与备选方案 |
@@ -221,6 +244,7 @@ docs/                                             设计、协议、决策与部
 | [docs/production-deployment.md](docs/production-deployment.md) | 生产部署清单：账号与 ACL、前缀与队列组、inbox、尺寸与订阅预算、重连、滚动升级、日志与验收 |
 | [docs/dev-environment.md](docs/dev-environment.md) | 本机工具链、提交前门禁、Windows 坑与 WSL `-race` 路径 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更与预览说明 |
+| [SECURITY.md](SECURITY.md) | 漏洞报告渠道与安全边界 |
 
 ## 开发
 

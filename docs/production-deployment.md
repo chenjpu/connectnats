@@ -20,6 +20,7 @@
 | keepalive 对称 | 30s / 90s | 两侧同时开启；构造时校验 `timeout ≥ 2×interval`（ADR-034）；进程挂起超过 timeout 会断流 |
 | 调用上界 | 关闭 | 需要限制调用总时长时开 `WithMaxCallDuration(d)`（服务端取 `min(客户端 deadline, d)`，一元与帧式同样套用）；需要回收「对端只保活、不推进」的流时开 `WithStreamIdleTimeout(d)`，`d` 应明显大于正常帧间隔。两者仅服务端生效，默认关闭 |
 | 并发预算 | 1024 | `WithMaxConcurrentCalls` 由一元与帧式共用，按最慢调用估，不要按 QPS 估 |
+| 内存上界 | 约 16 GiB（默认上界） | `WithMaxConcurrentCalls × WithWindow × 有效接收上限` 只是上界，不是常态；`Mount` 在 ≥1 GiB 时打 `connectnats: default memory budget is large`。内存敏感部署显式收窄并发或设置 `WithStreamMaxBytes` |
 | procedure 来源 | — | 不得把不可信输入直接当 procedure 名；缓存上限 4096，超限后退化为每次拼接（ADR-033） |
 | 指标回调 | — | 仍不建议 panic：panic 会被恢复、记 ERROR（含回调名与栈）并计数，调用继续；唯一例外是客户端构造期的 `StreamStarted`，会先清理再原样抛出 |
 | 入站数值上限 | `2^31-1` / `9223372036854` | 本实现拒绝 `Connect-Window > 2147483647` 与 `Connect-Timeout-Ms > 9223372036854`（约 292 年）；`open`/一元请求返回 `InvalidArgument`，`ready` 返回 `Internal`。这是实现安全上限，不是调优项；自研对端不要发送超过此范围的值 |
@@ -155,6 +156,10 @@
 ## 7. 连接、重连与所有权
 
 - 库**不关闭**传入的 `*nats.Conn`；连接所有权归调用方。`Transport.Close`/`Shutdown` 只退订并结束在飞调用。
+- **没有调用方身份**：`Connect-Req-*` 等身份 header 是普通 header，能发布到方法 subject 的客户端都能伪造；不要在 handler 里用它做授权。可信边界是 NATS 账号/ACL 与连接属性。取消同样不绑定调用者身份（§2.5）。
+- **容量按连接共享**：一个 `Transport` 只有一条 `*nats.Conn`、一条响应池订阅和一个 demux 协程。某条流的消费端不读、池队列被 `Dropped` 吃掉时，同一连接上的其他流会一起看到 `DataLoss`；需要隔离时按业务拆分连接与 `Transport`。单连接吞吐也受 nats.go 的读协程限制，不能靠增加并发突破。
+- **`Transport.Close()` 可能无限等待**：它等待全部在飞流释放，没有超时；对端或 handler 不结束时调用会一直阻塞。进程退出、滚动升级等有预算的场景用 `Transport.Shutdown(ctx)`。
+- **指标回调同步执行**：回调由处理该流的 goroutine 直接调用，`StreamEnded` 还在清理路径上；慢回调会拖住该流收尾。不要在回调里做阻塞 I/O。
 - TLS、账号、NKey/JWT、凭据轮换全部由 NATS 连接层负责，传输层不重复鉴权。
 - 建议显式配置 nats.go 的连接参数，而不是依赖默认值：
   - `nats.MaxReconnects`（`-1` 为无限）、`nats.ReconnectWait`；
@@ -183,7 +188,7 @@
 
 ## 9. 滚动升级与退出
 
-`Service.Shutdown(ctx)` 的顺序是：退订方法与请求池（新调用得到 503 → `Unavailable`）→ 对活跃流发 `end` + `Unavailable` 并取消 handler ctx → flush → 等待 handler 返回；ctx 到期则提前返回 ctx 错误，并记录仍残留的注册表条目数。返回**不等于**干净退出：不返回的 handler 仍占名额，直到进程结束。并发或重复调用共享同一次完成。
+`Service.Shutdown(ctx)` 的顺序是：退订方法与请求池（新调用得到 503 → `Unavailable`）→ 对活跃流发 `end` + `Unavailable` 并取消 handler ctx → flush → 等待 handler 返回；ctx 到期则提前返回 ctx 错误，并记录仍残留的注册表条目数。这是**立即中止，不是排空**：它不会先让在飞请求做完；要优雅排空，先在编排层摘流量再调用。返回**不等于**干净退出：不返回的 handler 仍占名额，直到进程结束。并发或重复调用共享同一次完成。
 
 推荐的发布顺序：
 
