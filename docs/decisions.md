@@ -1682,8 +1682,12 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 **取代**：上一条 ADR（第三轮 F1/F3）中「trailer 名非法时只丢 trailer、状态照发，日志记 `frame="trailers"`」的处理方式。现在元数据丢弃由 `writeTrailers` 自行完成并记 `msgDroppedMetadata`，不再产生 `frame=trailers` 的发布失败记录；状态发布本身的 `frame=status` 记录不变。
 
+### 响应元数据累计预算的计费口径（2026-12-08）
 
+**裁定**：维持现状，不为此改代码或线协议。`WithHeaderMaxBytes` 的累计响应元数据预算按 key + value 字节计：`ready` 帧在解码后计（key 不含 `Connect-Res-` 前缀），后续 `headers`/`msg` 帧按线格式计（key 含前缀）；三处共用同一个 `responseMetaBytes` 累计值。
 
+**理由**：`ready` 的元数据在 `validateReady` 里先解码进 `connect.Header`，再内联累计；`responseMetadataUsage` 则在原始 frame header 上过滤前缀并整键计长。两条路径都只用于本地预算，差异是每个键少算一个固定前缀长度（12 字节），不会让对端无限放大 map——单帧仍受 `max_payload` 与单帧 header 预算约束，累计值仍单调增长并在越界时以 `ResourceExhausted` 结束。为 12 字节/键的差异增加第二条计费路径或改线协议，收益不足以抵消一致性成本。此前只在评审备忘里留作「待确认」，现按现状关闭。
 
+**边界**：只约束响应元数据；trailer 在 `end` 的 payload 里，仍只受 `max_payload` 约束；请求方向与 `open` 的 header 不走这条累计预算。若将来要统一口径，应让两处都按线格式 key 计（更严格），而不是反过来放宽。
 
-
+**证据**：`client_stream.go` 的 `handleReady`、`responseMetadataUsage`、`mergeResponseMetadataLocked`；`TestClientBoundsResponseMetadata`；ADR-046 第 2 条；`design.md` §12.3。
