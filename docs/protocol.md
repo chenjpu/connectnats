@@ -458,6 +458,7 @@ connect 本身不做端到端流控（HTTP/2 的窗口在传输层，且对 RPC 
 ### 8.3 credit 的发送
 
 - `Connect-Consumed` 是累计值，不是增量。
+- 接收方 MUST NOT 接受超过本侧在该方向已发布 `msg` 条数的 `Connect-Consumed`：credit 只确认已经发出的消息，超出属于对端违约，终止为 `DataLoss`（与本节末条同一口径，不为同一种违约引入第二个 code）。
 - 接收方在 `Receive` 从内部队列取走一条后 MUST 推进本地 `recvTotal`。
 - 发送时机：
   - 若 `recvTotal - lastSent >= max(1, window/2)`，立即发独立 `credit` 帧；
@@ -852,7 +853,7 @@ v2 不是「有空就加功能」的版本。只有下面这些**线协议层面
 | 6 | `end` 的 `error.code` 未知时保留 message/details 并落到 `Unknown` | `TestEndStreamUnknownCode` |
 | 7 | 客户端从 `end` 解出的错误标记了 `WithRemote()` | `TestEndStreamRoundTrip` |
 | 8 | `Connect-Consumed` 单调不减，丢一帧不会导致永久卡死 | `TestSendWindow`、`TestFlowControlDetectsDroppedFrames` |
-| 9 | `sent - consumed <= peerWindow` 在发送前校验 | `TestFlowControlPeerExceedsWindow`、`TestFlowControlClientRejectsExcessMessages` |
+| 9 | `sent - consumed <= peerWindow` 在发送前校验；`consumed <= sent`，超出按 `DataLoss` 终止 | `TestFlowControlPeerExceedsWindow`、`TestFlowControlClientRejectsExcessMessages`、`TestSendWindowRejectsCreditBeyondSent`、`TestFlowControlClientRejectsCreditBeyondSent`、`TestServerRejectsCreditBeyondSent` |
 | 10 | header 名 canonicalize 后再比较；CR/LF 在发送前拒绝 | `TestCanonicalizeHeaders`、`TestMetadataRejectsCRLF` |
 | 11 | `-Bin` 值使用 `connect.EncodeBinaryHeader`；`error.details[].debug` 是 JSON 值而非 base64 | `TestMetadataRoundTrip`、`TestEndStreamRoundTrip` |
 | 12 | `Connect-Window`/`Connect-Seq`/`Connect-Consumed` 的数值解析拒绝负数与溢出 | `TestParseDecimal`、`TestHeaderInt` |

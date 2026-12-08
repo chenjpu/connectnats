@@ -87,7 +87,7 @@
 
 | 项 | 估算 |
 |---|---|
-| 变异的文本锚点 | 38 条中 9 条在 `client_stream.go`、7 条在 `unary_server.go`、6 条在 `server_stream.go`；建议 2/3/4/8 正好重写这些文件的核心片段，锚点必然要重写 |
+| 变异的文本锚点 | 39 条中 9 条在 `client_stream.go`、7 条在 `unary_server.go`、6 条在 `server_stream.go`、1 条在 `flow.go`；建议 2/3/4/8 正好重写这些文件的核心片段，锚点必然要重写 |
 | 变异与源码的一致性 | 每次改完先跑 `trustlab check`；`find` 对不上会直接失败，不会拖到证据阶段 |
 | 证据 | 默认规格约 17 分钟、夜间约 12–15 分钟，一轮「改动 + 重锚定 + 两份证据 + `verify`」约 35 分钟；纯文档/测试提交同样要重跑，因为 `sourcehash` 覆盖全部跟踪文件 |
 | 回归基线 | 每步前后 `go test -race -count=3 ./...`，重点 `state_matrix_test`、`termination_matrix_test`、`credit_test`、`flow_test`、`lifetime_test`、`opening_slot_test`、`single_shot_test`、`FuzzProtocolValidation` |

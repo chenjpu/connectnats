@@ -41,13 +41,30 @@ func (w *sendWindow) recordSent() {
 
 // recordConsumed merges a Connect-Consumed value. Credits are cumulative, so
 // the merge is idempotent and out-of-order or duplicated values are harmless;
-// it returns true when the peer made progress, which wakes a blocked sender.
-func (w *sendWindow) recordConsumed(value int64) bool {
+// it reports true when the peer made progress, which wakes a blocked sender.
+//
+// A value above sent is a protocol violation, not a harmless duplicate:
+// Connect-Consumed acknowledges messages this side already published, so a
+// legal peer cannot acknowledge more. Without the bound a single fabricated
+// value makes sent-consumed hugely negative, disabling the send window, and on
+// the server every subsequent increment would also refresh the idle bound
+// forever. DataLoss matches §8.3, which uses the same code when a peer exceeds
+// the advertised receive window.
+func (w *sendWindow) recordConsumed(value int64) (bool, error) {
+	if value > w.sent {
+		return false, errorf(
+			connect.CodeDataLoss,
+			"%s %d exceeds the %d messages sent in this direction",
+			headerConsumed,
+			value,
+			w.sent,
+		)
+	}
 	if value <= w.consumed {
-		return false
+		return false, nil
 	}
 	w.consumed = value
-	return true
+	return true, nil
 }
 
 // recvWindow is the receiver half of one direction's message-count window.

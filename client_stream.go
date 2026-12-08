@@ -782,12 +782,16 @@ func (s *clientStream) handleInbound(msg *nats.Msg) bool {
 		return false
 	}
 	// Connect-Consumed may ride on any frame, not only on credit (protocol.md
-	// §8.3), so merge it before dispatching by kind.
+	// §8.3), so merge it before dispatching by kind. A credit above the number
+	// of messages this side published is a peer violation, not a duplicate.
 	if consumed, ok, err := consumedOf(frame); err != nil {
 		s.abort(err)
 		return false
 	} else if ok {
-		s.mergeConsumed(consumed)
+		if err := s.mergeConsumed(consumed); err != nil {
+			s.abort(err)
+			return false
+		}
 	}
 	switch frame.kind {
 	case frameReady:
@@ -1053,13 +1057,20 @@ func (s *clientStream) handleMsg(frame *frame) bool {
 
 // mergeConsumed advances the send window from a Connect-Consumed value and
 // wakes a Send that is waiting for room. Credits are cumulative, so duplicate
-// and out-of-order values are harmless.
-func (s *clientStream) mergeConsumed(consumed int64) {
+// and out-of-order values are harmless; a value beyond the messages this side
+// published is a protocol violation and aborts the call.
+func (s *clientStream) mergeConsumed(consumed int64) error {
 	s.mu.Lock()
-	if s.send.recordConsumed(consumed) {
+	advanced, err := s.send.recordConsumed(consumed)
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	if advanced {
 		s.cond.Broadcast()
 	}
 	s.mu.Unlock()
+	return nil
 }
 
 // handleCredit validates a stand-alone credit frame. The value itself was

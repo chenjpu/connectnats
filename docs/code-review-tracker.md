@@ -218,7 +218,7 @@
 | F2-4 R-P2-19 | `keepaliveIdleExpired` 收集 `publishEndLocked` 的错误并走 `logControlPublishFailure`，与 `finalize`/`abortWith`/`timeout` 一致 | `TestIdleEndPublishFailureIsLoggedAndCounted` |
 | F2-5 R-P2-22 | `Service.closed` 改 `atomic.Bool`，`isClosed()`/`register`/`registerUnary` 读原子值；写入仍持 `mu` | 既有 `-race` 用例 |
 
-状态：已修（2026-12-07）。如实记录：短退避的 `interval/4`、`1s` 上限与 `10ms` 下限是经验值，没有在极端锁争用下证明 ping 一定能在对端 timeout 内发出；`WithStreamIdleTimeout` 只拒绝重复同一累计值的 credit，逐次抬高 `Connect-Consumed` 的对端仍算进展，这种对抗性调用方必须配 `WithMaxCallDuration`。指标参数的惰性构造（C8#6，8 处调用点）仍未做。
+状态：已修（2026-12-07）。如实记录：短退避的 `interval/4`、`1s` 上限与 `10ms` 下限是经验值，没有在极端锁争用下证明 ping 一定能在对端 timeout 内发出；`WithStreamIdleTimeout` 只拒绝重复同一累计值的 credit，逐次抬高 `Connect-Consumed` 的对端仍算进展，这种对抗性调用方必须配 `WithMaxCallDuration`（2026-12-08 更正：K 批次已加上界，超过本侧已发送数的 credit 按 `DataLoss` 终止；剩余盲区只剩「确认收到但不处理」）。指标参数的惰性构造（C8#6，8 处调用点）仍未做。
 
 提交：`fix: keep deferred pings and idle progress honest`
 
@@ -274,6 +274,17 @@
 
 提交：`refactor: funnel local termination through one helper`
 
+### P18-K 第三轮评审 N9（P1，1.0）
+
+| 项 | 内容 |
+|---|---|
+| K-1（N9） | `sendWindow.recordConsumed` 增加上界：`value > sent` 按 `DataLoss` 终止。此前只合并更大的值，伪造一次极大的 credit 就使 `sent-consumed` 变成大负数、发送窗口永久失效；服务端还会在每次 `+1` 时 `progress.markSeen()`，无限绕过 `WithStreamIdleTimeout`。两侧 `mergeConsumed` 改为返回错误并走各自的终止路径 |
+| K-2 | 错误码用 `DataLoss` 而不是 `Internal`：§8.3 末条已规定「对端流量违约 → `DataLoss`，不为同一现象引入第二个 code」 |
+
+状态：已修（2026-12-08）。规范收紧：`protocol.md` §8.3 新增一条 MUST、§14 第 9 条补证据；`README` 与 `C22` 的「逐次抬高仍算进展」改为「超过已发送数按 `DataLoss`；剩余盲区是确认收到但不处理」。新增变异 `credit-beyond-sent`，`min_valid_mutants` 38 → 39，计数 27/39/25 与 8/8/8。
+
+提交：`fix: reject credits beyond the sent message count`
+
 ### P18-G 1.0 后（登记，不阻塞）
 
 `C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
@@ -309,6 +320,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | G2 | `protocol-error-log-untruncated` | `log.go` | `TestProtocolErrorLogIsBounded` | → 36 |
 | H | `state-queue-not-dequeued` | `server_stream.go` | `TestServerInvariantsWhenDrainingRequests` | → 37 |
 | H | `state-peer-cancel-not-aborted` | `server_stream.go` | `TestServerInvariantsAcrossTerminationPaths` | → 38 |
+| K | `credit-beyond-sent` | `flow.go` | `TestSendWindowRejectsCreditBeyondSent` | → 39 |
 
 - token 随机性无法用文本变异表达，改用 **gate + claim**：`TestTokenShape`/`TestTokenNoCollision`/`TestTokensNotPredictableFromSamples`/`TestMicroIDIsNotARoutingToken` 进默认规格，gate `token-random` 锚定 `token.go`，claim 记入 `C18`。
 - `Mount` 的竞态是顺序性质（`opts` 在首个可投递订阅前定稿、pool 先于方法订阅、`subs`/`poolSub` 在 `mu` 下），单条文本变异无法表达；改用 gate `mount-race`（`TestMountConcurrentOpenRace` 在 `-race` 下运行）+ claim `C17` 锚定，理由与 token 随机性相同。
@@ -318,6 +330,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 - H 批次新增 gate `state-invariants` + claim `C25`，两条文本变异锚定 `receiveOne` 的出队记账与 `peerCanceled` 的 `aborted`；`min_valid_mutants` 36 → 38。
 - I 批次把 `TestEnvelopeValidationMatchesBothForms` 并入既有 `protocol` gate（claim `C4` 增加一句「两种形态对同一信封 header 给出同一错误码与文案」），不新增 gate、claim 或变异；计数保持 27/38/25 与 8/8/8，`window-upper-bound` 等既有锚点不需要重写。
 - B-2 的两个新选项由 gate `lifetime-bounds` + claim `C21` 锚定，不加变异；因此下表 D→26/27、E→28 的编号不变。
+- K 批次把 credit 上界并入 gate `credit-no-loss` 与 claim `C19`（不新增 claim），新增一条变异 `credit-beyond-sent`，`min_valid_mutants` 38 → 39；`C22` 只更正「逐次抬高仍算进展」的残留描述。
 - 夜间规格保持 8 个变异（H 起，此前 6）；若要加 `mount-pool-first`，需先确认夜间预算。
 
 ### 4.2 证据
@@ -370,7 +383,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 ## 8. 完成判据
 
 - P0 六项、1.0 范围内 P1 全部关闭；`P18-G` 每项有登记与触发条件。
-- 默认规格变异 38/38 杀死、逃逸率 0；夜间 8/8；两份 `verify` pass。
+- 默认规格变异 39/39 杀死、逃逸率 0；夜间 8/8；两份 `verify` pass。
 - `HEAD` 有对应证据目录；工作树干净；所有新提交签名。
 - `decisions.md`、`protocol.md`、`README`、发布清单、三份评审状态头互不矛盾。
 - 台账每行状态为 `已修`/`部分修（剩余项已标 1.0 前或 1.0 后）`/`已裁决不修`/`1.0 前`/`1.0 后`，无 `待办` 遗留（1.0 范围外除外）。

@@ -340,7 +340,11 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 		s.terminate(err)
 		return false
 	} else if ok {
-		advanced = s.mergeConsumed(consumed)
+		advanced, err = s.mergeConsumed(consumed)
+		if err != nil {
+			s.terminate(err)
+			return false
+		}
 	}
 	switch frame.kind {
 	case frameMsg:
@@ -397,15 +401,19 @@ func (s *serverStream) late() bool {
 // mergeConsumed advances the send window from a Connect-Consumed value and
 // wakes a Send that is waiting for room. Credits are cumulative, so duplicate
 // and out-of-order values are harmless; the return value reports whether this
-// value moved the window, which is what the idle bound treats as progress.
-func (s *serverStream) mergeConsumed(consumed int64) bool {
+// value moved the window, which is what the idle bound treats as progress. A
+// value beyond the messages this side published is a protocol violation.
+func (s *serverStream) mergeConsumed(consumed int64) (bool, error) {
 	s.mu.Lock()
-	advanced := s.send.recordConsumed(consumed)
+	defer s.mu.Unlock()
+	advanced, err := s.send.recordConsumed(consumed)
+	if err != nil {
+		return false, err
+	}
 	if advanced {
 		s.cond.Broadcast()
 	}
-	s.mu.Unlock()
-	return advanced
+	return advanced, nil
 }
 
 // handleInboundMsg validates and queues one request message.

@@ -768,7 +768,7 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 **证据**：新增 `TestKeepaliveDeferredPingReschedulesSoon`（确定性：固定相对 epoch 的发送戳，断言延迟后条目在 `now+retry` 重排且不判死）、`TestStreamIdleTimeoutIgnoresRepeatedCredit`（重复同一 credit → 仍以 `DeadlineExceeded` 回收）、`TestUnaryMaxCallDurationAppliesWithoutClientTimeout`、`TestIdleEndPublishFailureIsLoggedAndCounted`；`TestKeepalivePingSkipsBlockedSender` 改为同时断言哨兵与时钟未前进。`gofmt`、`go vet`、`golangci-lint`（0 issue）、`go test -race ./...` 全绿；trustlab 新增 `ping-deferred-marks-sent`、`credit-progress-repeated`、`unary-ignores-call-duration` 三条变异，`min_valid_mutants` 28 → 31，默认 + 夜间证据复验。
 
-**做不到的部分**：退避参数是经验值，没有在极端锁争用/调度抖动下证明 ping 一定能在对端 timeout 内发出；`WithStreamIdleTimeout` 只拒绝「重复同一累计值」的 credit，无法验证对端是否真的消费——逐次抬高 `Connect-Consumed` 的对端仍会被当作在进展，这种对抗性调用方必须配 `WithMaxCallDuration` 的硬上限；原子化只去掉这一处锁争用，不改变 `Shutdown` 的立即中止语义（C3/ADR-020）；指标参数的惰性构造（C8#6）未做。
+**做不到的部分**：退避参数是经验值，没有在极端锁争用/调度抖动下证明 ping 一定能在对端 timeout 内发出；`WithStreamIdleTimeout` 只拒绝「重复同一累计值」的 credit，无法验证对端是否真的消费——逐次抬高 `Connect-Consumed` 的对端仍会被当作在进展，这种对抗性调用方必须配 `WithMaxCallDuration` 的硬上限；原子化只去掉这一处锁争用，不改变 `Shutdown` 的立即中止语义（C3/ADR-020）；指标参数的惰性构造（C8#6）未做。**2026-12-08 更正**：P18-K 已给 `Connect-Consumed` 加上界，超过本侧已发送数按 `DataLoss` 终止；「逐次抬高」只剩「确认收到但不处理」这一合法形态，仍需 `WithMaxCallDuration`。
 
 **已否决**：`TryLock` 失败后阻塞等待锁（一个慢流拖住共享循环）；把延迟的 ping 当作已发送、等下一个 interval（N1 的原始缺陷）；用固定的 `interval/2` 重试（小 interval 下仍是忙转）；只对帧式应用 `WithMaxCallDuration`（N3）；为 idle 终结帧的发布失败加重试（终止帧无重试语义）。
 
@@ -1649,6 +1649,15 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **队列组命名不受影响**：队列组不进 PUB/MSG，只在 SUB 时发送一次、每个订阅各存一份；名称长度不构成每消息开销。取消广播与 `$SRV` 控制订阅本来就不用队列组，分片也不能改变这两条路径的“每副本都看到”语义。
 
 **未做**：每流订阅（Q5a/Q5b 已否决）；把 handler 放回回调（会把串行点从解析扩大到 handler）；在未测到饱和前引入任何分片开关（会让订阅数预算与默认值同时变复杂）。
+
+### credit 不得超过本侧已发送数（P18-K，2026-12-08）
+
+**裁定**：`sendWindow.recordConsumed` 增加上界——`Connect-Consumed > sent` 按 `DataLoss` 终止该流。
+
+**理由**：`Connect-Consumed` 只确认本侧已经发布的 `msg`（§8.2 把 `sent` 定义为该方向 `msg` 条数，含 `open` 内嵌的第一条；`ready` 不是消息）。此前只做 `max` 合并，伪造一次极大的值会让 `sent-consumed` 变成大负数，`canSend()` 永远为真、发送窗口失效；服务端还会在之后每次 `+1` 时 `progress.markSeen()`，无限绕过 `WithStreamIdleTimeout`。用 `DataLoss` 而不是 `Internal`，是因为 §8.3 末条已把「对端流量违约」统一为 `DataLoss`，不为同一现象引入第二个 code。检查是安全的：`recordSent` 只在发布成功后、且在 `mu` 内执行，`mergeConsumed` 也持同一把锁，合法对端不可能越界。剩余盲区收窄为「确认收到但不处理」的合法 credit，仍需 `WithMaxCallDuration` 兜底。
+
+**证据**：`flow.go` 的 `recordConsumed` 与两侧 `mergeConsumed`；`TestSendWindowRejectsCreditBeyondSent`、`TestFlowControlClientRejectsCreditBeyondSent`、`TestServerRejectsCreditBeyondSent`；`protocol.md` §8.3 与 §14 第 9 条；`trustlab` 变异 `credit-beyond-sent`（38 → 39）。
+
 
 
 

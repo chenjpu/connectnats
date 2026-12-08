@@ -175,7 +175,7 @@
 - **`timeout` 至少是 `interval` 的 2 倍**：构造时校验 `timeout ≥ 2×interval`（ADR-034），`WithKeepalive(30s, 31s)` 直接返回错误。默认 30/90 已有 3 倍余量；进程/VM 挂起超过 timeout 的流恢复后需要重建，服务端按设计不发 end。
 - `WithKeepalive(0, 0)` 只适合有外部 liveness 保障的环境；一般不要在生产关闭。
 - **credit 丢失的补偿依赖保活**：`window > 0` 时每个 `ping` 都重述累计 `Connect-Consumed`，这是独立 credit 帧在网络上丢失后的主要补带路径；关闭保活后只能等下一次业务帧。窗口不会因一条 credit 帧丢失而永久卡死，但补偿延迟等于下一个 `ping`（默认 30 s）或下一帧的间隔。
-- **调用时长与空闲进展默认没有上界**：keepalive 只约束「多久没收到任意帧」，不约束调用总时长，也不区分「对端在 ping」与「业务在推进」。需要硬上界时开 `WithMaxCallDuration(d)`（服务端把 handler ctx 收紧到 `min(客户端 deadline, d)`；一元调用即使没带 `Connect-Timeout-Ms` 也同样套用）或 `WithStreamIdleTimeout(d)`（d 内没有任何进展即发 `deadline_exceeded`；进展含任一方向的数据帧与**让发送窗口前进的** credit，重复同一累计值的 credit 不算，`ping` 不算）。两者默认关闭且只影响服务端；`d` 必须明显大于正常帧间隔，否则繁忙但停顿的流会被误杀。无限窗口（`WithWindow(0)`）下没有 credit 可观察：客户端既不消费也不发帧时该上界不会触发，应改用 `WithStreamMaxBytes` 的丢弃计数发现。对端若逐次抬高累计 `Connect-Consumed`，idle 仍会视为进展（协议无法验证它是否真的消费），这类对抗性调用方必须配 `WithMaxCallDuration`。
+- **调用时长与空闲进展默认没有上界**：keepalive 只约束「多久没收到任意帧」，不约束调用总时长，也不区分「对端在 ping」与「业务在推进」。需要硬上界时开 `WithMaxCallDuration(d)`（服务端把 handler ctx 收紧到 `min(客户端 deadline, d)`；一元调用即使没带 `Connect-Timeout-Ms` 也同样套用）或 `WithStreamIdleTimeout(d)`（d 内没有任何进展即发 `deadline_exceeded`；进展含任一方向的数据帧与**让发送窗口前进的** credit，重复同一累计值的 credit 不算，`ping` 不算）。两者默认关闭且只影响服务端；`d` 必须明显大于正常帧间隔，否则繁忙但停顿的流会被误杀。无限窗口（`WithWindow(0)`）下没有 credit 可观察：客户端既不消费也不发帧时该上界不会触发，应改用 `WithStreamMaxBytes` 的丢弃计数发现。对端若伪造超过本侧已发送数的 `Connect-Consumed`，流会按 `DataLoss` 终止，无法用它刷新 idle 或撑开发送窗口；剩余盲区是「确认收到但不处理」的合法 credit（协议无法验证它是否真的消费），这类对抗性调用方仍要配 `WithMaxCallDuration`。
 
 ## 8. deadline 与幂等
 

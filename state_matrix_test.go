@@ -317,6 +317,23 @@ func TestServerCreditWithoutConsumed(t *testing.T) {
 	}
 }
 
+// TestServerRejectsCreditBeyondSent covers the other half of the credit bound:
+// the server has published no msg frame yet (ready is not a message), so a
+// client that acknowledges one is violating flow control.
+func TestServerRejectsCreditBeyondSent(t *testing.T) {
+	t.Parallel()
+	call := newMatrixServer(t, drainServerStream)
+	call.open(nil, nil)
+	call.expect(frameReady)
+
+	headers := map[string][]string{headerFrame: {string(frameCredit)}}
+	setHeaderInt(headers, headerConsumed, 1)
+	call.publish(call.reqInbox, "", headers, nil)
+
+	endErr, _ := call.expectEnd()
+	natstest.RequireCode(t, endErr, connect.CodeDataLoss)
+}
+
 // TestServerMessageAfterCloseSend covers the multi-request direction rule: a
 // msg after close-send is Internal (a single-request RPC reports Unimplemented
 // instead, which TestServerUnaryMultipleMessages covers).

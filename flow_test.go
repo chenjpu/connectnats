@@ -39,24 +39,26 @@ func TestSendWindow(t *testing.T) {
 	if window.canSend() {
 		t.Fatal("window of 2 should be full after two sends")
 	}
-	if !window.recordConsumed(1) {
-		t.Fatal("recordConsumed(1) should report progress")
+	if advanced, err := window.recordConsumed(1); err != nil || !advanced {
+		t.Fatalf("recordConsumed(1) = %v, %v; want progress", advanced, err)
 	}
 	if !window.canSend() {
 		t.Fatal("one consumed message should free one slot")
 	}
-	if window.recordConsumed(1) {
-		t.Fatal("recordConsumed with a stale value must not report progress")
+	if advanced, err := window.recordConsumed(1); err != nil || advanced {
+		t.Fatalf("recordConsumed of a stale value = %v, %v; want no progress", advanced, err)
 	}
-	if window.recordConsumed(0) {
-		t.Fatal("recordConsumed(0) must not report progress")
+	if advanced, err := window.recordConsumed(0); err != nil || advanced {
+		t.Fatalf("recordConsumed(0) = %v, %v; want no progress", advanced, err)
 	}
 	window.recordSent()
 	window.recordSent()
 	if window.canSend() {
 		t.Fatal("window should be full again")
 	}
-	window.recordConsumed(3) // cumulative value, not a delta
+	if advanced, err := window.recordConsumed(3); err != nil || !advanced { // cumulative value, not a delta
+		t.Fatalf("cumulative credit = %v, %v; want progress", advanced, err)
+	}
 	if !window.canSend() {
 		t.Fatal("cumulative credit should free a slot")
 	}
@@ -67,6 +69,30 @@ func TestSendWindow(t *testing.T) {
 			t.Fatal("window 0 must be unlimited")
 		}
 		unlimited.recordSent()
+	}
+}
+
+// TestSendWindowRejectsCreditBeyondSent pins the upper bound on
+// Connect-Consumed: a peer may not acknowledge more messages than this side
+// published. Without the bound one fabricated value makes sent-consumed hugely
+// negative and disables the send window.
+func TestSendWindowRejectsCreditBeyondSent(t *testing.T) {
+	t.Parallel()
+	window := sendWindow{limit: 2}
+	window.recordSent()
+	if advanced, err := window.recordConsumed(1); err != nil || !advanced {
+		t.Fatalf("recordConsumed(1) = %v, %v; want progress", advanced, err)
+	}
+	advanced, err := window.recordConsumed(2)
+	if err == nil || advanced {
+		t.Fatalf("recordConsumed(2) after one send = %v, %v; want a DataLoss error", advanced, err)
+	}
+	requireCode(t, err, connect.CodeDataLoss)
+	if window.consumed != 1 {
+		t.Fatalf("rejected credit moved consumed to %d, want 1", window.consumed)
+	}
+	if !window.canSend() {
+		t.Fatal("a rejected credit must not change the window")
 	}
 }
 
@@ -420,6 +446,70 @@ func TestFlowControlClientRejectsExcessMessages(t *testing.T) {
 		t.Fatalf("client stream type = %T, want *clientStream", stream)
 	}
 	eventually(t, 5*time.Second, "the client to abort the over-window call", func() bool {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return state.terminal
+	})
+	state.mu.Lock()
+	terminalErr := state.terminalErr
+	state.mu.Unlock()
+	natstest.RequireCode(t, terminalErr, connect.CodeDataLoss)
+}
+
+// TestFlowControlClientRejectsCreditBeyondSent is the client half of the credit
+// bound: a server that acknowledges a request the client never sent must abort
+// the call with DataLoss instead of widening the client's send window.
+func TestFlowControlClientRejectsCreditBeyondSent(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	subject, err := subjectForProcedure(testSubjectPrefix, testBidiProcedure)
+	if err != nil {
+		t.Fatalf("subjectForProcedure: %v", err)
+	}
+	opens := make(chan *nats.Msg, 1)
+	openSub, err := conn.ChanSubscribe(subject, opens)
+	if err != nil {
+		t.Fatalf("subscribe procedure subject: %v", err)
+	}
+	t.Cleanup(func() { _ = openSub.Unsubscribe() })
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("flush subscription: %v", err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	go func() {
+		var open *nats.Msg
+		select {
+		case open = <-opens:
+		case <-done:
+			return
+		}
+		publishRawFrame(t, conn, open.Reply, &frame{kind: frameReady, header: nats.Header(readyFrameHeaders(1))}, nil)
+		// The client opened without a message, so it has published nothing in
+		// this direction; acknowledging one message is a flow-control violation.
+		credit := newFrame(frameCredit)
+		setHeaderInt(credit.header, headerConsumed, 1)
+		publishRawFrame(t, conn, open.Reply, credit, nil)
+	}()
+
+	transport, err := NewTransport(conn, WithWindow(1))
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	client := connect.NewClient(transport)
+	stream, err := client.CallClientStream(context.Background(), bidiSpec())
+	if err != nil {
+		t.Fatalf("CallClientStream: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+	if err := stream.SendHeaders(); err != nil {
+		t.Fatalf("SendHeaders: %v", err)
+	}
+	state, ok := stream.(*clientStream)
+	if !ok {
+		t.Fatalf("client stream type = %T, want *clientStream", stream)
+	}
+	eventually(t, 5*time.Second, "the client to abort the over-credited call", func() bool {
 		state.mu.Lock()
 		defer state.mu.Unlock()
 		return state.terminal

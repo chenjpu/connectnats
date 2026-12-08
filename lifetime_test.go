@@ -315,6 +315,14 @@ func TestStreamIdleTimeoutIgnoresRepeatedCredit(t *testing.T) {
 				handlerErr <- err
 				return err
 			}
+			// Publish one response so the repeated Connect-Consumed: 1 below is
+			// a legal acknowledgement (it cannot exceed the one message sent in
+			// this direction); the test is about the value not advancing, not
+			// about an out-of-range credit.
+			if err := stream.Send(&wrapperspb.StringValue{Value: "tick"}); err != nil {
+				handlerErr <- err
+				return err
+			}
 			<-ctx.Done()
 			handlerErr <- ctx.Err()
 			return ctx.Err()
@@ -334,8 +342,8 @@ func TestStreamIdleTimeoutIgnoresRepeatedCredit(t *testing.T) {
 	call.expect(frameReady)
 
 	// The frame clock stays fresh, so only the absence of real progress can end
-	// the call. Consumed never advances past the value the open message already
-	// merged.
+	// the call. The server sent one message, so consumed: 1 is legal; repeating
+	// that same cumulative value must not count as progress.
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
