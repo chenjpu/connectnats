@@ -164,6 +164,9 @@ go test ./example/otel/...   # 进程内 NATS，不需要外部进程
 |---|---|
 | 一次 RPC 的耗时、错误码、调用链 | OTel span / `rpc.*.call.duration` |
 | 在飞流数量、重连次数、丢弃、取消来源 | `Service.Metrics()` / `Transport.Metrics()`（库自带的计数器） |
+| 测试里「开了流没关」 | `connectnats.NewStreamTracker` 的 `AssertNoLeaks` / `WaitNoLeaks` |
 | broker 的吞吐、慢消费者、route 状态 | NATS 自身的 `/varz`、`/connz`、`nats server report` |
+
+测试期断言不必自己拼：`metrics, tracker := connectnats.NewStreamTracker(connectnats.Metrics{})`，把 `metrics` 同时传给 `NewTransport` 与 `Mount`，调用结束后 `tracker.WaitNoLeaks(t, 2*time.Second)`。之所以要轮询，是因为 `StreamEnded` 可能由清理 goroutine 触发，`Close` 返回与回调之间没有顺序保证；`AssertNoLeaks` 只适合确定已经同步结束的场合。它不 import `testing`、只依赖 `sync/atomic`，不进生产路径（ADR-050）。
 
 客户端响应池的 `sub.Dropped` 现在与服务端请求池走同一条规则：计数增长时把在飞调用以 `DataLoss` 结束，池本身不关闭（`TestTransportRunPoolAbortsCallsOnNewDropOnce`、`TestTransportPoolDropKeepsAcceptingCalls`）。因此「我的调用被本地丢弃」表现为调用的终止错误 `DataLoss`，会出现在 `StreamEnded` 与调用方，不再只能从 `DeadlineExceeded` 反推。两个限制仍然成立：两端都只在池里还有消息到达时才读取计数——安静的池不轮询，丢弃后再无消息的调用会等到自己的 deadline；`Dropped()` 是 nats.go 的连接级累计值，无法归因到具体流。

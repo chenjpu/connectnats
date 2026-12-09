@@ -207,6 +207,8 @@ core NATS 是 at-most-once，传输层无法判断业务是否已执行。调用
 
 追踪与指标推荐用 `otelconnect` 挂在 `connect.NewClient` / `connect.NewServer` 上；`CallInfo` 已带好 `traceparent` 的往返通道与 `ServerInfo`/`ClientInfo`。接线方式、三个默认行为与 NATS 专有属性见 [`docs/observability.md`](docs/observability.md)。
 
+测试里可以直接把这对指标对拍起来：`metrics, tracker := connectnats.NewStreamTracker(connectnats.Metrics{})`，把 `metrics` 同时传给 `NewTransport` 与 `Mount`，调用结束后 `tracker.WaitNoLeaks(t, 2*time.Second)` 会在「开了流没关」时让该用例失败，而不是等注册表在 `Close` 时才暴露。它只依赖 `sync/atomic`，不 import `testing`（断言接收 `TestingT` 接口），不进生产路径，也不会改变任何默认行为。
+
 ## 仓库结构
 
 ```
@@ -220,6 +222,7 @@ subject.go / flow.go / stall.go / frame_queue.go    subject 映射、序号与 c
 keepalive.go                                      共享保活循环
 micro*.go                                         $SRV 发现适配器（opt-in）
 log.go / metrics.go                               可观测性钩子
+tracker.go                                        StreamTracker：测试中断言流未泄漏
 errors.go / observability.go                     错误与 CallInfo
 status.go / compression.go                       状态与压缩
 internal/                                         进程内 NATS、堆与泄漏检查等测试辅助

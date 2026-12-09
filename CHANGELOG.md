@@ -71,6 +71,7 @@
 - **故障注入与夜间长稳**：`fault_test.go` 覆盖「服务端在 `ready` 前消失」与「业务提交后实例失联」，两者都只能以 `Unavailable` 结束；`soak_test.go` 由 `CONNECTNATS_SOAK_DURATION` 开启，`nightly.yml` 新增独立 soak job（默认 1 小时、带 `-race`）。长稳在截止前停止发新调用，因此任何错误都判失败，并在运行中比对堆与 goroutine 增长。route/leaf 拓扑测试暂缓（2026-12-02 裁决，环境不具备）。
 - **内存上界 WARN**：`Mount` 在 `WithMaxConcurrentCalls × WithWindow × 有效接收上限 ≥ 1 GiB` 且配置了 `WithLogger` 时记录 `connectnats: default memory budget is large`，附带并发、窗口、有效上限与上界字节。只提示，不改变默认值，也不拒绝调用；默认组合约 16 GiB。
 - **状态机不变量测试（P18-H）**：新增 `invariants_test.go`，在锁内一次采样两端状态、锁外断言关系——本地终止清空队列、只有对端 `end` 保留队列，`received−dequeued` 与队列长度同步，`lastCredited ≤ dequeued ≤ received`，`cancelSent` 只出现在已打开且已 ready 的流上，`aborted` 必有终止原因，`rxCardinalityDone` 只出现在一元请求上，发送在飞量不超窗口，`pendingBytes` 与队列字节一致。覆盖 6 条客户端终止路径、24 轮四路并发终止、4 条服务端终止路径与逐次 `Receive` 采样。只加测试，不改生产代码、API 或线协议；两条刻意偏差（本地终止不回滚 `recv` 计数、失败路径的 `end` 不先 flush headers）写进 [`docs/state-invariants.md`](docs/state-invariants.md)。同时登记第三方复杂度评审的逐条裁决：`#3`（信封校验单一实现）与 `#4`（终止入口收敛）排到 1.0 前，其余带硬触发排 1.0 后，`#7` 否决（[`docs/optimization-plan.md`](docs/optimization-plan.md)、ADR-047）。
+- **`StreamTracker`：把「流没关」变成用例失败**：`NewStreamTracker(Metrics)` 返回把 `StreamStarted`/`StreamEnded` 计数的指标与一个 `*StreamTracker`；同一个 tracker 可同时传给 `NewTransport` 与 `Mount`，`AssertNoLeaks(t)` 立即比对，`WaitNoLeaks(t, d)` 等在 `d` 内归零（`StreamEnded` 可能由清理 goroutine 异步触发，`Close` 返回与回调之间没有顺序保证）。`base` 的回调照常执行（先计数后转发），`StreamReady`/`CreditBlocked` 原样保留。它只依赖 `sync/atomic`，断言接收 `TestingT` 接口而不 import `testing`，并放在主包而非独立模块，因此与 API 同版本、不需要自引用 `require`（ADR-050）。无运行期行为、线协议或默认值变化。
 
 ### 删除
 

@@ -1740,3 +1740,19 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **已否决**：把锚点写进 tag 提交（只能事后 amend，并接受证据目录名与 tag 哈希不一致，事实链会断）；对每个纯文档提交都重跑两份证据（成本随文档次数线性增长，且仍永远落后一个提交）；省掉 `verify` 只留 `run`（树变了之后无法复核，锚点退化成口头保证）。
 
 **后果**：1.0.0 的 Release 证据与 tag 一一对应；仓库里的锚点文档比 tag 晚一个提交，这是有意的。后续任何 `*.go` 改动都要按新版本重出证据，不能把旧证据补记到 1.0.0。
+
+## ADR-050 `StreamTracker` 放进主包，作为 1.0 的标准交付
+
+**背景**：`Metrics` 的 `StreamStarted`/`StreamEnded` 天然成对，但每个用例都得自己记住比对。评估「调用方忘 `Close`」时确认：库只能把泄漏变成有界且可观测（`WithMaxConcurrentCalls` → `ResourceExhausted`、`Shutdown` 的 residue 计数），`go vet` 与 `golangci-lint` 都不认识「流必须 Close」。因此需要一个测试期断言，把「开了流没关」变成用例失败。
+
+**决策**：
+
+1. **放主包**（`tracker.go`，`package connectnats`），不开子目录、不开子模块。断言与 API 同版本发布，不需要 `require` 自引用或 `replace`；`Metrics` 是函数字段结构体，组合只用到 `sync/atomic`，不新增依赖。
+2. **断言接收 `TestingT` 接口**（`Helper()` + `Fatalf()`），不 import `testing`：不进生产依赖图，基准测试与自定义 harness 也能用。
+3. **`NewStreamTracker(base)` 先计数再转发** `base` 的回调，`StreamReady`/`CreditBlocked` 原样保留；同一个 tracker 可同时传给 `NewTransport` 与 `Mount`，一侧报告即计入活跃。
+4. **`WaitNoLeaks` 必须轮询**：`StreamEnded` 可能由清理 goroutine 触发，`Close` 返回与回调之间没有顺序保证。`Fatalf` 之后显式 `return`——真实 `*testing.T` 会 `Goexit`，但只记录失败的 `TestingT` 会返回，少了这句就是死循环（本轮实测踩到）。
+5. **静态分析仍排在 1.0 之后**，并放独立 `tools/` 子模块：`connectnats-vet` 需要 `golang.org/x/tools`，进主模块会扩大使用者的依赖图；`go vet -vettool` 只装自有规则，标准 analyzer 仍由另一条 `go vet ./...` 负责。
+
+**已否决**：独立 `connectnatstest/` 子包（多一层目录，且发布形态要么并进主模块、要么自带 `go.mod`，两种都不如主包直接）；用 finalizer / `runtime.AddCleanup` 兜底（注册表持强引用，GC 看不到需要回收的对象，且会破坏「终止原因先到先得」与 `StreamEnded` 恰好一次）。
+
+**后果**：`StreamTracker` 成为 v1.0.0 公开 API 的一部分，签名在 1.0 内冻结；它不改变运行期行为，也不出现在任何非测试路径上。
