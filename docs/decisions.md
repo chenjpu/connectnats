@@ -1730,10 +1730,10 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 **决策**：
 
-1. **冻结顺序固定**：四项本地门禁 → `trustlab check` → 默认规格 `run` → 夜间规格 `run` → 两份 `verify` → `score` → 提交证据 → 重锚（发布清单 §3.1）。
+1. **冻结顺序固定**：四项本地门禁 → `trustlab check` → 默认规格 `run` → 夜间规格 `run` → 两份 `verify` → `score` → 提交证据 → push 并等 ci/nightly → 重锚（发布清单 §3.1）。
 2. **tag 指向被证据记录的提交**。锚点（ci run id、nightly run id、证据目录名）写在该提交之后的一个文档提交里，并在锚点处注明它描述的是被 tag 的提交；`verify` 在被 tag 的提交上执行，不在锚点提交上执行。
 3. **不要求锚点提交自身也有证据**。否则只能「改文档 → 树变 → 重跑 → 又改文档」无限循环；1.0.0 的证据描述 1.0.0 的 tag 树，之后的提交由之后的重跑负责。
-4. **不打「没有网络」的 tag**。ci/nightly 锚点无法离线补；第 1–7 步可以离线完成，第 8 步与 tag 必须等真实 run。
+4. **不打「没有网络」的 tag**。ci/nightly 锚点无法离线补；第 1–7 步可以离线完成，第 8–9 步与 tag 必须等真实 run。
 
 **证据**：`cmd/trustlab/main.go` 的 `verifyEvidence` 比较 `snapshot.SHA256`、`snapshot.Commit` 与 manifest 的 `Subject`；`sourcehash` 取 `git ls-files`，文档与测试文件都计入。当前 `2134cf5..753e77f` 的 13 个提交只有本地门禁，发布清单 §2 的锚点因此未动。
 

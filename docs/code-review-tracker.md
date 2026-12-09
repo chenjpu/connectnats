@@ -346,7 +346,7 @@
 |---|---|
 | S-1 | 复核 `2134cf5..753e77f` 的 13 个提交：3 个修复都已有 CHANGELOG 条目，3 个 `recvFlow`/`sendFlow` 搬迁行为不变，3 个测试、4 个文档；因此 `[0.9.0]（未发布）` 不需要新增行为条目，改名与日期按 ADR-043 留到打 tag 的同一次动作 |
 | S-2 | 发布清单 §2 不再暗示 `2134cf5` 之后的提交已通过 CI：新增一行「之后的提交只有本地门禁」，ci/nightly 锚点保持 `2134cf5` |
-| S-3 | 发布清单新增 §3.1「冻结提交的证据 checklist」：四项本地门禁 → `check` → 默认 `run` → 夜间 `run` → 两份 `verify` → `score` → 提交证据 → 重锚 §2 |
+| S-3 | 发布清单新增 §3.1「冻结提交的证据 checklist」：四项本地门禁 → `check` → 默认 `run` → 夜间 `run` → 两份 `verify` → `score` → 提交证据 → push 并等 ci/nightly → 重锚 §2 |
 | S-4 | ADR-049 固定锚点节奏：证据取自被 tag 的树，锚点落在 tag 之后一个文档提交。`verify` 核对 `Subject.SHA256` 与 `Subject.Commit`，所以「纯文档提交也要重跑」是机制约束而非纪律口号；冻结时必须显式打破这个循环 |
 | S-5 | 三处文档描述同一机制：发布清单 §3.1、ADR-049、`docs/README.md` 的证据约定；不再各说各的 |
 | S-6 | 复测 C1 的剩余覆盖缺口：`Transport.Shutdown` 当前 44.4%，未覆盖分支只在 `pending > 0`（调用处于 setup 中途）时才可达；`TestTransportCloseRacesNewCalls` 已用 `Close` 覆盖同一竞态与注册表行为，为 `Shutdown` 复刻需要可阻塞的订阅钩子，因此随 T1 评估，不作为发布门禁 |
