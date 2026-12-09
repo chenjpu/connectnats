@@ -340,6 +340,18 @@
 
 提交：`test: pin the queue-group contract and the unary SendHeaders no-op`
 
+### P18-S 冻结前的离线收口（P2/发布，1.0）
+
+| 项 | 内容 |
+|---|---|
+| S-1 | 复核 `2134cf5..753e77f` 的 13 个提交：3 个修复都已有 CHANGELOG 条目，3 个 `recvFlow`/`sendFlow` 搬迁行为不变，3 个测试、4 个文档；因此 `[0.9.0]（未发布）` 不需要新增行为条目，改名与日期按 ADR-043 留到打 tag 的同一次动作 |
+| S-2 | 发布清单 §2 不再暗示 `2134cf5` 之后的提交已通过 CI：新增一行「13 个提交只有本地门禁」，ci/nightly 锚点保持 `2134cf5` |
+| S-3 | 发布清单新增 §3.1「冻结提交的证据 checklist」：四项本地门禁 → `check` → 默认 `run` → 夜间 `run` → 两份 `verify` → `score` → 提交证据 → 重锚 §2 |
+| S-4 | ADR-049 固定锚点节奏：证据取自被 tag 的树，锚点落在 tag 之后一个文档提交。`verify` 核对 `Subject.SHA256` 与 `Subject.Commit`，所以「纯文档提交也要重跑」是机制约束而非纪律口号；冻结时必须显式打破这个循环 |
+| S-5 | 三处文档描述同一机制：发布清单 §3.1、ADR-049、`docs/README.md` 的证据约定；不再各说各的 |
+
+状态：已做（2026-12-09）。只改文档，无代码、测试、API 或 wire 变化；`trustlab` 规格未变（31 gate / 44 mutation / 29 claim），两份证据仍按 ADR-048 第 5 条推迟到冻结提交。CHANGELOG 不改名：预览期不宣称已发布（ADR-043）。
+
 ### P18-G 1.0 后（登记，不阻塞）
 
 `C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。

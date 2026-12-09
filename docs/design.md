@@ -1177,4 +1177,4 @@ func WithMicroDiscovery(MicroConfig) Option
 | Q8 | 兼容矩阵的口径（测试边界、`ready` 版本错误码、未知 header 证据、矩阵范围） | 已裁决（2026-12-02）：1.0.0 前不做兼容矩阵，版本号只用于快速失败，见 decisions.md「Q8-A」 |
 | Q9 | 池化路由表的 token 生命周期（撞键、handler 不返回、procedure 缓存上限、一元无 deadline） | 已裁决（2026-12-04）：ADR-031–ADR-035；验收见 `pool-registry-audit.md`（V2-P17） |
 
-已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-035。
+已经定稿的取舍见 decisions.md 的 ADR-001 ~ ADR-049。

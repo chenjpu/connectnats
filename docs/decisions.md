@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.0 待发布（预览期；ADR-001 ~ ADR-035） |
+| 状态 | v1.0.0 待发布（预览期；ADR-001 ~ ADR-049） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -1723,3 +1723,20 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **进展（2026-12-09）**：四个批次全部落地。① 类型与单测；② 客户端迁移（`handleMsg` 一次 `admitLocked`、`receiveOne` 一次 `popLocked`、`terminateLocked` 一次 `dropLocked`、`sendLocked` 一次 `nextSeqLocked`/`commitLocked`/`waitCreditLocked`、`metricsEndInfo` 一次 `countLocked`）；③ 服务端迁移（同一组方法；嵌入首消息改由 `newRecvFlow(..., startSeq=2)` + `seedLocked` 表达，`rxEOF` 的置位仍留在 `handleInboundMsg`）；④ 文档同步。字段数 `clientStream` 59 → 49、`serverStream` 45 → 38（客户端 12 个旧字段并成 2 个、服务端 9 个并成 2 个；提案估的 45 → 39 多算了一个）。不变量断言逐字未改，只跟了 8 行字段路径（`invariants_test.go` 6 行、`server_boundary_test.go` 2 行）；`flow_test.go`/`credit_test.go` 断言 0 改动。5 条受影响变异逐条重写并手杀（`client-seq-commit-after-publish`、`server-seq-commit-after-publish`、`credit-rollback` 锚点未变、`ping-consumed-zero` 锚进 `stampConsumedLocked`、`state-queue-not-dequeued` 锚进 `popLocked` 并改述为「任一侧出队不记账」）；`stream-ended-callback-may-close` 与 `opening-slot-early-release` 不受影响。
 
 **实验期的节奏裁定**：本条不再要求「ADR 先于代码」的独立提交——类型本身惰性、无调用点，ADR 与类型同批入库，实质条件（supersede 先于任何迁移）仍满足。默认与夜间两份 trustlab 证据推迟到下一次冻结提交统一重跑：`sourcehash` 覆盖全部跟踪文件，推迟不减少总量，只是不在中间提交上重复付费；代价是这几个 commit 的 HEAD 暂时没有已验证证据，发布清单 §2 的锚点本就待重锚，因此实际损失为零。门禁与「改写过的变异逐条手杀」两项保留。
+
+## ADR-049 冻结提交的证据锚点：证据取自被 tag 的树，锚点落在 tag 之后一个提交
+
+**背景**：发布清单要求打 tag 前重跑默认与夜间两份 `trustlab` 证据并各自 `verify`。`verify` 会重算 `Subject.SHA256`（`git ls-files` 的全部内容）与 `Subject.Commit`，而纯文档提交也会改变源码树哈希（`docs/README.md` 已写明）。于是「把 ci run id 与证据目录名写进仓库」与「证据描述的就是 tag 那棵树」互相排斥：锚点必须先有证据才能写，写了又改变树。
+
+**决策**：
+
+1. **冻结顺序固定**：四项本地门禁 → `trustlab check` → 默认规格 `run` → 夜间规格 `run` → 两份 `verify` → `score` → 提交证据 → 重锚（发布清单 §3.1）。
+2. **tag 指向被证据记录的提交**。锚点（ci run id、nightly run id、证据目录名）写在该提交之后的一个文档提交里，并在锚点处注明它描述的是被 tag 的提交；`verify` 在被 tag 的提交上执行，不在锚点提交上执行。
+3. **不要求锚点提交自身也有证据**。否则只能「改文档 → 树变 → 重跑 → 又改文档」无限循环；1.0.0 的证据描述 1.0.0 的 tag 树，之后的提交由之后的重跑负责。
+4. **不打「没有网络」的 tag**。ci/nightly 锚点无法离线补；第 1–7 步可以离线完成，第 8 步与 tag 必须等真实 run。
+
+**证据**：`cmd/trustlab/main.go` 的 `verifyEvidence` 比较 `snapshot.SHA256`、`snapshot.Commit` 与 manifest 的 `Subject`；`sourcehash` 取 `git ls-files`，文档与测试文件都计入。当前 `2134cf5..753e77f` 的 13 个提交只有本地门禁，发布清单 §2 的锚点因此未动。
+
+**已否决**：把锚点写进 tag 提交（只能事后 amend，并接受证据目录名与 tag 哈希不一致，事实链会断）；对每个纯文档提交都重跑两份证据（成本随文档次数线性增长，且仍永远落后一个提交）；省掉 `verify` 只留 `run`（树变了之后无法复核，锚点退化成口头保证）。
+
+**后果**：1.0.0 的 Release 证据与 tag 一一对应；仓库里的锚点文档比 tag 晚一个提交，这是有意的。后续任何 `*.go` 改动都要按新版本重出证据，不能把旧证据补记到 1.0.0。

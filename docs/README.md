@@ -28,4 +28,4 @@
 - 使用者文档（README、`design.md`、`protocol.md`、`production-deployment.md`）用中文，代码注释用英文。
 - 基准数字只代表 loopback/单机，不是跨机器承诺；未验证拓扑见 `production-deployment.md` §12。
 - 历史评审与计划保持原文，修复状态写进 [code-review-tracker.md](code-review-tracker.md)，避免两处口径分叉。
-- 证据目录在 `trustlab/evidence/`，锚定提交哈希；纯文档提交也会改变源码锚点，需重跑默认与夜间证据。
+- 证据目录在 `trustlab/evidence/`，锚定提交哈希；纯文档提交也会改变源码锚点，需重跑默认与夜间证据。冻结提交的锚点节奏见 `decisions.md` ADR-049。
