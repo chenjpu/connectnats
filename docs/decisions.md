@@ -1756,3 +1756,22 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **已否决**：独立 `connectnatstest/` 子包（多一层目录，且发布形态要么并进主模块、要么自带 `go.mod`，两种都不如主包直接）；用 finalizer / `runtime.AddCleanup` 兜底（注册表持强引用，GC 看不到需要回收的对象，且会破坏「终止原因先到先得」与 `StreamEnded` 恰好一次）。
 
 **后果**：`StreamTracker` 成为 v1.0.0 公开 API 的一部分，签名在 1.0 内冻结；它不改变运行期行为，也不出现在任何非测试路径上。
+
+## ADR-051 `connectnats-vet` 走 `go vet -vettool`，只装自有规则
+
+**背景**：三条检查——流必须 `Close`、一元调用必须有 deadline、handler 必须读 ctx——`go vet` 与 `golangci-lint` 都不提供：`bodyclose` 只认 `http.Response.Body`，`lostcancel` 只认 `context.WithCancel` 的 cancel，没有面向自定义类型的 `streamclose`。库能把调用方的错误变成有界且可观测，但阻止不了写错。
+
+**决策**：
+
+1. **形态**：独立二进制 + `unitchecker.Main(三条)`，用标准协议接入 `go vet -vettool=$(which connectnats-vet) ./...`，与 `x/tools/cmd/shadow` 同一种形态。
+2. **不继承标准 analyzer**：`-vettool` 是整体替换，做超集就得逐版本跟进 `printf`/`lostcancel`/`copylocks` 等二十多个标准 analyzer，维护成本全在库这边。因此文档与 CI 都并列两条命令，并写明跑 `-vettool` 那条时标准检查不生效。
+3. **放嵌套模块 `tools/`**：检查需要 `golang.org/x/tools`，进主模块会扩大使用者的依赖图；嵌套模块让 `./...` 在模块边界停下，主模块门禁不受影响，代价是 CI 需要一个单独的 `tools` job。
+4. **规则只查非测试文件**：测试里的 `context.Background()` 由 `-timeout` 兜底，测试里漏关的流由 `StreamTracker` 在运行期抓。两者分工不重叠。
+5. **保守优先**：流只要被 `return`、传参、存进变量/字段或被闭包捕获就放过；`WithCancel` 不报（调用方已有 cancel 句柄）；handler 只跟字面量。误报一次，用户就会关掉检查。
+6. **抑制**：被报告那一行加 `// connectnats:allow`，不绑 `//nolint`。
+
+**证据**：`tools/connectnatsvet` 的三个 fixture 包（`example.com/handler`、`example.com/stream`、`example.com/unary`）用 `analysistest` 的正反例钉住每条规则；对库自身与 `example/` 运行零告警；CI 的 `tools` job 跑 build/vet/test 并用工具反过来查库。
+
+**已否决**：把标准 analyzer 一起编进二进制（维护成本全在库这边，收益为零）；做 golangci-lint 插件（用户必须自建 lint 二进制，插件 API 随大版本变）；只发独立 CLI（挂不到 `go vet` 的既有习惯上）；放到 1.0 之后（用户裁决：现在就做）。
+
+**后果**：`tools/` 是 v1.0.0 树的一部分，按子模块规则单独打 `tools/v1.0.0`；它不改变主模块的依赖图、公开 API 或运行期行为。

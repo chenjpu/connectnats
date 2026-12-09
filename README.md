@@ -223,6 +223,7 @@ keepalive.go                                      共享保活循环
 micro*.go                                         $SRV 发现适配器（opt-in）
 log.go / metrics.go                               可观测性钩子
 tracker.go                                        StreamTracker：测试中断言流未泄漏
+tools/                                            独立模块：go vet -vettool 的自有检查
 errors.go / observability.go                     错误与 CallInfo
 status.go / compression.go                       状态与压缩
 internal/                                         进程内 NATS、堆与泄漏检查等测试辅助
@@ -249,6 +250,7 @@ docs/                                             设计、协议、决策与部
 | [docs/production-deployment.md](docs/production-deployment.md) | 生产部署清单：账号与 ACL、前缀与队列组、inbox、尺寸与订阅预算、重连、滚动升级、日志与验收 |
 | [docs/dev-environment.md](docs/dev-environment.md) | 本机工具链、提交前门禁、Windows 坑与 `-race` 的两条路径 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更与预览说明 |
+| [tools/README.md](tools/README.md) | `go vet -vettool` 的三条自有检查、抑制方式与已知盲区 |
 | [SECURITY.md](SECURITY.md) | 漏洞报告渠道与安全边界 |
 
 ## 开发
@@ -271,6 +273,14 @@ gofmt -l .
 go vet ./...
 golangci-lint run ./...
 go test ./...
+```
+
+`tools/` 是嵌套模块，上面四条命令在根目录不会走进它（Go 在模块边界停下），要单独跑：
+
+```
+cd tools
+go build ./... && go vet ./... && go test ./...
+go vet -vettool=$(which connectnats-vet) ..   # 用工具反过来查库本身，必须零告警
 ```
 
 CI 另外跑 `go test -race -count=1 -timeout=20m ./...`。`-race` 需要 cgo：本机 Windows 原生与 WSL 都能跑，但验收以 WSL/Linux 为准——fd 门禁只在该平台生效，CI 也用 `ubuntu-latest`（命令与原因见 `dev-environment.md` §5）。「本机 `go test` 通过」不能当作 `-race` 证据。
