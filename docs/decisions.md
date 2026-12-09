@@ -905,6 +905,8 @@ go test -run '^$' -bench 'Benchmark(Unary|UnaryParallel|BidiPingPong)$' -benchti
 
 **进展（2026-12-08）**：`#3` 已落地——`envelope.go` 的 `parseRequestEncoding`/`parseTimeoutHeader` 由一元与帧式共用，`TestEnvelopeValidationMatchesBothForms` 把 11 组 header 的 `Code` 与文案钉在一起；窗口、`Connect-Has-Message` 与 payload 压缩标志仍属帧形态。该测试并入既有 `protocol` 门禁，未新增 gate、claim 或变异。`#4` 也已落地——`client_stream.go` 的 `terminateLocked` 统一 `Close`、`abort`、`onContextDone` 三条本地入口的终止前缀（置终止态、写 sticky 错误、快照并清空 pending），三条尾部策略与 `handleEnd` 的 peer 路径保持原样；不变量用例与断言未改，`client_stream.go` 的 9 条变异锚点未动。
 
+**进展（2026-12-09）**：`#5`（响应池抽 `poolSub`）经实测**否决**，不单独开工。`openPoolSubscription`/`subscribePool`/`nextPoolDrop` 已经共用，剩下的是一对 `runPool`（共 42 行、4 处差异：`poolDone` 的接收者、`poolGone` 分支的 `abortAll` vs `closePool`、`DataLoss` 文案、投递方法名）与一对 `flushShutdown`（共 20 行、1 处差异：`IsClosed`）。按 8 参数钩子函数重写净减约 15 行；原估的 50 行把两段原文全算成收益，没算替换用的胶水，且两端终止语义会被搬进 lambda 参数。另外 `poolSub` 结构体本身属本条第 2 条保留的「跨端共享大结构体」，为 15 行再开一条 ADR 不划算。裁决改为**并入 `R-P2-04`**：`runPool` 因每条消息读一次 `Dropped()`（订阅锁争用）真要重写这个循环时，同批做胶水成本才为零。
+
 **证据**：`invariants_test.go` 四条用例（6 条客户端终止路径、24 轮四路并发终止、4 条服务端终止路径、逐次 `Receive` 采样）在 `-race` 下通过；两条新变异各自被对应用例杀死（删 `receiveOne` 的 `recv.dequeue()` 后 `received-dequeued` 与队列脱钩；删 `peerCanceled` 的 `aborted = true` 后服务端对已取消的对端发出 end 帧）。`trustlab` 新增门禁 `state-invariants`、claim `C25` 与这两条变异，默认规格 `min_valid_mutants` 36 → 38，夜间 6 → 8。
 
 **做不到的部分**：不变量检查的是「实现自洽」，不是协议合规性证明；不覆盖 `sync.Once` 内部状态、goroutine 与堆泄漏（那是 `goleak` 与 `testgate` 的职责），也不覆盖跨机器时序。采样只发生在测试驱动到的交错上，未被驱动的写点仍是盲区。

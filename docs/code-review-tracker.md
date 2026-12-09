@@ -66,7 +66,7 @@
 | R-P2-01 | `Transport.Close` 可能无限等待；`poolRejection` 同类型旧错误会误判；丢包检测只在下一消息到达时；`NewTransport` flush 忽略调用方 ctx；双状态来源与注释矛盾 | 外部 C7 | 文档写明 `Close` 无超时、慢消费者爆炸半径与单连接口径；`poolRejection`/丢包检测/`NewTransportContext` 留 1.0 后（ADR-045） | 部分修 |
 | R-P2-02 | 流控逻辑两端复制、`clientStream` 状态机分散、长函数 | 外部 C8 | 已抽出 `awaitCredit`（`stall.go`）、`recvWindow.stampOutstandingCredit`（`flow.go`）、`frameQueue`（`frame_queue.go`）三处机械重复；方向记账进一步收进 `recvFlow`/`sendFlow`（ADR-048，P18-N）；`sendLocked`/`receiveOne`/`handleInbound` 的对偶状态机刻意保留（ADR-039）；终止入口已收敛为 `terminateLocked`（ADR-047 #4，P18-J），长函数与其余结构项留 1.0 后 | 部分修 |
 | R-P2-03 | 每次一元调用多一个 `watchContext` goroutine | 外部 P1 | 1.0 后可换 `context.AfterFunc`，先基准 | 1.0 后 |
-| R-P2-04 | `runPool` 每条消息读 `Dropped()`（订阅锁争用） | 外部 P2 | 先 profile 证明，未证明前不改 | 1.0 后 |
+| R-P2-04 | `runPool` 每条消息读 `Dropped()`（订阅锁争用） | 外部 P2 | 先 profile 证明，未证明前不改；真要改这个循环时，同批做 `optimization-plan.md` §3.2 的 #5（实测净减约 15 行，不单独开工） | 1.0 后 |
 | R-P2-05 | 单连接吞吐瓶颈更可能是 nats.go 读协程，而非 `runPool` | 外部 P3 | 文档补「一个 Transport = 一条连接 + 一个读协程」+ 慢消费者共享池队列的爆炸半径；饱和基准见 `transport_bench_test.go` | 已修 |
 | R-P2-06 | 每帧 header 分配可再省约 3 次 | 外部 P4 | 微优化，1.0 后 | 1.0 后 |
 | R-P2-07 | 默认内存上界偏大（1024×16×1 MiB ≈ 16 GiB） | 外部 P7 | `Mount` 在 `≥1 GiB` 时打 WARN；不改默认值（ADR-044） | 已修 |
@@ -244,7 +244,7 @@
 | H-2 | 两条刻意偏差不写成断言：本地终止不回滚 `recv` 计数；`timeout`/`abortWith`/`keepaliveIdleExpired` 发的 `end` 不先 flush headers |
 | H-3 | 第三方复杂度评审 8 条建议逐条裁决，按「是否能让 1.0 的承诺失效」切分：#3（信封校验单一实现）与 #4（`terminateLocked`）提到 1.0 前；#1/#5/#6 纯去重、#2 需 supersede ADR-039、#8 并入 `C8#6`，全部排到 1.0 后并带硬触发；#7 否决（`docs/optimization-plan.md`、ADR-047） |
 
-状态：不变量测试已做（2026-12-08）；#3 已做（P18-I）、#4 已做（P18-J）、#2 已做（P18-N，ADR-048，实验期提前执行），其余重构排到 1.0 后，触发条件与验收见 `optimization-plan.md` §3.1/§3.2。不变量只证明实现自洽，不覆盖跨机器时序、`sync.Once` 内部状态与泄漏（后者由 `goleak`/`testgate` 负责）。
+状态：不变量测试已做（2026-12-08）；#3 已做（P18-I）、#4 已做（P18-J）、#2 已做（P18-N，ADR-048，实验期提前执行）；#5 经 2026-12-09 实测否决（净收益约 15 行，非原估 50 行）并并入 `R-P2-04`，不单独开工；其余重构排到 1.0 后，触发条件与验收见 `optimization-plan.md` §3.1/§3.2。不变量只证明实现自洽，不覆盖跨机器时序、`sync.Once` 内部状态与泄漏（后者由 `goleak`/`testgate` 负责）。
 
 提交：`test: pin stream state invariants`
 
