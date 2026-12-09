@@ -17,6 +17,7 @@ package connectnats
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -169,5 +170,216 @@ func TestCommittedButServerCrash(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("handler was not released after its connection was closed")
+	}
+}
+
+// scriptFrame is one frame a scriptedServer publishes to the client's response
+// inbox.
+type scriptFrame struct {
+	kind    frameKind
+	headers map[string][]string
+	payload []byte
+}
+
+// scriptedServer answers frame-form opens with an exact frame sequence. Fault
+// tests use it so a dropped, duplicated, or reordered frame is stated by the
+// test; an overflow test can only say that some frame was lost.
+type scriptedServer struct {
+	conn  *nats.Conn
+	opens *nats.Subscription
+}
+
+func newScriptedServer(t *testing.T, conn *nats.Conn, procedure string) *scriptedServer {
+	t.Helper()
+	subject, err := subjectForProcedure(testSubjectPrefix, procedure)
+	if err != nil {
+		t.Fatalf("subjectForProcedure: %v", err)
+	}
+	opens, err := conn.SubscribeSync(subject)
+	if err != nil {
+		t.Fatalf("subscribe %s: %v", subject, err)
+	}
+	t.Cleanup(func() { _ = opens.Unsubscribe() })
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("flush scripted server subscription: %v", err)
+	}
+	return &scriptedServer{conn: conn, opens: opens}
+}
+
+// serve waits for the next open and publishes build's frames to its reply
+// inbox. The frames are built after open arrives because the client's inbox is
+// only known then. The returned channel receives exactly one error, after the
+// script has finished.
+func (s *scriptedServer) serve(build func(reply string) []scriptFrame) <-chan error {
+	served := make(chan error, 1)
+	go func() {
+		open, err := s.opens.NextMsg(5 * time.Second)
+		if err != nil {
+			served <- fmt.Errorf("scripted server: wait for open: %w", err)
+			return
+		}
+		for _, frame := range build(open.Reply) {
+			if err := s.conn.PublishMsg(&nats.Msg{
+				Subject: open.Reply,
+				Header:  nats.Header(frame.headers),
+				Data:    frame.payload,
+			}); err != nil {
+				served <- fmt.Errorf("scripted server: publish %s frame: %w", frame.kind, err)
+				return
+			}
+		}
+		served <- s.conn.Flush()
+	}()
+	return served
+}
+
+// frameReadyAt builds a ready frame advertising window.
+func frameReadyAt(window int) scriptFrame {
+	return scriptFrame{kind: frameReady, headers: readyFrameHeaders(window)}
+}
+
+// frameMessage builds a msg frame carrying seq and payload.
+func frameMessage(seq int64, payload []byte) scriptFrame {
+	headers := map[string][]string{}
+	setHeader(headers, headerFrame, string(frameMsg))
+	setHeaderInt(headers, headerSeq, seq)
+	return scriptFrame{kind: frameMsg, headers: headers, payload: payload}
+}
+
+// frameEndOfStream builds a successful end frame.
+func frameEndOfStream() scriptFrame {
+	return scriptFrame{kind: frameEnd, headers: map[string][]string{headerFrame: {string(frameEnd)}}}
+}
+
+// TestClientRejectsSequenceFaults pins protocol.md §8.1 on the client: a msg
+// frame whose Connect-Seq is not exactly the next number ends the call with
+// DataLoss, whether the frame was lost, duplicated, or reordered. The scripted
+// server produces the exact sequence, so each fault is proven instead of being
+// an unspecified frame inside a flood.
+func TestClientRejectsSequenceFaults(t *testing.T) {
+	t.Parallel()
+	payload := marshalString(t, &wrapperspb.StringValue{Value: "x"})
+	tests := []struct {
+		name   string
+		frames []scriptFrame
+	}{
+		{
+			name:   "dropped frame leaves a gap",
+			frames: []scriptFrame{frameMessage(1, payload), frameMessage(3, payload)},
+		},
+		{
+			name:   "duplicated frame repeats a sequence",
+			frames: []scriptFrame{frameMessage(1, payload), frameMessage(1, payload)},
+		},
+		{
+			name:   "reordered frames arrive late",
+			frames: []scriptFrame{frameMessage(2, payload), frameMessage(1, payload)},
+		},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			conn, _ := natstest.RunServer(t)
+			peer := newScriptedServer(t, conn, testBidiProcedure)
+			served := peer.serve(func(string) []scriptFrame {
+				frames := append([]scriptFrame{frameReadyAt(16)}, testCase.frames...)
+				return append(frames, frameEndOfStream())
+			})
+
+			transport, err := NewTransport(conn)
+			if err != nil {
+				t.Fatalf("NewTransport: %v", err)
+			}
+			t.Cleanup(func() { _ = transport.Close() })
+			stream := openClientStream(t, transport, bidiSpec())
+			state, ok := stream.(*clientStream)
+			if !ok {
+				t.Fatalf("stream is %T, want *clientStream", stream)
+			}
+
+			eventually(t, 5*time.Second, "the sequence fault to end the stream", func() bool {
+				state.mu.Lock()
+				defer state.mu.Unlock()
+				return state.terminal
+			})
+			if err := <-served; err != nil {
+				t.Fatal(err)
+			}
+			state.mu.Lock()
+			terminalErr := state.terminalErr
+			pending := len(state.recv.pending)
+			state.mu.Unlock()
+			natstest.RequireCode(t, terminalErr, connect.CodeDataLoss)
+			if pending != 0 {
+				t.Errorf("pending = %d after a local abort, want the queue dropped", pending)
+			}
+			// The caller must see the loss on the same path it would read the
+			// response from, not io.EOF and not a silent partial result.
+			var res wrapperspb.StringValue
+			natstest.RequireCode(t, stream.Receive(&res), connect.CodeDataLoss)
+		})
+	}
+}
+
+// TestServerRejectsSequenceGap pins protocol.md §8.1 on the server. The handler
+// consumes the first request successfully, so the failure cannot be blamed on
+// decoding: the second frame skips a sequence number and the call ends with
+// DataLoss, which also reaches the peer in the end frame.
+func TestServerRejectsSequenceGap(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	handlerErr := make(chan error, 1)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				handlerErr <- err
+				return err
+			}
+			err := stream.Receive(&req)
+			handlerErr <- err
+			return err
+		},
+	})
+	service, err := Mount(conn, server)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawCall(t, conn, testBidiProcedure, "bidi")
+	call.open(nil, nil)
+	call.expect(frameReady)
+	payload := marshalString(t, &wrapperspb.StringValue{Value: "x"})
+	publishSeq := func(seq int64) {
+		headers := map[string][]string{}
+		setHeader(headers, headerFrame, string(frameMsg))
+		setHeaderInt(headers, headerSeq, seq)
+		call.publish(call.reqInbox, "", headers, payload)
+	}
+	publishSeq(1)
+	publishSeq(3)
+
+	select {
+	case err := <-handlerErr:
+		natstest.RequireCode(t, err, connect.CodeDataLoss)
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler was not released after the sequence gap")
+	}
+
+	// Credits may be interleaved; only the end frame carries the outcome.
+	for {
+		frame := call.next()
+		if frame.kind != frameEnd {
+			continue
+		}
+		endErr, _, decodeErr := decodeEndStream(frame.payload)
+		if decodeErr != nil {
+			t.Fatalf("decode end stream: %v", decodeErr)
+		}
+		natstest.RequireCode(t, endErr, connect.CodeDataLoss)
+		return
 	}
 }

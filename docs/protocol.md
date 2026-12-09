@@ -847,7 +847,7 @@ v2 不是「有空就加功能」的版本。只有下面这些**线协议层面
 
 | # | 检查项 | 证据 |
 |---|---|---|
-| 1 | `open` 内嵌消息占用 `Seq=1`，后续帧从 `2` 开始 | `TestSeqGate`、`TestServerUnaryRoundTrip` |
+| 1 | `Connect-Seq` 严格递增：`open` 内嵌消息占用 `Seq=1`，后续帧从 `2` 开始；缺口、重复、乱序按 `DataLoss` 终止 | `TestSeqGate`、`TestServerUnaryRoundTrip`、`TestClientRejectsSequenceFaults`、`TestServerRejectsSequenceGap` |
 | 2 | `ready` 之前只允许 `open`，`close-send`/`credit`/`ping` 均排队到 `ready` 之后 | `TestClientRejectsFramesBeforeReady`、`TestClientToleratesControlFramesBeforeReady` |
 | 3 | `open` 内嵌消息时 `Connect-Has-Message: 1` 与 payload 同时存在；空消息不被误判为「无消息」 | `TestValidateOpenEmptyMessage`、`TestValidateOpenExtras`、`TestServerEarlyTermination` |
 | 4 | `end` 是 `respInbox` 的最后一条，`cancel` 是 `reqInbox` 的最后一条 | `TestServerFramesAfterCancelInvisible`、`TestClientLateFrameAfterEndInvisible` |

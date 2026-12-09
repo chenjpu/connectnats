@@ -311,6 +311,21 @@
 
 提交：`test: pin the decoded-size limit on both ends`
 
+### P18-Q 序号缺口与丢失信号的端到端证据（P1/安全，1.0）
+
+| 项 | 内容 |
+|---|---|
+| Q-1 | 新增测试替身 `scriptedServer`：订阅方法 subject，收到 open 后按脚本向客户端 respInbox 发布 ready/msg/end；测试因此能指定哪一帧被丢、重复或乱序，而不是让 flood 决定 |
+| Q-2 | `TestClientRejectsSequenceFaults` 三个子用例（丢帧留缺口、重复序号、乱序到达）：客户端以 `DataLoss` 终止、丢弃已入队消息，`Receive` 返回同一错误而不是 `io.EOF` 或部分结果 |
+| Q-3 | `TestServerRejectsSequenceGap`：handler 成功消费第一条消息后，第二条 `Connect-Seq` 从 1 跳到 3；handler 的 `Receive` 得到 `DataLoss`，end 帧回传 `DataLoss`，因此失败不能归因于解码 |
+| Q-4 | `trustlab` 新增 gate `sequence-gap`、claim `C27` 与变异 `seq-gap-accepted`（删掉 `seqGate.check` 的缺口比较）；手杀后客户端用例以「`terminalErr` 为 nil」失败，服务端用例以「end 成功」失败 |
+| Q-5 | `TestServerExitsBeforeReady` 与 `TestCommittedButServerCrash` 此前不在任何 gate 里；新增 gate `unavailable-on-loss` + claim `C28` + 变异 `silence-is-internal`（把沉默超时的 code 从 `Unavailable` 改成 `Internal`），两条用例在 0.53s 内以「want unavailable, got internal」失败 |
+| Q-6 | 计数：`min_valid_mutants` 41 → 43，30 gate / 43 mutation / 28 claim |
+
+状态：已做（2026-12-09）。`protocol.md` §8.1 规定「`Connect-Seq` 与期望不符 ⇒ `DataLoss`」、§9 规定「客户端沉默超时 ⇒ `Receive` 返回 `Unavailable`」，但前者只有不在 gate 里的 `TestSeqGate` 单元用例，后者只有两条未被任何 claim 引用的用例；flood 制造的 `TestFlowControlDetectsDroppedFrames` 只能证明「有帧丢了」，不能证明「丢哪一帧都以 `DataLoss` 终止」。无 API、wire 格式或错误码变化。
+
+提交：`test: pin the sequence-gap and Unavailable contracts`
+
 ### P18-G 1.0 后（登记，不阻塞）
 
 `C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
@@ -349,6 +364,8 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | K | `credit-beyond-sent` | `flow.go` | `TestSendWindowRejectsCreditBeyondSent` | → 39 |
 | P | `decompress-limit-ignored` | `message.go` | `TestDecompressMessageBounds`/`TestServerRejectsCompressedRequestOverReadLimit` | → 40 |
 | P | `decompress-limit-off-by-one` | `message.go` | `TestDecompressMessageBounds` | → 41 |
+| Q | `seq-gap-accepted` | `flow.go` | `TestClientRejectsSequenceFaults`/`TestServerRejectsSequenceGap` | → 42 |
+| Q | `silence-is-internal` | `client_stream.go` | `TestServerExitsBeforeReady`/`TestCommittedButServerCrash` | → 43 |
 
 - token 随机性无法用文本变异表达，改用 **gate + claim**：`TestTokenShape`/`TestTokenNoCollision`/`TestTokensNotPredictableFromSamples`/`TestMicroIDIsNotARoutingToken` 进默认规格，gate `token-random` 锚定 `token.go`，claim 记入 `C18`。
 - `Mount` 的竞态是顺序性质（`opts` 在首个可投递订阅前定稿、pool 先于方法订阅、`subs`/`poolSub` 在 `mu` 下），单条文本变异无法表达；改用 gate `mount-race`（`TestMountConcurrentOpenRace` 在 `-race` 下运行）+ claim `C17` 锚定，理由与 token 随机性相同。
@@ -360,6 +377,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 - B-2 的两个新选项由 gate `lifetime-bounds` + claim `C21` 锚定，不加变异；因此下表 D→26/27、E→28 的编号不变。
 - K 批次把 credit 上界并入 gate `credit-no-loss` 与 claim `C19`（不新增 claim），新增一条变异 `credit-beyond-sent`，`min_valid_mutants` 38 → 39；`C22` 只更正「逐次抬高仍算进展」的残留描述。
 - P 批次新增 gate `decompress-bound` + claim `C26`，两条变异锚定 `decompressMessage` 的解压后复核与边界比较；`min_valid_mutants` 39 → 41，计数 28 gate / 41 mutation / 26 claim。
+- Q 批次新增 gate `sequence-gap` + claim `C27`，一条变异锚定 `seqGate.check` 的缺口比较；另新增 gate `unavailable-on-loss` + claim `C28`，一条变异锚定客户端沉默超时的错误码；`min_valid_mutants` 41 → 43，计数 30 gate / 43 mutation / 28 claim。
 - 夜间规格保持 8 个变异（H 起，此前 6）；若要加 `mount-pool-first`，需先确认夜间预算。
 
 ### 4.2 证据
