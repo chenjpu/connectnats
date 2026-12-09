@@ -42,7 +42,7 @@ ctx := context.Background() // connectnats:allow
 
 ## 为什么是独立模块
 
-检查需要 `golang.org/x/tools`，而库本身不引入它。放在同仓库的嵌套模块 `tools/` 里，主模块的 `go.mod` 与使用者的依赖图都不受影响；`go build ./...`、`go vet ./...`、`golangci-lint run ./...` 在主模块根目录也不会走进这个目录（Go 在模块边界停下），所以 CI 里另有一个 `tools` job 单独跑它。
+检查需要 `golang.org/x/tools`，而库本身不引入它。放在同仓库的嵌套模块 `tools/` 里，主模块的 `go.mod` 与使用者的依赖图都不受影响；`go build ./...`、`go vet ./...`、`golangci-lint run ./...` 在主模块根目录也不会走进这个目录（Go 在模块边界停下），所以 CI 里另有一个 `tools` job 单独跑 build、vet、test、lint，再用工具反过来查库。
 
 ## 版本
 

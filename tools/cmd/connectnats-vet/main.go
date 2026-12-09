@@ -23,9 +23,8 @@
 package main
 
 import (
-	"golang.org/x/tools/go/analysis/unitchecker"
-
 	"github.com/chenjpu/connectnats/tools/connectnatsvet"
+	"golang.org/x/tools/go/analysis/unitchecker"
 )
 
 func main() {

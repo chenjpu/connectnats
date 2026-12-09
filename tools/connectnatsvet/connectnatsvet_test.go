@@ -17,9 +17,8 @@ package connectnatsvet_test
 import (
 	"testing"
 
-	"golang.org/x/tools/go/analysis/analysistest"
-
 	"github.com/chenjpu/connectnats/tools/connectnatsvet"
+	"golang.org/x/tools/go/analysis/analysistest"
 )
 
 // Each rule has its own fixture package: analysistest matches every want

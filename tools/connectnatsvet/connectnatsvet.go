@@ -29,6 +29,7 @@
 package connectnatsvet
 
 import (
+	"errors"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -96,10 +97,27 @@ var handlerConstructors = map[string]bool{
 	"NewBidiStreamHandler":   true,
 }
 
+// inspectorOf returns the inspector the rules share. A rule runs only with the
+// inspect prerequisite, so a missing result is a wiring bug rather than a
+// finding about the code under analysis.
+func inspectorOf(pass *analysis.Pass) (*inspector.Inspector, error) {
+	insp, ok := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
+	if !ok {
+		return nil, errors.New("connectnatsvet: inspect analyzer result is missing")
+	}
+	return insp, nil
+}
+
 func runHandlerContext(pass *analysis.Pass) (any, error) {
-	insp := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
+	insp, err := inspectorOf(pass)
+	if err != nil {
+		return nil, err
+	}
 	insp.Preorder([]ast.Node{(*ast.CallExpr)(nil)}, func(n ast.Node) {
-		call := n.(*ast.CallExpr)
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return
+		}
 		fn := calleeFunc(pass, call)
 		if fn == nil || fn.Pkg() == nil || fn.Pkg().Path() != connectPkg || !handlerConstructors[fn.Name()] {
 			return
@@ -128,7 +146,10 @@ func runHandlerContext(pass *analysis.Pass) (any, error) {
 }
 
 func runStreamClose(pass *analysis.Pass) (any, error) {
-	insp := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
+	insp, err := inspectorOf(pass)
+	if err != nil {
+		return nil, err
+	}
 	insp.Preorder([]ast.Node{(*ast.FuncDecl)(nil), (*ast.FuncLit)(nil)}, func(n ast.Node) {
 		var body *ast.BlockStmt
 		switch f := n.(type) {
@@ -171,9 +192,15 @@ func runStreamClose(pass *analysis.Pass) (any, error) {
 
 func runUnaryContext(pass *analysis.Pass) (any, error) {
 	defs := definingExprs(pass)
-	insp := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
+	insp, err := inspectorOf(pass)
+	if err != nil {
+		return nil, err
+	}
 	insp.Preorder([]ast.Node{(*ast.CallExpr)(nil)}, func(n ast.Node) {
-		call := n.(*ast.CallExpr)
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return
+		}
 		if len(call.Args) == 0 {
 			return
 		}
