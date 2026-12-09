@@ -139,6 +139,6 @@ go run ./otel
 
 ## 与 connect-go 示例的差异
 
-- **同一个 Go module**：connect-go 的示例是独立 module（`internal/example/go.mod` + `replace`）。这里放在主 module 内，好处是 `go build ./...`、`go vet ./...`、`go test ./...` 与 CI 会持续编译并执行示例，不会随 API 变化悄悄腐烂；代价是示例依赖（protobuf 生成的代码、`otelconnect` 与 OTel SDK）计入主 module 的构建图。库本身不 import 它们，`go mod tidy` 在你自己的项目里会按需裁掉。
+- **独立的 Go module，但有自己的门禁**：与 connect-go 一样用嵌套 module（`go.mod` + `replace` 指回仓库根），区别是它不会因此腐烂——CI 的 `examples` job 与 `trustlab` 的 `examples-checks` 门禁都会 build/vet/`test -race`/lint 这个目录，并拿 `connectnats-vet` 再查一遍。库的 `go.mod` 因此不携带只有示例才用的 `otelconnect` 与 OTel SDK；只 import 库的消费者，`go.sum` 里没有 `opentelemetry` 条目。
 - **服务定义在示例内**：connect-go 复用 `internal/gen` 里的测试服务；这里把 `.proto` 放在 `example/ping/v1`，便于读者看到「从 proto 到可运行命令」的完整链路。
 - **NATS 代替 HTTP**：客户端用 `connectnats.NewTransport(conn)`，服务端用 `connectnats.Mount(conn, server, ...)`；拦截器、生成代码与 `connect.Client`/`connect.Server` 的用法与 HTTP 完全一致。
