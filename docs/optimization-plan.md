@@ -31,7 +31,7 @@
 | # | 建议 | 判定 | 理由与边界 |
 |---|---|---|---|
 | 1 | 抽 `inbox` + `latch` | 1.0 后（可选） | `inbox` 已由 `frameQueue` 覆盖；`latch` 与 `pump` 是纯去重，行为不变，收益约 40 行。`settled`/`finished` 保留 `Once` 是有意的（重入安全由 `cleanup` 的 `claimed` 局部标志保证） |
-| 2 | 共享 `flowCore` | 1.0 后（需重开 ADR-039） | ADR-039 已否决「一个大 flow 结构体」，只共享 `awaitCredit`/`stampOutstandingCredit`/`frameQueue`。若重开，拆成 `recvFlow`/`sendFlow` 两个结构，**不**合并 `handleInbound`/`receiveOne`（两端终止语义不同） |
+| 2 | 共享 `flowCore` | **已落地（ADR-048，实验期提前执行）** | ADR-039 曾否决「一个大 flow 结构体」，ADR-048 只 supersede 它的所有权条款：拆成 `recvFlow`/`sendFlow` 两个单方向结构，**不**合并 `handleInbound`/`receiveOne`（两端终止语义不同）。`awaitCredit`/`stampOutstandingCredit`/`frameQueue` 的共享保持不变 |
 | 3 | 一元与帧式共用信封校验 | **1.0 前** | 输入边界是 1.0 明写的安全承诺，而这两条路径各有一份校验：E 批加 `Connect-Window`/`Connect-Timeout-Ms` 上限时就改了两处，漂移真实发生过。前置是先写「同一 header map 在两条路径产生同一错误码与文案」的表驱动测试，再合并 |
 | 4 | 客户端终止收敛为 `terminateLocked` | **1.0 前（已落地，P18-J）** | 四条终止入口（`Close`、`abort`、ctx、opening 宽限）各自重复 sticky 语义与队列清空，新增一条入口就可能绕过 CI-3/CI-4。只抽公共前缀（置终止态、快照 pending、清空、广播），三个尾部策略保留；不变量 CI-1…CI-4 已把语义钉住，重构才有「不改变行为」的机器证据 |
 | 5 | 响应池抽 `poolSub` | 采纳（1.0 后） | `openPoolSubscription` 已共用，剩余 `runPool`（相似度 0.98）与 `flushShutdown`（0.95）；收益约 50 行，且把 `Dropped()` 检查收敛到一处 |
@@ -66,10 +66,12 @@
 | 3 | #1 `latch`/`pump` | 1.0 冻结后第一个功能批次之前 | 收益约 40 行；不新增不变量例外 |
 | 4 | #5 `poolSub` | 下一次要改 `runPool`/`flushShutdown` 之前 | 丢包检测单点化；`pool_test.go` 不改断言 |
 | 5 | #6 拆长函数 | 只在该函数本来就要改时顺带 | 圈复杂度下降可复算；不减行 |
-| 6 | #2 `recvFlow`/`sendFlow` | 新增 ADR supersede ADR-039，且 #3/#4 已落地 | credit 语义只有一份实现；两端变异各自仍有锚点；`flow_test.go`/`credit_test.go` 不改断言 |
+| 6 | #2 `recvFlow`/`sendFlow`（**已落地，ADR-048**） | 新增 ADR supersede ADR-039，且 #3/#4 已落地 | credit 语义只有一份实现；两端变异各自仍有锚点；`flow_test.go`/`credit_test.go` 不改断言 |
 | — | #8 `callMetrics` | 随 `C8#6`（ADR-045）一起 | 不单独排期 |
 
 `#7` 不做，除非先有构造期并发终止的新用例；它的收益是负的（删的是正确代码）。
+
+步 6 的落地记录：`flow.go` 新增 `recvFlow`/`sendFlow` 及 11 个记账方法，两端各自迁移，`clientStream` 59 → 49、`serverStream` 45 → 38 字段（客户端 12 个旧字段并成 2 个、服务端 9 个并成 2 个；提案估的 45 → 39 多算了一个），净减约 40 行。不变量断言逐字未改（只跟了 8 行字段路径），`flow_test.go`/`credit_test.go` 断言 0 改动；5 条受影响变异重写并逐条手杀，另 2 条（`stream-ended-callback-may-close`、`opening-slot-early-release`）未受影响；`trustlab check` 仍是 27 gate / 39 mutation / 25 claim。默认与夜间证据推迟到下一次冻结提交统一重跑（见 ADR-048「实验期的节奏裁定」）。
 
 另有一条跨批次硬约束：**冻结后若再次改动信封（新增 header、收紧限值），必须确认校验只有一处实现**——这正是 #3 排到 1.0 前的原因，不要在冻结后把它重新拆开。
 

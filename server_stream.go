@@ -59,10 +59,10 @@ type serverStream struct {
 	singleRequest bool
 
 	// Timing reported through [StreamMetrics]. startedAt is immutable after
-	// construction; openLatency and sendWait are guarded by mu.
+	// construction; openLatency is guarded by mu, and the accumulated send wait
+	// lives on the send direction.
 	startedAt   time.Time
 	openLatency time.Duration
-	sendWait    time.Duration
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -83,22 +83,19 @@ type serverStream struct {
 	mu   sync.Mutex
 	cond *sync.Cond
 
-	// Request direction.
-	pending           []streamMessage
-	pendingBytes      int
-	budget            streamBudget
+	// Request direction: rxEOF and rxCardinalityDone are the direction's state;
+	// the queue, the byte budget, the sequence gate and the window live in recv.
 	rxEOF             bool
 	rxCardinalityDone bool
-	seq               seqGate
-	recv              recvWindow
 
-	// Response direction.
-	send           sendWindow
-	sendSeq        int64
-	stall          sendStall
+	// Response direction: the flush and end flags; the peer's window, the
+	// committed sequence and the stall timer live in send.
 	headersFlushed bool
 	endSent        bool
 	endErr         *connect.Error
+
+	recv recvFlow
+	send sendFlow
 
 	// Termination. terminating is sticky and explains why the stream stopped;
 	// aborted means the peer is gone (cancel, deadline, shutdown, keepalive) so
@@ -144,6 +141,12 @@ func newServerStream(
 	} else {
 		ctx, cancel = context.WithCancel(context.Background())
 	}
+	startSeq := int64(1)
+	if req.hasMessage {
+		// The embedded message occupies sequence 1, so the next stand-alone msg
+		// frame must be 2.
+		startSeq = 2
+	}
 	stream := &serverStream{
 		service:       service,
 		conn:          service.conn,
@@ -162,22 +165,14 @@ func newServerStream(
 		ctx:           ctx,
 		cancel:        cancel,
 		queue:         newFrameQueue(serverQueueCapacity(service.opts)),
-		seq:           newSeqGate(1),
-		recv:          recvWindow{limit: service.opts.window},
-		budget:        streamBudget{limit: service.opts.streamMaxBytes},
-		send:          sendWindow{limit: req.window},
+		recv:          newRecvFlow(service.opts.window, service.opts.streamMaxBytes, startSeq),
+		send:          newSendFlow(req.window),
 	}
 	stream.cond = sync.NewCond(&stream.mu)
 	if req.hasMessage {
-		// The embedded message occupies sequence 1 and one slot of the receive
-		// window, exactly as it does on the sender side.
-		stream.seq = newSeqGate(2)
-		stream.recv.received = 1
-		stream.pending = append(stream.pending, streamMessage{
-			raw:        req.payload,
-			compressed: req.compressed,
-		})
-		stream.pendingBytes = len(req.payload)
+		// The embedded message is already accounted for: one message, one window
+		// slot, its payload bytes.
+		stream.recv.seedLocked(req.payload, req.compressed)
 		if singleRequest {
 			// A unary or server-streaming request ends at its first message:
 			// no close-send is required, and any further msg frame is a
@@ -447,25 +442,13 @@ func (s *serverStream) handleInboundMsg(frame *frame) bool {
 		s.terminate(errorf(code, "%s", message))
 		return false
 	}
-	if err := s.seq.check(seq); err != nil {
-		s.mu.Unlock()
-		s.terminate(err)
-		return false
-	}
-	if err := s.recv.accept(); err != nil {
-		s.mu.Unlock()
-		s.terminate(err)
-		return false
-	}
-	if err := s.budget.admit(s.pendingBytes, len(frame.payload)); err != nil {
-		s.mu.Unlock()
-		s.terminate(err)
-		return false
-	}
 	// Decompression and unmarshaling happen in Receive, so the reader stays
 	// responsive while the handler is busy.
-	s.pending = append(s.pending, streamMessage{raw: frame.payload, compressed: compressed})
-	s.pendingBytes += len(frame.payload)
+	if err := s.recv.admitLocked(seq, frame.payload, compressed); err != nil {
+		s.mu.Unlock()
+		s.terminate(err)
+		return false
+	}
 	if s.singleRequest {
 		// A unary or server-streaming request ends at its first message; the
 		// close-send that follows is redundant and must not block Receive.
@@ -527,13 +510,8 @@ func (s *serverStream) receiveOne(msg any) error {
 			s.mu.Unlock()
 			return err
 		}
-		if len(s.pending) > 0 {
-			message := s.pending[0]
-			s.pending[0] = streamMessage{}
-			s.pending = s.pending[1:]
-			s.pendingBytes -= len(message.raw)
-			s.recv.dequeue()
-			credit, due := s.recv.creditDue()
+		if len(s.recv.pending) > 0 {
+			message, credit, due := s.recv.popLocked()
 			s.mu.Unlock()
 			if due {
 				s.sendCredit(credit)
@@ -616,7 +594,7 @@ func (s *serverStream) sendLocked(payload []byte, stats connect.MessageStats) er
 	creditReported := false
 	for !s.send.canSend() {
 		if err := s.writeBlockerLocked(); err != nil {
-			s.stall.resetLocked()
+			s.send.stall.resetLocked()
 			return err
 		}
 		if !creditReported {
@@ -628,17 +606,13 @@ func (s *serverStream) sendLocked(payload []byte, stats connect.MessageStats) er
 			s.mu.Lock()
 			continue
 		}
-		waitStart := time.Now()
-		err := awaitCredit(&s.mu, s.cond, &s.stall, s.opts.sendStallTimeout, "client")
-		s.sendWait += time.Since(waitStart)
-		if err != nil {
-			s.stall.resetLocked()
+		if err := s.send.waitCreditLocked(&s.mu, s.cond, s.opts.sendStallTimeout, "client"); err != nil {
 			return err
 		}
 	}
-	s.stall.resetLocked()
+	s.send.stall.resetLocked()
 	frame := newFrame(frameMsg)
-	next := s.sendSeq + 1
+	next := s.send.nextSeqLocked()
 	setHeaderInt(frame.header, headerSeq, next)
 	flushHeaders := false
 	if !s.headersFlushed {
@@ -655,8 +629,7 @@ func (s *serverStream) sendLocked(payload []byte, stats connect.MessageStats) er
 	}
 	// Commit the sequence and the header flush only after the frame reached the
 	// wire, so a failed publish leaves both for the retry.
-	s.sendSeq = next
-	s.send.recordSent()
+	s.send.commitLocked(next)
 	// A published response is progress too. With an unlimited window the client
 	// never returns credit, so without this a busy server-streaming call would
 	// look idle to WithStreamIdleTimeout.
@@ -930,8 +903,8 @@ func (s *serverStream) metricsInfo() StreamMetrics {
 // The stream has finished when finish calls this, so the queue is final.
 func (s *serverStream) metricsEndInfo() StreamMetrics {
 	s.mu.Lock()
-	messages, bytes := len(s.pending), s.pendingBytes
-	openLatency, sendWait := s.openLatency, s.sendWait
+	messages, bytes := s.recv.countLocked()
+	openLatency, sendWait := s.openLatency, s.send.waited
 	protocolErrors := s.protocolErrors
 	s.mu.Unlock()
 	info := s.metricsInfo()
@@ -979,11 +952,7 @@ func (s *serverStream) sendKeepalivePing() error {
 		return nil
 	}
 	frame := newFrame(framePing)
-	if s.recv.limit > 0 {
-		// A ping restates the cumulative consumed count; the client keeps the
-		// maximum, so repeating it is free and recovers a lost credit frame.
-		setHeaderInt(frame.header, headerConsumed, s.recv.dequeued)
-	}
+	s.recv.stampConsumedLocked(frame)
 	return s.publishLocked(s.respInbox, frame, nil)
 }
 

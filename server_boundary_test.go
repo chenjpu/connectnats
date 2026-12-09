@@ -48,8 +48,8 @@ func TestLateFrameAfterEndIsDropped(t *testing.T) {
 	if stream.recv.dequeued != before {
 		t.Fatalf("a late frame moved the receive window: %d -> %d", before, stream.recv.dequeued)
 	}
-	if len(stream.pending) != 0 || stream.pendingBytes != 0 {
-		t.Fatalf("a late frame was buffered: %d messages, %d bytes", len(stream.pending), stream.pendingBytes)
+	if len(stream.recv.pending) != 0 || stream.recv.bytes != 0 {
+		t.Fatalf("a late frame was buffered: %d messages, %d bytes", len(stream.recv.pending), stream.recv.bytes)
 	}
 }
 

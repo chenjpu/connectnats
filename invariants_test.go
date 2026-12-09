@@ -175,12 +175,12 @@ func sampleServer(s *serverStream) serverState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sum := 0
-	for _, message := range s.pending {
+	for _, message := range s.recv.pending {
 		sum += len(message.raw)
 	}
 	return serverState{
-		pending:         len(s.pending),
-		pendingBytes:    s.pendingBytes,
+		pending:         len(s.recv.pending),
+		pendingBytes:    s.recv.bytes,
 		sumRaw:          sum,
 		received:        s.recv.received,
 		dequeued:        s.recv.dequeued,

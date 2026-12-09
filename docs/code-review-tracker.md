@@ -64,7 +64,7 @@
 | ID | 问题 | 来源 | 处置 | 状态 |
 |---|---|---|---|---|
 | R-P2-01 | `Transport.Close` 可能无限等待；`poolRejection` 同类型旧错误会误判；丢包检测只在下一消息到达时；`NewTransport` flush 忽略调用方 ctx；双状态来源与注释矛盾 | 外部 C7 | 文档写明 `Close` 无超时、慢消费者爆炸半径与单连接口径；`poolRejection`/丢包检测/`NewTransportContext` 留 1.0 后（ADR-045） | 部分修 |
-| R-P2-02 | 流控逻辑两端复制、`clientStream` 状态机分散、长函数 | 外部 C8 | 已抽出 `awaitCredit`（`stall.go`）、`recvWindow.stampOutstandingCredit`（`flow.go`）、`frameQueue`（`frame_queue.go`）三处机械重复；`sendLocked`/`receiveOne`/`handleInbound` 的对偶状态机刻意保留（ADR-039）；终止入口已收敛为 `terminateLocked`（ADR-047 #4，P18-J），长函数与其余结构项留 1.0 后 | 部分修 |
+| R-P2-02 | 流控逻辑两端复制、`clientStream` 状态机分散、长函数 | 外部 C8 | 已抽出 `awaitCredit`（`stall.go`）、`recvWindow.stampOutstandingCredit`（`flow.go`）、`frameQueue`（`frame_queue.go`）三处机械重复；方向记账进一步收进 `recvFlow`/`sendFlow`（ADR-048，P18-N）；`sendLocked`/`receiveOne`/`handleInbound` 的对偶状态机刻意保留（ADR-039）；终止入口已收敛为 `terminateLocked`（ADR-047 #4，P18-J），长函数与其余结构项留 1.0 后 | 部分修 |
 | R-P2-03 | 每次一元调用多一个 `watchContext` goroutine | 外部 P1 | 1.0 后可换 `context.AfterFunc`，先基准 | 1.0 后 |
 | R-P2-04 | `runPool` 每条消息读 `Dropped()`（订阅锁争用） | 外部 P2 | 先 profile 证明，未证明前不改 | 1.0 后 |
 | R-P2-05 | 单连接吞吐瓶颈更可能是 nats.go 读协程，而非 `runPool` | 外部 P3 | 文档补「一个 Transport = 一条连接 + 一个读协程」+ 慢消费者共享池队列的爆炸半径；饱和基准见 `transport_bench_test.go` | 已修 |
@@ -244,7 +244,7 @@
 | H-2 | 两条刻意偏差不写成断言：本地终止不回滚 `recv` 计数；`timeout`/`abortWith`/`keepaliveIdleExpired` 发的 `end` 不先 flush headers |
 | H-3 | 第三方复杂度评审 8 条建议逐条裁决，按「是否能让 1.0 的承诺失效」切分：#3（信封校验单一实现）与 #4（`terminateLocked`）提到 1.0 前；#1/#5/#6 纯去重、#2 需 supersede ADR-039、#8 并入 `C8#6`，全部排到 1.0 后并带硬触发；#7 否决（`docs/optimization-plan.md`、ADR-047） |
 
-状态：不变量测试已做（2026-12-08）；#3 已做（P18-I）、#4 已做（P18-J），其余重构排到 1.0 后，触发条件与验收见 `optimization-plan.md` §3.1/§3.2。不变量只证明实现自洽，不覆盖跨机器时序、`sync.Once` 内部状态与泄漏（后者由 `goleak`/`testgate` 负责）。
+状态：不变量测试已做（2026-12-08）；#3 已做（P18-I）、#4 已做（P18-J）、#2 已做（P18-N，ADR-048，实验期提前执行），其余重构排到 1.0 后，触发条件与验收见 `optimization-plan.md` §3.1/§3.2。不变量只证明实现自洽，不覆盖跨机器时序、`sync.Once` 内部状态与泄漏（后者由 `goleak`/`testgate` 负责）。
 
 提交：`test: pin stream state invariants`
 
@@ -285,11 +285,24 @@
 
 提交：`fix: reject credits beyond the sent message count`
 
+### P18-N `recvFlow`/`sendFlow` 方向记账（P2/已做）
+
+| 项 | 内容 |
+|---|---|
+| N-1 | `flow.go` 新增 `recvFlow`（嵌入 `seqGate`+`recvWindow`，持 `pending`/`bytes`/`budget`/快照）与 `sendFlow`（嵌入 `sendWindow`，持 `seq`/`stall`/`waited`）；`admitLocked`/`popLocked`/`clearLocked`/`dropLocked`/`seedLocked`/`stampConsumedLocked`/`finalizeLocked`/`countLocked` 与 `nextSeqLocked`/`commitLocked`/`setLimitLocked`/`waitCreditLocked` 各一份实现 |
+| N-2 | 两端迁移后 `clientStream` 59 → 49 字段、`serverStream` 45 → 38（客户端 12 个旧字段并成 2 个、服务端 9 个并成 2 个）；窗口与 credit 访问（`s.recv.limit`、`s.send.canSend()`、`s.recv.stampOutstandingCredit` 等约 40 处）写法不变，只有搬家的字段改名 |
+| N-3 | 不变量断言逐字未改：只跟了 8 行字段路径（`invariants_test.go` 6 行、`server_boundary_test.go` 2 行）；`flow_test.go`/`credit_test.go` 断言 0 改动 |
+| N-4 | 5 条变异重写并逐条手杀：`client-seq-commit-after-publish`、`server-seq-commit-after-publish`、`credit-rollback`（锚点未变）、`ping-consumed-zero`（锚进 `stampConsumedLocked`）、`state-queue-not-dequeued`（锚进 `popLocked`，改述为「任一侧出队不记账」）；`stream-ended-callback-may-close`、`opening-slot-early-release` 未受影响 |
+
+状态：已做（2026-12-09）。属实验期提前执行：ADR-048 与类型同批入库（类型无调用点，等同于「ADR 先于任何迁移」）；默认与夜间两份 trustlab 证据推迟到下一次冻结提交统一重跑。无 API、wire 格式、错误码或日志文案变化；`terminating`/`rxEOF`/`singleRequest`/`armed` 等状态位未动。
+
+提交：`refactor: land recvFlow/sendFlow with their bookkeeping methods`、`refactor: move the client stream onto recvFlow and sendFlow`、`refactor: move the server stream onto recvFlow and sendFlow`
+
 ### P18-G 1.0 后（登记，不阻塞）
 
 `C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
 
-ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#3）提到 1.0 前（见 `optimization-plan.md` §3.1），两项均已落地（P18-I、P18-J）；本节其余项仍为 1.0 后。
+ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#3）提到 1.0 前（见 `optimization-plan.md` §3.1），两项均已落地（P18-I、P18-J）；`#2` 方向记账也已落地（P18-N，ADR-048，实验期提前执行）；本节其余项仍为 1.0 后。
 
 每项在 `decisions.md` 记一条「为什么现在不做 + 触发条件」，避免被误读为遗漏。
 

@@ -235,6 +235,17 @@ func newRecvFlow(window, maxBytes int, startSeq int64) recvFlow {
 	}
 }
 
+// seedLocked queues the message that rode on the open frame. The message is
+// sequence 1 (so newRecvFlow was built with startSeq 2) and occupies one slot of
+// the receive window, exactly as it does on the sender side. It is not measured
+// against the stream budget: the open frame predates the stream and was already
+// bounded by the NATS max payload.
+func (f *recvFlow) seedLocked(payload []byte, compressed bool) {
+	f.received++
+	f.pending = append(f.pending, streamMessage{raw: payload, compressed: compressed})
+	f.bytes += len(payload)
+}
+
 // admitLocked accounts for one message taken off the wire, in the protocol's
 // order: a sequence gap is reported before a window violation, and nothing is
 // queued or counted when either check fails. The caller must hold mu.

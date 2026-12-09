@@ -67,7 +67,9 @@
 |---|---|
 | 用例 | `invariants_test.go`：`TestClientInvariantsAcrossTerminationPaths`（6 条终止路径）、`TestClientInvariantsUnderConcurrentTermination`（24 轮四路竞争）、`TestServerInvariantsAcrossTerminationPaths`（4 条终止路径）、`TestServerInvariantsWhenDrainingRequests`（逐次 `Receive` 采样） |
 | 门禁 | `trustlab/specs/connectnats-go.json` 的 `state-invariants`，claim `C25` |
-| 变异 | `state-queue-not-dequeued`（删 `serverStream.receiveOne` 的 `recv.dequeue()`）、`state-peer-cancel-not-aborted`（删 `peerCanceled` 的 `aborted = true`） |
-| 决策 | `decisions.md` ADR-047 |
+| 变异 | `state-queue-not-dequeued`（删 `recvFlow.popLocked` 的 `f.dequeue()`，两端共用一条）、`state-peer-cancel-not-aborted`（删 `peerCanceled` 的 `aborted = true`） |
+| 决策 | `decisions.md` ADR-047、ADR-048 |
 
 2026-12-08：ADR-047 `#4` 已落地（`client_stream.go` 的 `terminateLocked` 统一 `Close`/`abort`/ctx 三条本地入口）。本表的等式与断言一条未改，四条用例全绿；`handleEnd` 的 peer 路径仍保留 pending 供 `Receive` 排空，因此「`terminal ∧ ¬peerEnded ⇒ pending 空`」的适用范围不变。
+
+2026-12-09：ADR-048 把队列、字节预算与窗口记账收进 `recvFlow`（`sendFlow` 收序号与 credit 等待）。本表的等式文字不变，只是维护点从两处变成一处：`pending`/`pendingBytes` 现在是 `recv.pending`/`recv.bytes`，`received`/`dequeued` 的提升访问不变。断言仍逐字未改，只跟了 8 行字段路径；`clearLocked` 的签名里没有回滚窗口的入口，D-1 从「约定」变成「类型不提供」。
