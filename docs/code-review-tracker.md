@@ -353,6 +353,22 @@
 
 状态：已做（2026-12-09）。只改文档，无代码、测试、API 或 wire 变化；`trustlab` 规格未变（31 gate / 44 mutation / 29 claim），两份证据仍按 ADR-048 第 5 条推迟到冻结提交。CHANGELOG 不改名：预览期不宣称已发布（ADR-043）。
 
+### P18-T 门禁的空转漏洞（P0/证据链，1.0 前）
+
+背景：`go test -run '^TestX$'` 在测试被改名或删除后仍以退出码 0 结束，只在输出里写 `[no tests to run]`。默认规格 31 个门禁里有 26 个是这种按名选测的形态，而 `Expect` 只能断言退出码与「包含某串」，于是一个被删掉的测试会让门禁变绿、主张仍被判为通过——证据链里最不该有的失败模式：什么都没跑，却报告跑了。
+
+| 项 | 内容 |
+|---|---|
+| T-1 | 实测确认：`go test -count=1 -run '^TestThisNameDoesNotExist$' .` 退出码 0、输出 `ok ... [no tests to run]`；旧 `Expect` 对这种输出无感 |
+| T-2 | `Expect` 新增 `output_excludes`（合并输出里不得出现的子串）。`Evaluate` 命中即失败，失败项写明被禁止的串 |
+| T-3 | `check` 强制规则：命令同时含 `go test` 与 `-run` 的门禁，必须在 `output_excludes` 里同时禁止 `no tests to run` 与 `no test files`；漏写就是规格错误，不是运行时惊喜。默认规格 26 条、夜间规格 3 条已全部补齐；变异测试不需要（未被杀死即逃逸，本身就是失败） |
+| T-4 | 端到端双向验证：把门禁指向不存在的测试名 → `run` 的 `verdict: fail`（日志 `ok ... [no tests to run]`）；换成真实测试名 → `verdict: pass`。证明拦截发生在运行时判定，而不只是 `check` 的静态规则 |
+| T-5 | 顺手修两处自身卫生：`internal/evidence` 的 `switch` 触发 staticcheck `QF1002`（`trustlab` 自身 lint 从 1 issue 到 0 issue）；`bench` 门禁补 `output_contains: "ns/op"`，基准被过滤空时不再静默通过 |
+| T-6 | 发现并修掉夜间规格漂移：`state-queue-not-dequeued` 仍锚在 `server_stream.go` 的旧内联代码（P18-N 把它搬进 `flow.go` 的 `recvFlow.popLocked` 后只改了默认规格），`check` 报 `mutation target occurs 0 times`。如果冻结当天才第一次跑夜间 `run`，就会停在这里。对齐默认规格后夜间 `check` 为 8/8/8 |
+| T-7 | 台账 §4.1 的变异表同步：`credit-rollback` 只锚 `client_stream.go`，`ping-always-consumed` 已改名 `ping-consumed-zero` 并锚 `flow.go`，`state-queue-not-dequeued` 锚 `flow.go` |
+
+状态：已做（2026-12-09）。只改 `trustlab`（`internal/spec`、`internal/gates`、`internal/evidence`、两份规格）与本仓库文档，`connectnats-go` 的 `.go` 一行未动。计数不变：默认 31 gate / 44 mutation / 29 claim，夜间 8/8/8。规格内容变了，规格锚点随之改变，两份证据仍按 ADR-048 第 5 条在冻结提交上重跑。
+
 ### P18-G 1.0 后（登记，不阻塞）
 
 `C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
@@ -375,8 +391,8 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | A | `client-seq-commit-after-publish` | `client_stream.go` | `TestClientSendSeqNotConsumedOnPublishFailure` | → 23 |
 | B | `opening-slot-early-release` | `client_stream.go` | `TestOpeningCancelReleasesSlot` | → 24 |
 | B | `subject-cache-serialized` | `transport.go` | `TestSubjectCacheConcurrentBound` | → 25 |
-| D | `credit-rollback` | `client_stream.go`/`server_stream.go` | `TestCreditRollbackKeepsOutstanding` | → 26 |
-| D | `ping-always-consumed` | `client_stream.go`/`server_stream.go` | `TestPingCarriesConsumedWhenWindowLimited` | → 27 |
+| D | `credit-rollback` | `client_stream.go` | `TestCreditRollbackKeepsOutstanding` | → 26 |
+| D | `ping-consumed-zero` | `flow.go` | `TestPingCarriesConsumedWhenWindowLimited` | → 27 |
 | E | `window-upper-bound` | `wire.go` | `TestValidateOpenFailures`/`TestValidateReadyRejectsWindowAboveLimit` | → 28 |
 | F2 | `ping-deferred-marks-sent` | `client_stream.go` | `TestKeepalivePingSkipsBlockedSender` | → 29 |
 | F2 | `credit-progress-repeated` | `server_stream.go` | `TestStreamIdleTimeoutIgnoresRepeatedCredit` | → 30 |
@@ -386,7 +402,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | G2 | `end-trailer-key-unchecked` | `status.go` | `TestEndStreamDropsInvalidTrailerKeys` | → 34 |
 | G2 | `register-failure-skip-cancel` | `server_dispatch.go` | `TestRegisterFailureCancelsTheStreamContext` | → 35 |
 | G2 | `protocol-error-log-untruncated` | `log.go` | `TestProtocolErrorLogIsBounded` | → 36 |
-| H | `state-queue-not-dequeued` | `server_stream.go` | `TestServerInvariantsWhenDrainingRequests` | → 37 |
+| H | `state-queue-not-dequeued` | `flow.go` | `TestServerInvariantsWhenDrainingRequests` | → 37 |
 | H | `state-peer-cancel-not-aborted` | `server_stream.go` | `TestServerInvariantsAcrossTerminationPaths` | → 38 |
 | K | `credit-beyond-sent` | `flow.go` | `TestSendWindowRejectsCreditBeyondSent` | → 39 |
 | P | `decompress-limit-ignored` | `message.go` | `TestDecompressMessageBounds`/`TestServerRejectsCompressedRequestOverReadLimit` | → 40 |
