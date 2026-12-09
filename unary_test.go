@@ -34,7 +34,22 @@ import (
 func TestUnaryRoundTrip(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()
-	server.Register(echoMethod(testPingProcedure, "pong:"))
+	server.Register(connect.Method{
+		Spec: testSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			// A single-message response has no separate header frame, so
+			// SendHeaders is a documented no-op: it must not fail and must not
+			// publish anything before the response message.
+			if err := stream.SendHeaders(); err != nil {
+				return err
+			}
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			return stream.Send(&wrapperspb.StringValue{Value: "pong:" + req.Value})
+		},
+	})
 	transport := startService(t, server)
 	client := connect.NewClient(transport)
 

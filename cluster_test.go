@@ -20,6 +20,7 @@ import (
 	"io"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"github.com/chenjpu/connectnats/internal/natstest"
@@ -27,11 +28,17 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-// mountInstance mounts one service instance on its own NATS connection, using
-// the default queue group, and returns the counter the handler increments.
-// Each instance owns a separate connect.Server because the handler closure
-// captures the instance identity.
-func mountInstance(t *testing.T, serverURL string, newMethod func(hits *atomic.Int64) connect.Method) *atomic.Int64 {
+// mountInstance mounts one service instance on its own NATS connection and
+// returns the counter the handler increments. Each instance owns a separate
+// connect.Server because the handler closure captures the instance identity.
+// Options are applied to the mount; the default queue group is used when none
+// is given.
+func mountInstance(
+	t *testing.T,
+	serverURL string,
+	newMethod func(hits *atomic.Int64) connect.Method,
+	options ...Option,
+) *atomic.Int64 {
 	t.Helper()
 	hits := new(atomic.Int64)
 	conn, err := nats.Connect(serverURL)
@@ -40,7 +47,7 @@ func mountInstance(t *testing.T, serverURL string, newMethod func(hits *atomic.I
 	}
 	server := connect.NewServer()
 	server.Register(newMethod(hits))
-	service, err := Mount(conn, server)
+	service, err := Mount(conn, server, options...)
 	if err != nil {
 		conn.Close()
 		t.Fatalf("Mount: %v", err)
@@ -205,4 +212,59 @@ func TestQueueGroupPinsBidiToAcceptedInstance(t *testing.T) {
 			t.Errorf("instance %d started %d handlers for one call", i, hits.Load())
 		}
 	}
+}
+
+// TestDistinctQueueGroupsEachReceiveTheCall pins the other half of the
+// documented queue-group contract: instances in different groups share
+// nothing, so one unary request runs on each of them. The group identity only
+// means something on the subscription, so this also proves WithQueueGroup
+// reaches the wire instead of stopping at ServerInfo.
+func TestDistinctQueueGroupsEachReceiveTheCall(t *testing.T) {
+	t.Parallel()
+	_, srv := natstest.RunServer(t)
+	echo := func(hits *atomic.Int64) connect.Method {
+		return connect.Method{
+			Spec: testSpec(),
+			Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+				hits.Add(1)
+				var req wrapperspb.StringValue
+				if err := stream.Receive(&req); err != nil {
+					return err
+				}
+				return stream.Send(&wrapperspb.StringValue{Value: "pong:" + req.Value})
+			},
+		}
+	}
+	instances := []*atomic.Int64{
+		mountInstance(t, srv.ClientURL(), echo, WithQueueGroup("group-a")),
+		mountInstance(t, srv.ClientURL(), echo, WithQueueGroup("group-b")),
+	}
+
+	clientConn, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatalf("connect client: %v", err)
+	}
+	t.Cleanup(clientConn.Close)
+	transport, err := NewTransport(clientConn)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+
+	var res wrapperspb.StringValue
+	err = connect.NewClient(transport).CallUnary(
+		context.Background(),
+		testSpec(),
+		&wrapperspb.StringValue{Value: "hi"},
+		&res,
+	)
+	if err != nil {
+		t.Fatalf("CallUnary: %v", err)
+	}
+	if res.Value != "pong:hi" {
+		t.Errorf("response = %q, want %q", res.Value, "pong:hi")
+	}
+	eventually(t, 5*time.Second, "both group members to run the call", func() bool {
+		return instances[0].Load() == 1 && instances[1].Load() == 1
+	})
 }

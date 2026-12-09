@@ -83,6 +83,45 @@ func TestServerInfoFields(t *testing.T) {
 	}
 }
 
+// TestWithQueueGroupNamesTheMountedGroup pins WithQueueGroup's documented
+// effect: the value becomes the base of ServerInfo.QueueGroup, and the service
+// token is appended so two services in one group never share a subscription.
+func TestWithQueueGroupNamesTheMountedGroup(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	captured := make(chan ServerInfo, 1)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: testSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			info, ok := ServerInfoForContext(ctx)
+			if !ok {
+				return connect.NewError(connect.CodeInternal, "ServerInfoForContext: not found")
+			}
+			captured <- *info
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			return stream.Send(&wrapperspb.StringValue{Value: "ok"})
+		},
+	})
+	service, err := Mount(conn, server, WithQueueGroup("lab"))
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hi", nil)
+	call.expectSuccess()
+
+	info := <-captured
+	if want := "lab-" + testService; info.QueueGroup != want {
+		t.Errorf("QueueGroup = %q, want %q", info.QueueGroup, want)
+	}
+}
+
 // TestClientInfoFieldsAfterCall checks the documented connecthttp pattern: with
 // a CallInfo attached to the context, ClientInfo remains readable after the
 // call returns, and the client-side lookup does not answer from it on the

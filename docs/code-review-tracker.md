@@ -326,6 +326,20 @@
 
 提交：`test: pin the sequence-gap and Unavailable contracts`
 
+### P18-R 队列组语义的证据（P2/可维护性，1.0）
+
+| 项 | 内容 |
+|---|---|
+| R-1 | `WithQueueGroup` 此前 0% 覆盖：唯一的调用点在 `example_test.go` 的无输出 Example（不执行）与 soak（默认不跑）。新增 `TestWithQueueGroupNamesTheMountedGroup`，断言 `ServerInfo.QueueGroup == "lab-<service>"`，钉住选项到 `CallInfo` 的传递与服务 token 后缀 |
+| R-2 | 文档承诺「不同组的实例各收到一份 request/open」没有用例：新增 `TestDistinctQueueGroupsEachReceiveTheCall`，两个不同组的实例各执行一次同一元调用，调用方仍只拿到一个响应 |
+| R-3 | `mountInstance` 改为可变参数 `options ...Option`，既有用例不传选项、行为不变 |
+| R-4 | 顺手把 `serverUnaryCall.SendHeaders` 的 no-op 契约钉进 `TestUnaryRoundTrip`：handler 先 `SendHeaders` 再 `Receive`/`Send`，若它开始发布独立 headers 帧，往返用例会失败 |
+| R-5 | `trustlab` 新增 gate `queue-group` + claim `C29` + 变异 `queue-group-ignored`（`queueGroupFor` 返回空组名）；手杀后同组分摊用例报「handled 2000 calls, want 1000」，选项用例报 `QueueGroup = ""`；`min_valid_mutants` 43 → 44，计数 31 gate / 44 mutation / 29 claim |
+
+状态：已做（2026-12-09）。队列组是 README 明确写出的负载均衡机制，但此前没有 claim：`TestQueueGroupBalancesUnaryCalls` 与 `TestQueueGroupPinsBidiToAcceptedInstance` 都不在任何 gate 里，公开选项 `WithQueueGroup` 本身也从未被真正执行。无 API、wire 格式或错误码变化；只新增测试与一处测试助手签名变更。同轮复测测试文件整理（`E8`）：71 个测试文件、最大 944 行，已按主题切分，再拆只是搬运行数，因此仍留 1.0 后。
+
+提交：`test: pin the queue-group contract and the unary SendHeaders no-op`
+
 ### P18-G 1.0 后（登记，不阻塞）
 
 `C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
@@ -366,6 +380,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | P | `decompress-limit-off-by-one` | `message.go` | `TestDecompressMessageBounds` | → 41 |
 | Q | `seq-gap-accepted` | `flow.go` | `TestClientRejectsSequenceFaults`/`TestServerRejectsSequenceGap` | → 42 |
 | Q | `silence-is-internal` | `client_stream.go` | `TestServerExitsBeforeReady`/`TestCommittedButServerCrash` | → 43 |
+| R | `queue-group-ignored` | `subject.go` | `TestWithQueueGroupNamesTheMountedGroup`/`TestQueueGroupBalancesUnaryCalls` | → 44 |
 
 - token 随机性无法用文本变异表达，改用 **gate + claim**：`TestTokenShape`/`TestTokenNoCollision`/`TestTokensNotPredictableFromSamples`/`TestMicroIDIsNotARoutingToken` 进默认规格，gate `token-random` 锚定 `token.go`，claim 记入 `C18`。
 - `Mount` 的竞态是顺序性质（`opts` 在首个可投递订阅前定稿、pool 先于方法订阅、`subs`/`poolSub` 在 `mu` 下），单条文本变异无法表达；改用 gate `mount-race`（`TestMountConcurrentOpenRace` 在 `-race` 下运行）+ claim `C17` 锚定，理由与 token 随机性相同。
@@ -378,6 +393,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 - K 批次把 credit 上界并入 gate `credit-no-loss` 与 claim `C19`（不新增 claim），新增一条变异 `credit-beyond-sent`，`min_valid_mutants` 38 → 39；`C22` 只更正「逐次抬高仍算进展」的残留描述。
 - P 批次新增 gate `decompress-bound` + claim `C26`，两条变异锚定 `decompressMessage` 的解压后复核与边界比较；`min_valid_mutants` 39 → 41，计数 28 gate / 41 mutation / 26 claim。
 - Q 批次新增 gate `sequence-gap` + claim `C27`，一条变异锚定 `seqGate.check` 的缺口比较；另新增 gate `unavailable-on-loss` + claim `C28`，一条变异锚定客户端沉默超时的错误码；`min_valid_mutants` 41 → 43，计数 30 gate / 43 mutation / 28 claim。
+- R 批次新增 gate `queue-group` + claim `C29`，一条变异锚定 `queueGroupFor` 的组名拼接；`min_valid_mutants` 43 → 44，计数 31 gate / 44 mutation / 29 claim。
 - 夜间规格保持 8 个变异（H 起，此前 6）；若要加 `mount-pool-first`，需先确认夜间预算。
 
 ### 4.2 证据
