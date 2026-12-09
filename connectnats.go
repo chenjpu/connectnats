@@ -77,8 +77,8 @@ type options struct {
 	readBuffer        int
 	keepaliveInterval time.Duration
 	keepaliveTimeout  time.Duration
-	// maxCallDuration caps the deadline a mounted service gives a framed call.
-	// Zero leaves the client's own deadline (or none) in place.
+	// maxCallDuration caps the deadline a mounted service gives a call, framed
+	// or unary. Zero leaves the client's own deadline (or none) in place.
 	maxCallDuration time.Duration
 	// streamIdleTimeout ends a framed server call that accepts neither data
 	// nor credit for this long. Zero disables the bound.
@@ -466,7 +466,7 @@ func WithKeepalive(interval, timeout time.Duration) Option {
 	})
 }
 
-// WithMaxCallDuration caps how long a mounted service keeps a framed call alive.
+// WithMaxCallDuration caps how long a mounted service keeps a call alive.
 // The handler context expires at min(the deadline the client asked for, d), and
 // the server reports CodeDeadlineExceeded through the usual end frame. Both
 // framed and single-message calls honour the cap, so a unary client that omits

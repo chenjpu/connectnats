@@ -140,15 +140,19 @@ func (h *terminationHarness) metrics() Metrics {
 				h.clientReady.Add(1)
 			}
 		},
+		// The code is stored before the counter is bumped: the counter is the
+		// release marker the assertions wait on, so a reader that sees it must
+		// also see the code. Bumping first leaves a window where the test reads
+		// the zero value and reports code_0 for a call that ended with an error.
 		StreamEnded: func(info StreamMetrics, err *connect.Error) {
 			code := int32(connect.CodeOf(err))
 			if info.Server {
-				h.serverEnded.Add(1)
 				h.serverCode.Store(code)
+				h.serverEnded.Add(1)
 				return
 			}
-			h.clientEnded.Add(1)
 			h.clientCode.Store(code)
+			h.clientEnded.Add(1)
 		},
 	}
 }

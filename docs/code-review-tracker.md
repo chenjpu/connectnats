@@ -386,7 +386,32 @@
 
 状态：已做（2026-12-09）。只改 `trustlab`（`internal/spec`、两份规格、`scripts/cluster-gate.sh`、`scripts/netem-inner.sh`、`scripts/fuzz-gate.sh`）与本仓库文档，`connectnats-go` 的 `.go` 一行未动。计数不变：默认 31/44/29，夜间 8/8/8。脚本是 `support_files`，内容计入规格锚点，两份证据仍按 ADR-048 第 5 条在冻结提交上重跑。
 
-### P18-G 1.0 后（登记，不阻塞）
+### P18-V 终止矩阵的测试侧竞态（P1/证据链，1.0 前）
+
+背景：冻结提交上的夜间 `repeat` 门禁失败一次：`termination_matrix_test.go:496: client StreamEnded code = code_0, want deadline_exceeded`（`bidi/deadline`）。调用方拿到的是 `DeadlineExceeded`，`StreamEnded` 回调却读到 0。排查中先误判为「门禁跑了另一份源码」，最后定位到测试自己的原子写顺序，两处误判一并记在这里。
+
+| 项 | 内容 |
+|---|---|
+| V-1 | **行号不是证据**：`exercise` 定义在 364 行，365 行就是 `h.t.Helper()`；框架把 helper 内部的 `Fatalf` 归到**调用者**那一行，而 496 行正是 `h.exercise(cause)`。抽查过的三个历史提交里该断言都在 385 行，Windows 与 WSL 的文件哈希也一致。所以日志确实来自被锚定的树，「编译了另一份源码」的判断撤回 |
+| V-2 | **`code_0` 是唯一线索**：connect v2 的 `CodeOf` 只返回 `(*Error).Code()` 或 `Unknown(2)`，注释明确「passing nil also returns CodeUnknown」，**永不返回 0**；而 `Code(0).String()` 正好打印 `code_0`。因此 0 只能是「计数器已 +1、附带值还没写入」时读到的零值 |
+| V-3 | 旧顺序是 `clientEnded.Add(1)` → `clientCode.Store(code)`（服务端同理）。同一批测试里的 `termination_priority_test.go` 写的是正确顺序（先 `Store` 后 `Add`）。已改为先存 code、再把计数器当 release 标记 +1，并在回调上注明原因 |
+| V-4 | 复现与反证：失败只出现在完整 `repeat` 门禁（同进程含 `TestShutdown*`）里；`bidi/deadline` 单跑 `-race -count=100 -cpu=1,2` × 5 轮（500 次）全绿，整矩阵此前 3×20 次也全绿——窄窗口 + 负载相关，符合「测试读零值」而非「库丢终止原因」。修复后 24 格 × 20 轮 `-race -cpu=1,2 -shuffle=on`（126 s）通过 |
+| V-5 | 连带撤回一项计划：曾打算给 `trustlab` 加 runner 侧 sourcehash 校验来防「跑到别的源码」。该收益随 V-1 消失，本次不做；若以后要防同类问题，另立批次，不在冻结前动测量工具 |
+
+状态：已修（2026-12-09）。只改 `termination_matrix_test.go` 的回调写入顺序与注释，库代码一行未动。
+
+### P18-W 不可信调用方的上界口径（P1/文档，1.0 前）
+
+背景：评估「不被 `Close` 的异常流会不会等到 `Transport.Close`」时，顺带确认了一类真实的资源占用型拒绝服务：服务端 `WithMaxConcurrentCalls`（默认 1024）是唯一硬上界，而 `WithMaxCallDuration` / `WithStreamIdleTimeout` 默认关闭。攻击者只要能在 RPC subject 上发布，开满 1024 个流式调用、每 30 s 发一个 `ping` 保活，就能让所有正常调用收到 `ResourceExhausted`；成本近乎为零，且 keepalive 只看「有没有帧」不看「有没有进展」，90 s 超时对它无效。
+
+| 项 | 内容 |
+|---|---|
+| W-1 | 事实错误：`connectnats.go` 的 `maxCallDuration` 字段注释与 `WithMaxCallDuration` 首句都写「framed call」，但 `unary_server.go` 对一元同样套用（ADR-040 第 3 条，`effectiveCallTimeout` 两条路径共用）。已改为「call, framed or unary」/「a call」 |
+| W-2 | 文档原有内容已经讲清机制（`README` 硬限制表、`production-deployment.md` §1/§7、`SECURITY.md`），但口径都是「需要时开」。已在 `production-deployment.md` §1 与 §7、`README.md` 补一句硬口径：**调用方不可信时两项都不是可选项**，并写明默认配置的后果是 1024 个名额占满后全体 `ResourceExhausted` |
+| W-3 | 如实记录：这不是新漏洞，也不改默认值——默认关闭是因为库无法知道合法调用有多长，开小了会误杀长流。本次只把「什么时候算必须」写死，并保留两个已知盲区（`WithStreamIdleTimeout` 不覆盖一元；`WithWindow(0)` 时看不到 credit） |
+
+状态：已修（2026-12-09）。两处注释 + 三处文档措辞，无行为变化。
+
 
 `C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
 
