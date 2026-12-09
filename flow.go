@@ -276,6 +276,14 @@ func (f *recvFlow) clearLocked() {
 	f.bytes = 0
 }
 
+// dropLocked snapshots the queue and discards it. This is the local-termination
+// step: StreamEnded still reports what was never consumed, and the window
+// counters stay where they are (state-invariants.md D-1).
+func (f *recvFlow) dropLocked() {
+	f.finalizeLocked()
+	f.clearLocked()
+}
+
 // stampConsumedLocked restates the cumulative consumed count on frame when the
 // peer advertised a limited window. A ping carries it so a lost credit frame is
 // recovered without another round trip; an unlimited window never needs credit

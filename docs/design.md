@@ -344,31 +344,33 @@ type clientStream struct {
     requestCoding  string
     responseCoding string
 
-    frames   chan *nats.Msg // 由 demux 投递，容量 = window + controlSlack
-    overflow chan struct{}  // 队列满时由 demux 关闭；reader 转 DataLoss
+    queue *frameQueue // 由 demux 投递，容量 = window + controlSlack
 
     ctx    context.Context
     cancel context.CancelFunc
 
-    mu          sync.Mutex
-    cond        *sync.Cond
+    mu   sync.Mutex
+    cond *sync.Cond
+
+    // 请求方向 / 响应方向的状态位
     opened      bool
     ready       bool
     sendClosed  bool
+    closed      bool
     terminal    bool   // 终止态，粘性
     terminalErr error  // nil 表示正常结束（Receive 返回 io.EOF）
     peerEnded   bool   // 收到过 end，之后不得再发 cancel
-    outbox      []outboundFrame // ready 之前只能发 open，其余帧在此排队
 
-    pending         []streamMessage // reader 已收取、尚未交给 Receive 的消息
+    outbox          []outboundFrame // ready 之前只能发 open，其余帧在此排队
     cardinalityDone bool            // 客户端流已做过响应基数校验
 
-    send    sendWindow
-    sendSeq int64
-    recv    recvWindow
-    seq     seqGate
+    // 两条方向的记账：消息队列、字节预算、序号门、credit 状态
+    recv recvFlow // 响应方向：seqGate + recvWindow + pending/bytes/budget
+    send sendFlow // 请求方向：sendWindow + seq/stall/waited
 }
 ```
+
+> `recvFlow` / `sendFlow` 是 ADR-048 引入的单方向记账类型。它们嵌入 `seqGate`/`recvWindow`/`sendWindow`（所以 `s.recv.limit`、`s.send.canSend()` 这类访问写法不变），并把 `admit`/`pop`/`clear`/`stampConsumed`/`commit`/`waitCredit` 收成各一份实现。两者**不自带锁**、不接收回调：所有方法以 `Locked` 结尾，由流的 `mu` 保护。`opened`/`ready`/`terminal` 这些状态位仍留在流上，因为客户端与服务端的终止入口不同（ADR-039 第 2 条未被取代）。
 
 > `Transport.NewClientStream` 的签名只有 `(ctx, spec)`，`CallInfo` 不在参数里：MUST 用 `connect.CallInfoForClientContext(ctx)` 取出（与 `connectinprocess/stream.go:196` 相同），然后把 `Spec`、`Protocol`、`Codec`、`RequestEncoding`、`ResponseEncoding`、`TransportInfo` 填进去（`TransportInfo` 是 `*ClientInfo`，见 §11）。ctx 里没有 `CallInfo` 时（用户直接使用 `Transport`）各字段留空，不得 panic。
 

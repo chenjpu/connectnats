@@ -61,10 +61,10 @@ type clientStream struct {
 	info      *connect.CallInfo // from connect.CallInfoForClientContext, may be nil
 
 	// Timing reported through [StreamMetrics]. startedAt is immutable after
-	// construction; openLatency and sendWait are guarded by mu.
+	// construction; openLatency is guarded by mu, and the accumulated send wait
+	// lives on the send direction.
 	startedAt   time.Time
 	openLatency time.Duration
-	sendWait    time.Duration
 
 	streamID  string
 	subject   string
@@ -113,26 +113,18 @@ type clientStream struct {
 
 	outbox []outboundFrame
 
-	pending         []streamMessage
-	pendingBytes    int
-	budget          streamBudget
 	cardinalityDone bool
-	// finalPendingMessages and finalPendingBytes snapshot the queue before a
-	// termination path drops it, so StreamEnded can report what was never
-	// consumed. pendingCaptured guards the one-shot copy.
-	finalPendingMessages int
-	finalPendingBytes    int
-	pendingCaptured      bool
 	// singleErr is the sticky outcome of a client-streaming Receive once it
 	// failed. connecthttp's streaming client returns the same error from every
 	// Receive after the stream failed; a unary stream instead reports io.EOF.
 	singleErr error
 
-	send    sendWindow
-	sendSeq int64
-	stall   sendStall
-	recv    recvWindow
-	seq     seqGate
+	// recv and send are the two directions' bookkeeping: the message queues,
+	// the byte budgets, the sequence gates and the credit state. The state
+	// flags above stay on the stream, because the two sides reach terminal state
+	// through different entry points.
+	recv recvFlow
+	send sendFlow
 
 	settled         chan struct{}
 	settledOnce     sync.Once
@@ -199,9 +191,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		requestCoding:  t.opts.sendCompression,
 		responseCoding: encodingIdentity,
 		queue:          newFrameQueue(capacity),
-		recv:           recvWindow{limit: t.opts.window},
-		budget:         streamBudget{limit: t.opts.streamMaxBytes},
-		seq:            newSeqGate(1),
+		recv:           newRecvFlow(t.opts.window, t.opts.streamMaxBytes, 1),
 		settled:        make(chan struct{}),
 		finished:       make(chan struct{}),
 	}
@@ -322,11 +312,11 @@ func (s *clientStream) sendLocked(payload []byte, stats connect.MessageStats) er
 	creditReported := false
 	for {
 		if err := s.writeBlockerLocked(); err != nil {
-			s.stall.resetLocked()
+			s.send.stall.resetLocked()
 			return err
 		}
 		if s.ready && s.send.canSend() {
-			s.stall.resetLocked()
+			s.send.stall.resetLocked()
 			break
 		}
 		if !s.ready {
@@ -344,16 +334,12 @@ func (s *clientStream) sendLocked(payload []byte, stats connect.MessageStats) er
 			s.mu.Lock()
 			continue
 		}
-		waitStart := time.Now()
-		err := awaitCredit(&s.mu, s.cond, &s.stall, s.opts.sendStallTimeout, "server")
-		s.sendWait += time.Since(waitStart)
-		if err != nil {
-			s.stall.resetLocked()
+		if err := s.send.waitCreditLocked(&s.mu, s.cond, s.opts.sendStallTimeout, "server"); err != nil {
 			return err
 		}
 	}
 	frame := newFrame(frameMsg)
-	next := s.sendSeq + 1
+	next := s.send.nextSeqLocked()
 	setHeaderInt(frame.header, headerSeq, next)
 	if stats.CompressedSize > 0 {
 		setHeaderBool(frame.header, headerCompressed, true)
@@ -362,10 +348,9 @@ func (s *clientStream) sendLocked(payload []byte, stats connect.MessageStats) er
 		return err
 	}
 	// Commit the sequence only after the frame reached the wire. A failed
-	// publish must leave sendSeq untouched so the retry carries the number the
-	// peer still expects instead of opening an unrecoverable gap.
-	s.sendSeq = next
-	s.send.recordSent()
+	// publish must leave the sequence untouched so the retry carries the number
+	// the peer still expects instead of opening an unrecoverable gap.
+	s.send.commitLocked(next)
 	s.recordSendLocked(stats)
 	return nil
 }
@@ -431,9 +416,7 @@ func (s *clientStream) terminateLocked(err error) bool {
 	}
 	s.terminal = true
 	s.terminalErr = err
-	s.snapshotPendingLocked()
-	s.pending = nil
-	s.pendingBytes = 0
+	s.recv.dropLocked()
 	return true
 }
 
@@ -535,13 +518,8 @@ func (s *clientStream) rememberSingleErr(err error) error {
 func (s *clientStream) receiveOne(msg any) error {
 	s.mu.Lock()
 	for {
-		if len(s.pending) > 0 {
-			message := s.pending[0]
-			s.pending[0] = streamMessage{}
-			s.pending = s.pending[1:]
-			s.pendingBytes -= len(message.raw)
-			s.recv.dequeue()
-			credit, due := s.recv.creditDue()
+		if len(s.recv.pending) > 0 {
+			message, credit, due := s.recv.popLocked()
 			s.mu.Unlock()
 			if due {
 				s.sendCredit(credit)
@@ -644,8 +622,7 @@ func (s *clientStream) publishOpenLocked(hasMessage bool, payload []byte, compre
 	if hasMessage {
 		// The embedded message is sequence 1 of the request direction, so the
 		// next stand-alone msg frame must be 2 (protocol.md §8.1).
-		s.sendSeq = 1
-		s.send.recordSent()
+		s.send.commitLocked(1)
 	}
 	return nil
 }
@@ -858,7 +835,7 @@ func (s *clientStream) handleReady(frame *frame) bool {
 	s.reqInbox = ready.requestInbox
 	s.responseCoding = ready.contentCoding
 	s.decompressor = s.opts.compressor(ready.contentCoding)
-	s.send.limit = ready.window
+	s.send.setLimitLocked(ready.window)
 	if s.info != nil {
 		s.info.Codec = ready.codec
 		s.info.ResponseEncoding = ready.contentCoding
@@ -1033,23 +1010,11 @@ func (s *clientStream) handleMsg(frame *frame) bool {
 		return false
 	}
 	s.responseMetaSealed = true
-	if err := s.seq.check(seq); err != nil {
+	if err := s.recv.admitLocked(seq, frame.payload, compressed); err != nil {
 		s.mu.Unlock()
 		s.abort(err)
 		return false
 	}
-	if err := s.recv.accept(); err != nil {
-		s.mu.Unlock()
-		s.abort(err)
-		return false
-	}
-	if err := s.budget.admit(s.pendingBytes, len(frame.payload)); err != nil {
-		s.mu.Unlock()
-		s.abort(err)
-		return false
-	}
-	s.pending = append(s.pending, streamMessage{raw: frame.payload, compressed: compressed})
-	s.pendingBytes += len(frame.payload)
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	return true
@@ -1302,11 +1267,8 @@ func (s *clientStream) metricsInfo() StreamMetrics {
 // that left messages queued has no snapshot and reads the live queue instead.
 func (s *clientStream) metricsEndInfo() StreamMetrics {
 	s.mu.Lock()
-	messages, bytes := s.finalPendingMessages, s.finalPendingBytes
-	if !s.pendingCaptured {
-		messages, bytes = len(s.pending), s.pendingBytes
-	}
-	openLatency, sendWait := s.openLatency, s.sendWait
+	messages, bytes := s.recv.countLocked()
+	openLatency, sendWait := s.openLatency, s.send.waited
 	protocolErrors := s.protocolErrors
 	s.mu.Unlock()
 	info := s.metricsInfo()
@@ -1318,17 +1280,6 @@ func (s *clientStream) metricsEndInfo() StreamMetrics {
 	info.DroppedMessages = int(s.queue.dropped.Load())
 	info.ProtocolErrors = protocolErrors
 	return info
-}
-
-// snapshotPendingLocked records the queue size before a termination path drops
-// it. The caller must hold mu.
-func (s *clientStream) snapshotPendingLocked() {
-	if s.pendingCaptured {
-		return
-	}
-	s.pendingCaptured = true
-	s.finalPendingMessages = len(s.pending)
-	s.finalPendingBytes = s.pendingBytes
 }
 
 // outcome is the terminal error reported to Metrics. It is nil for a clean end,
@@ -1381,12 +1332,7 @@ func (s *clientStream) sendKeepalivePing() error {
 		return nil
 	}
 	frame := newFrame(framePing)
-	if s.recv.limit > 0 {
-		// A ping restates the cumulative consumed count even when it looks
-		// already advertised: the receiver keeps the maximum, so repeating it is
-		// free, and it recovers a credit frame whose publish failed.
-		setHeaderInt(frame.header, headerConsumed, s.recv.dequeued)
-	}
+	s.recv.stampConsumedLocked(frame)
 	return s.publishLocked(frame, nil)
 }
 
