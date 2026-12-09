@@ -361,13 +361,29 @@
 |---|---|
 | T-1 | 实测确认：`go test -count=1 -run '^TestThisNameDoesNotExist$' .` 退出码 0、输出 `ok ... [no tests to run]`；旧 `Expect` 对这种输出无感 |
 | T-2 | `Expect` 新增 `output_excludes`（合并输出里不得出现的子串）。`Evaluate` 命中即失败，失败项写明被禁止的串 |
-| T-3 | `check` 强制规则：命令同时含 `go test` 与 `-run` 的门禁，必须在 `output_excludes` 里同时禁止 `no tests to run` 与 `no test files`；漏写就是规格错误，不是运行时惊喜。默认规格 26 条、夜间规格 3 条已全部补齐；变异测试不需要（未被杀死即逃逸，本身就是失败） |
+| T-3 | `check` 强制规则：**每个**门禁都必须在 `output_excludes` 里同时禁止 `no tests to run`、`no test files`、`no fuzz tests to fuzz`；漏写就是规格错误，不是运行时惊喜。默认 31 条、夜间 8 条全部补齐。规则不区分命令形态——最初只覆盖带 `-run` 的命令，P18-U 证明脚本门禁会从旁边绕过去，于是改成无条件。变异测试不需要（未被杀死即逃逸，本身就是失败） |
 | T-4 | 端到端双向验证：把门禁指向不存在的测试名 → `run` 的 `verdict: fail`（日志 `ok ... [no tests to run]`）；换成真实测试名 → `verdict: pass`。证明拦截发生在运行时判定，而不只是 `check` 的静态规则 |
 | T-5 | 顺手修两处自身卫生：`internal/evidence` 的 `switch` 触发 staticcheck `QF1002`（`trustlab` 自身 lint 从 1 issue 到 0 issue）；`bench` 门禁补 `output_contains: "ns/op"`，基准被过滤空时不再静默通过 |
 | T-6 | 发现并修掉夜间规格漂移：`state-queue-not-dequeued` 仍锚在 `server_stream.go` 的旧内联代码（P18-N 把它搬进 `flow.go` 的 `recvFlow.popLocked` 后只改了默认规格），`check` 报 `mutation target occurs 0 times`。如果冻结当天才第一次跑夜间 `run`，就会停在这里。对齐默认规格后夜间 `check` 为 8/8/8 |
 | T-7 | 台账 §4.1 的变异表同步：`credit-rollback` 只锚 `client_stream.go`，`ping-always-consumed` 已改名 `ping-consumed-zero` 并锚 `flow.go`，`state-queue-not-dequeued` 锚 `flow.go` |
 
 状态：已做（2026-12-09）。只改 `trustlab`（`internal/spec`、`internal/gates`、`internal/evidence`、两份规格）与本仓库文档，`connectnats-go` 的 `.go` 一行未动。计数不变：默认 31 gate / 44 mutation / 29 claim，夜间 8/8/8。规格内容变了，规格锚点随之改变，两份证据仍按 ADR-048 第 5 条在冻结提交上重跑。
+
+### P18-U 脚本门禁也会空转（P0/证据链，1.0 前）
+
+背景：P18-T 的规则落在 trustlab 侧，但夜间规格有 5 个门禁是 `bash ../trustlab/scripts/*.sh`，脚本自己调 `go test`。trustlab 看不到脚本选了哪些用例，只能读输出——所以同一条不变量必须对**所有**门禁成立，脚本自己也要数通过的用例。
+
+| 项 | 内容 |
+|---|---|
+| U-1 | `go test -run '^$' -fuzz '^FuzzDoesNotExist$' -fuzztime=2s .` 实测：退出码 0、打印 `PASS`，只有一行 `testing: warning: no fuzz tests to fuzz`。原 `fuzz-gate.sh` 只检查 `^PASS$`，所以 fuzz 目标被改名后夜间 `fuzz` 门禁仍然绿 |
+| U-2 | `check` 规则改为无条件（见 T-3）：删掉 `-run` 特判。脚本包装的命令无法静态识别，统一规则才没有漏网 |
+| U-3 | `cluster-gate.sh`：原来是 `go test -run '^TestCluster' .`，既没有 `-v` 也不数通过数；改为 `-v` + 日志 + 断言恰好 5 个 `--- PASS:` 且 0 个 `--- SKIP:`——跳过的集群用例什么都不证明 |
+| U-4 | `netem-inner.sh`：每轮断言恰好 3 个 `--- PASS:`、0 个 `--- SKIP:`，跨 `NETEM_REPEAT` 轮次累计 |
+| U-5 | `fuzz-gate.sh`：新增两条硬失败——输出含 `no fuzz tests to fuzz`，或缺少 `fuzz: elapsed:` 进度行。`-fuzz` 匹配空集合时不再算通过 |
+| U-6 | 双向验证（本机 WSL）：真实 fuzz 目标各跑 2 秒 → `fuzz-gate=ok`；换成 `FuzzNotThere` → 退出 1、`matched no fuzz target`。`cluster-gate.sh` 实跑 5 个集群用例 → `cluster-gate=ok passes=5`；把选择改成 `^TestClusterDoesNotExist` → 退出 1、`saw 0 passing ... want 5`。`netem-gate.sh` 在 100ms 延迟 + 1% 丢包的 netns 里实跑（`rtt_avg_ms=199.871`）→ `netem-gate=ok passes=3` |
+| U-7 | `repeat-gate.sh` 原本就断言 `count × cpus × 用例数`，`repro-gate.sh` 比较两次构建的 sha256（空产物会让 `sha256sum` 直接失败），两者不动 |
+
+状态：已做（2026-12-09）。只改 `trustlab`（`internal/spec`、两份规格、`scripts/cluster-gate.sh`、`scripts/netem-inner.sh`、`scripts/fuzz-gate.sh`）与本仓库文档，`connectnats-go` 的 `.go` 一行未动。计数不变：默认 31/44/29，夜间 8/8/8。脚本是 `support_files`，内容计入规格锚点，两份证据仍按 ADR-048 第 5 条在冻结提交上重跑。
 
 ### P18-G 1.0 后（登记，不阻塞）
 
