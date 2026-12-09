@@ -349,6 +349,7 @@
 | S-3 | 发布清单新增 §3.1「冻结提交的证据 checklist」：四项本地门禁 → `check` → 默认 `run` → 夜间 `run` → 两份 `verify` → `score` → 提交证据 → 重锚 §2 |
 | S-4 | ADR-049 固定锚点节奏：证据取自被 tag 的树，锚点落在 tag 之后一个文档提交。`verify` 核对 `Subject.SHA256` 与 `Subject.Commit`，所以「纯文档提交也要重跑」是机制约束而非纪律口号；冻结时必须显式打破这个循环 |
 | S-5 | 三处文档描述同一机制：发布清单 §3.1、ADR-049、`docs/README.md` 的证据约定；不再各说各的 |
+| S-6 | 复测 C1 的剩余覆盖缺口：`Transport.Shutdown` 当前 44.4%，未覆盖分支只在 `pending > 0`（调用处于 setup 中途）时才可达；`TestTransportCloseRacesNewCalls` 已用 `Close` 覆盖同一竞态与注册表行为，为 `Shutdown` 复刻需要可阻塞的订阅钩子，因此随 T1 评估，不作为发布门禁 |
 
 状态：已做（2026-12-09）。只改文档，无代码、测试、API 或 wire 变化；`trustlab` 规格未变（31 gate / 44 mutation / 29 claim），两份证据仍按 ADR-048 第 5 条推迟到冻结提交。CHANGELOG 不改名：预览期不宣称已发布（ADR-043）。
 
