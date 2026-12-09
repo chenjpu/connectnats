@@ -412,6 +412,21 @@
 
 状态：已修（2026-12-09）。两处注释 + 三处文档措辞，无行为变化。
 
+### P18-X 把「必须 Close / 必须带 deadline / 必须尊重 ctx」变成机器检查（1.0 后）
+
+背景：评估「异常流会不会等到 `Transport.Close`」时确认：库能保证**自己**不漏（注册表归零、`goleak`、`-race` 都有断言），也能把调用方的泄漏变成有界且可观测的（`WithMaxConcurrentCalls` → `ResourceExhausted`、`StreamStarted`/`StreamEnded` 差值、`Shutdown` 的 residue 计数）。但「调用方忘了 `Close`」「一元调用没带 deadline」「handler 忽略 ctx」这三件事，`go vet` 与 `golangci-lint` 都不会报：vet 只有一处相邻能力——`lostcancel` 检查 `context.WithCancel` 返回的 cancel 是否在所有路径被调用，它并不认识「流必须 Close」。`golangci-lint` 里同类检查有 `bodyclose`（`http.Response.Body`）与 `rowserrcheck`，但没有面向自定义类型的 `streamclose`。
+
+| 项 | 内容 |
+|---|---|
+| X-1 | 缺的能力：`Transport.NewClientStream` 返回 `connect.ClientStream`，漏掉 `Close` 不会编译报错，只会在对端结束、调用方不再 `Receive` 之后静默占一个并发槽与一条路由；`CallUnary` 接受任意 ctx，`context.Background()` 合法且静默；server handler 的 `ctx` 形参没用上，编译器也不报 |
+| X-2 | 可选方案：自带 `go/analysis` analyzer（`go vet -vettool`），三条规则——流的所有权路径必须走到 `Close`；一元调用的 ctx 不得直接来自 `context.Background()`/`TODO()`；handler 形参 `ctx` 必须被使用。收益是把「程序员记性」变成编译期检查；代价约 200–400 行 + 测试，且要防误报（流可能被传给别的函数、`Close` 可能在 helper 里） |
+| X-3 | 零 API 变化的两个信号：`Mount` 在 `WithMaxCallDuration` 与 `WithStreamIdleTimeout` 都为 0 时打一条 WARN，让默认配置不再沉默；`Transport.Close` 对仍未 detach 的流记 residue（现有 residue 日志只在服务端 `Shutdown`） |
+| X-4 | 已明确不做：用 finalizer / `runtime.AddCleanup` 兜底。流的注册表持强引用，GC 永远看不到需要兜底的对象；而且 finalizer 在任意 goroutine、任意时刻执行，会破坏「终止原因先到先得」与 `StreamEnded` 恰好一次这两条已被证据锚定的不变量 |
+| X-5 | 触发条件：出现第二方使用（不是作者自己写调用点），或线上出现「`StreamStarted` 远多于 `StreamEnded`」。在此之前靠 `WithUnaryDeadlineRequired`（把缺 deadline 变成 `InvalidArgument`）、两道服务端 timeout 与指标差值兜底 |
+
+状态：1.0 后（2026-12-09 登记，不阻塞冻结）。X-2/X-3 都是新交付物，不在 1.0 范围内。
+
+### P18-G 1.0 后（登记，不阻塞）
 
 `C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
 
