@@ -298,6 +298,19 @@
 
 提交：`refactor: land recvFlow/sendFlow with their bookkeeping methods`、`refactor: move the client stream onto recvFlow and sendFlow`、`refactor: move the server stream onto recvFlow and sendFlow`
 
+### P18-P 解压后大小的证据链（P1/安全，1.0）
+
+| 项 | 内容 |
+|---|---|
+| P-1 | 新增 `message_test.go` 的 `TestDecompressMessageBounds`：七个分支覆盖「压缩后超限」「恰好等于上限」「未压缩超限」「限制为 0」「压缩帧无解压器」「坏 gzip」「已解码幂等」，把 `decompressMessage` 的每条返回路径钉住 |
+| P-2 | `size_test.go` 新增三条端到端用例：服务端一元拒绝压缩请求、客户端一元拒绝压缩响应、帧式路径（客户端→服务端中途）同样拒绝。三者的输入压缩后约 1 KiB、解压后 1 MiB，因此既能过 NATS `max_payload` 与流字节预算，又必须被解压后大小拦住 |
+| P-3 | `trustlab` 新增 gate `decompress-bound`、claim `C26` 与两条变异：`decompress-limit-ignored`（删掉解压后的复核）、`decompress-limit-off-by-one`（`>` 改 `>=`）；默认规格 `min_valid_mutants` 39 → 41，计数 28 gate / 41 mutation / 26 claim |
+| P-4 | 两条变异逐条手杀：前者让单元用例拿到 `nil` error、端到端拿到 `invalid_argument: unmarshal message`（截断的 protobuf）；后者只让「恰好等于上限」子用例失败 |
+
+状态：已做（2026-12-09）。README 与 `design.md` 早已承诺「按解压后大小判断」，但此前所有大小用例都用未压缩载荷，压缩分支没有任何用例覆盖，承诺等于没有机器证据；`decompressMessage` 的两条复核也因此没有变异锚点。`io.LimitReader` 只削峰值内存、改变不了可观察结果（后置复核仍会拒绝），所以不为它设变异，只把这点写进 `C26` 的 note。无 API、wire 格式或错误码变化；`gofmt`/`go vet`/`golangci-lint`（0 issues）/`go test -race` 全绿。
+
+提交：`test: pin the decoded-size limit on both ends`
+
 ### P18-G 1.0 后（登记，不阻塞）
 
 `C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
@@ -334,6 +347,8 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | H | `state-queue-not-dequeued` | `server_stream.go` | `TestServerInvariantsWhenDrainingRequests` | → 37 |
 | H | `state-peer-cancel-not-aborted` | `server_stream.go` | `TestServerInvariantsAcrossTerminationPaths` | → 38 |
 | K | `credit-beyond-sent` | `flow.go` | `TestSendWindowRejectsCreditBeyondSent` | → 39 |
+| P | `decompress-limit-ignored` | `message.go` | `TestDecompressMessageBounds`/`TestServerRejectsCompressedRequestOverReadLimit` | → 40 |
+| P | `decompress-limit-off-by-one` | `message.go` | `TestDecompressMessageBounds` | → 41 |
 
 - token 随机性无法用文本变异表达，改用 **gate + claim**：`TestTokenShape`/`TestTokenNoCollision`/`TestTokensNotPredictableFromSamples`/`TestMicroIDIsNotARoutingToken` 进默认规格，gate `token-random` 锚定 `token.go`，claim 记入 `C18`。
 - `Mount` 的竞态是顺序性质（`opts` 在首个可投递订阅前定稿、pool 先于方法订阅、`subs`/`poolSub` 在 `mu` 下），单条文本变异无法表达；改用 gate `mount-race`（`TestMountConcurrentOpenRace` 在 `-race` 下运行）+ claim `C17` 锚定，理由与 token 随机性相同。
@@ -344,6 +359,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 - I 批次把 `TestEnvelopeValidationMatchesBothForms` 并入既有 `protocol` gate（claim `C4` 增加一句「两种形态对同一信封 header 给出同一错误码与文案」），不新增 gate、claim 或变异；计数保持 27/38/25 与 8/8/8，`window-upper-bound` 等既有锚点不需要重写。
 - B-2 的两个新选项由 gate `lifetime-bounds` + claim `C21` 锚定，不加变异；因此下表 D→26/27、E→28 的编号不变。
 - K 批次把 credit 上界并入 gate `credit-no-loss` 与 claim `C19`（不新增 claim），新增一条变异 `credit-beyond-sent`，`min_valid_mutants` 38 → 39；`C22` 只更正「逐次抬高仍算进展」的残留描述。
+- P 批次新增 gate `decompress-bound` + claim `C26`，两条变异锚定 `decompressMessage` 的解压后复核与边界比较；`min_valid_mutants` 39 → 41，计数 28 gate / 41 mutation / 26 claim。
 - 夜间规格保持 8 个变异（H 起，此前 6）；若要加 `mount-pool-first`，需先确认夜间预算。
 
 ### 4.2 证据

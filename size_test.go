@@ -507,3 +507,130 @@ func TestServerMaxPayload(t *testing.T) {
 	}
 	call.expectSilence()
 }
+
+// compressedBomb is the payload the decoded-size tests send: one MiB of the same
+// byte compresses to about a kilobyte, so it passes both the NATS max_payload
+// precheck and the stream byte budget and only the decoded-size check can stop
+// it.
+func compressedBomb() *wrapperspb.StringValue {
+	return &wrapperspb.StringValue{Value: strings.Repeat("x", 1<<20)}
+}
+
+// TestServerRejectsCompressedRequestOverReadLimit checks the decoded-size rule on
+// the server's unary request path. decompressMessage runs inside Receive, so the
+// handler is entered and its Receive returns the error; the client sees one
+// status message with that code.
+func TestServerRejectsCompressedRequestOverReadLimit(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: testSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			return stream.Receive(&req)
+		},
+	})
+	service, err := Mount(conn, server, WithReadMaxBytes(1024))
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	transport, err := NewTransport(conn, WithSendCompression("gzip"), WithCompressMinBytes(1))
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	var res wrapperspb.StringValue
+	err = connect.NewClient(transport).CallUnary(
+		context.Background(),
+		testSpec(),
+		compressedBomb(),
+		&res,
+	)
+	natstest.RequireCode(t, err, connect.CodeResourceExhausted)
+	if !strings.Contains(err.Error(), "larger than configured max") {
+		t.Errorf("error = %q, want it to mention the configured max", err)
+	}
+}
+
+// TestClientRejectsCompressedResponseOverReadLimit checks the same rule on the
+// client's response path: the server compresses a one MiB response, the transport
+// only accepts one KiB decoded, and the call fails instead of allocating the
+// expansion.
+func TestClientRejectsCompressedResponseOverReadLimit(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: testSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			return stream.Send(compressedBomb())
+		},
+	})
+	service, err := Mount(conn, server, WithCompressMinBytes(1))
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	transport, err := NewTransport(
+		conn,
+		WithReadMaxBytes(1024),
+		WithSendCompression("gzip"),
+		WithCompressMinBytes(1),
+	)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	var res wrapperspb.StringValue
+	err = connect.NewClient(transport).CallUnary(
+		context.Background(),
+		testSpec(),
+		&wrapperspb.StringValue{Value: "hi"},
+		&res,
+	)
+	natstest.RequireCode(t, err, connect.CodeResourceExhausted)
+	if !strings.Contains(err.Error(), "larger than configured max") {
+		t.Errorf("error = %q, want it to mention the configured max", err)
+	}
+}
+
+// TestServerRejectsCompressedStreamMessageOverReadLimit checks the framed path:
+// the stream budget counts the bytes on the wire, so a compressed bomb passes
+// admission and the decoded-size check in Receive is the only bound left.
+func TestServerRejectsCompressedStreamMessageOverReadLimit(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			return stream.Send(&wrapperspb.StringValue{Value: "unexpected"})
+		},
+	})
+	service, err := Mount(conn, server, WithReadMaxBytes(1024))
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	transport, err := NewTransport(conn, WithSendCompression("gzip"), WithCompressMinBytes(1))
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	stream, err := connect.NewClient(transport).CallClientStream(context.Background(), bidiSpec())
+	if err != nil {
+		t.Fatalf("CallClientStream: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+	if err := stream.Send(compressedBomb()); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	var res wrapperspb.StringValue
+	natstest.RequireCode(t, stream.Receive(&res), connect.CodeResourceExhausted)
+}
