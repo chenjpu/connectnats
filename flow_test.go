@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -159,6 +160,232 @@ func TestSeqGate(t *testing.T) {
 	}
 	if err := embedded.check(2); err != nil {
 		t.Fatalf("check(2): %v", err)
+	}
+}
+
+// TestRecvFlowAdmitPopAndCredit pins the receive direction's bookkeeping as one
+// unit: the queue, the byte total, the sequence gate, and the window move
+// together, and a rejected frame leaves none of them behind.
+func TestRecvFlowAdmitPopAndCredit(t *testing.T) {
+	t.Parallel()
+	flow := newRecvFlow(2, 0, 1)
+	if err := flow.admitLocked(1, []byte("one"), false); err != nil {
+		t.Fatalf("admit 1: %v", err)
+	}
+	if len(flow.pending) != 1 || flow.bytes != 3 {
+		t.Fatalf("after admit: %d messages, %d bytes; want 1, 3", len(flow.pending), flow.bytes)
+	}
+	gapErr := flow.admitLocked(3, []byte("gap"), false)
+	if gapErr == nil {
+		t.Fatal("a sequence gap must be rejected")
+	}
+	requireCode(t, gapErr, connect.CodeDataLoss)
+	if len(flow.pending) != 1 || flow.bytes != 3 {
+		t.Fatalf("the rejected gap changed the queue: %d messages, %d bytes; want 1, 3",
+			len(flow.pending), flow.bytes)
+	}
+	if err := flow.admitLocked(2, []byte("two"), false); err != nil {
+		t.Fatalf("admit 2 after the rejected gap: %v", err)
+	}
+	message, credit, due := flow.popLocked()
+	if string(message.raw) != "one" {
+		t.Fatalf("pop = %q, want one", message.raw)
+	}
+	if !due || credit != 1 {
+		t.Fatalf("first pop credit = %d, %v; want 1, true", credit, due)
+	}
+	if flow.bytes != 3 {
+		t.Fatalf("bytes after the first pop = %d, want 3", flow.bytes)
+	}
+	if _, credit, due := flow.popLocked(); !due || credit != 2 {
+		t.Fatalf("second pop credit = %d, %v; want 2, true", credit, due)
+	}
+	if len(flow.pending) != 0 || flow.bytes != 0 {
+		t.Fatalf("queue after draining = %d messages, %d bytes; want 0, 0", len(flow.pending), flow.bytes)
+	}
+}
+
+// TestRecvFlowStartSeqAfterEmbeddedMessage pins the open-frame case: when the
+// first message rode on open it occupies sequence 1, so msg frames start at 2,
+// and the compression flag survives the queue.
+func TestRecvFlowStartSeqAfterEmbeddedMessage(t *testing.T) {
+	t.Parallel()
+	flow := newRecvFlow(2, 0, 2)
+	if err := flow.admitLocked(1, []byte("embedded"), false); err == nil {
+		t.Fatal("sequence 1 belongs to the message embedded in open")
+	}
+	if err := flow.admitLocked(2, []byte("next"), true); err != nil {
+		t.Fatalf("admit 2: %v", err)
+	}
+	if len(flow.pending) != 1 || !flow.pending[0].compressed {
+		t.Fatalf("queued message = %d entries, compressed %v; want 1, true",
+			len(flow.pending), flow.pending[0].compressed)
+	}
+}
+
+// TestRecvFlowRejectsBeyondWindow pins that the advertised window is enforced
+// before anything is queued. received still counts the offending frame: the call
+// is about to terminate, so the divergence is what the peer caused, not state
+// the stream keeps using.
+func TestRecvFlowRejectsBeyondWindow(t *testing.T) {
+	t.Parallel()
+	flow := newRecvFlow(1, 0, 1)
+	if err := flow.admitLocked(1, []byte("a"), false); err != nil {
+		t.Fatalf("admit 1: %v", err)
+	}
+	err := flow.admitLocked(2, []byte("b"), false)
+	requireCode(t, err, connect.CodeDataLoss)
+	if len(flow.pending) != 1 || flow.bytes != 1 {
+		t.Fatalf("after the rejected frame: %d messages, %d bytes; want 1, 1", len(flow.pending), flow.bytes)
+	}
+	if flow.received != 2 {
+		t.Fatalf("received = %d after the rejected frame, want 2", flow.received)
+	}
+}
+
+// TestRecvFlowRejectsOverBudget pins the byte budget: the offending frame is not
+// queued and does not move the byte total.
+func TestRecvFlowRejectsOverBudget(t *testing.T) {
+	t.Parallel()
+	flow := newRecvFlow(0, 4, 1)
+	if err := flow.admitLocked(1, []byte("abcd"), false); err != nil {
+		t.Fatalf("admit 1: %v", err)
+	}
+	err := flow.admitLocked(2, []byte("e"), false)
+	requireCode(t, err, connect.CodeResourceExhausted)
+	if len(flow.pending) != 1 || flow.bytes != 4 {
+		t.Fatalf("after the rejected frame: %d messages, %d bytes; want 1, 4", len(flow.pending), flow.bytes)
+	}
+}
+
+// TestRecvFlowClearKeepsWindow pins D-1: a locally terminated stream drops its
+// queue without rolling the window counters back.
+func TestRecvFlowClearKeepsWindow(t *testing.T) {
+	t.Parallel()
+	flow := newRecvFlow(4, 0, 1)
+	if err := flow.admitLocked(1, []byte("a"), false); err != nil {
+		t.Fatalf("admit 1: %v", err)
+	}
+	if err := flow.admitLocked(2, []byte("bb"), false); err != nil {
+		t.Fatalf("admit 2: %v", err)
+	}
+	message, _, _ := flow.popLocked()
+	if string(message.raw) != "a" {
+		t.Fatalf("pop = %q, want a", message.raw)
+	}
+	received, dequeued := flow.received, flow.dequeued
+	flow.clearLocked()
+	if len(flow.pending) != 0 || flow.bytes != 0 {
+		t.Fatalf("queue after clear = %d messages, %d bytes; want 0, 0", len(flow.pending), flow.bytes)
+	}
+	if flow.received != received || flow.dequeued != dequeued {
+		t.Fatalf("clear rolled the window back: received %d->%d, dequeued %d->%d",
+			received, flow.received, dequeued, flow.dequeued)
+	}
+}
+
+// TestRecvFlowSnapshotSurvivesClear pins the StreamEnded accounting: the first
+// snapshot wins and keeps reporting the queue the stream dropped.
+func TestRecvFlowSnapshotSurvivesClear(t *testing.T) {
+	t.Parallel()
+	flow := newRecvFlow(0, 0, 1)
+	if err := flow.admitLocked(1, []byte("ab"), false); err != nil {
+		t.Fatalf("admit 1: %v", err)
+	}
+	if err := flow.admitLocked(2, []byte("cde"), false); err != nil {
+		t.Fatalf("admit 2: %v", err)
+	}
+	if messages, bytes := flow.countLocked(); messages != 2 || bytes != 5 {
+		t.Fatalf("live count = %d messages, %d bytes; want 2, 5", messages, bytes)
+	}
+	flow.finalizeLocked()
+	flow.clearLocked()
+	if messages, bytes := flow.countLocked(); messages != 2 || bytes != 5 {
+		t.Fatalf("count after clear = %d messages, %d bytes; want 2, 5", messages, bytes)
+	}
+	if err := flow.admitLocked(3, []byte("fg"), false); err != nil {
+		t.Fatalf("admit 3: %v", err)
+	}
+	flow.finalizeLocked()
+	if messages, _ := flow.countLocked(); messages != 2 {
+		t.Fatalf("messages after the second snapshot = %d, want 2", messages)
+	}
+}
+
+// TestRecvFlowStampsConsumed pins the ping restatement: a limited window carries
+// the cumulative consumed count, an unlimited one carries nothing.
+func TestRecvFlowStampsConsumed(t *testing.T) {
+	t.Parallel()
+	limited := newRecvFlow(2, 0, 1)
+	if err := limited.admitLocked(1, []byte("a"), false); err != nil {
+		t.Fatalf("admit: %v", err)
+	}
+	limited.popLocked()
+	frame := newFrame(framePing)
+	limited.stampConsumedLocked(frame)
+	if got := frame.header[headerConsumed]; len(got) != 1 || got[0] != "1" {
+		t.Fatalf("%s on the ping = %v, want [1]", headerConsumed, got)
+	}
+
+	unlimited := newRecvFlow(0, 0, 1)
+	frame = newFrame(framePing)
+	unlimited.stampConsumedLocked(frame)
+	if got := frame.header[headerConsumed]; len(got) != 0 {
+		t.Fatalf("an unlimited window must not stamp %s, got %v", headerConsumed, got)
+	}
+}
+
+// TestSendFlowCommitsAfterPublish pins the sequence rule: nextSeqLocked does not
+// advance anything, commitLocked records both the sequence and the window slot,
+// and the window still bounds the sender.
+func TestSendFlowCommitsAfterPublish(t *testing.T) {
+	t.Parallel()
+	flow := newSendFlow(2)
+	next := flow.nextSeqLocked()
+	if next != 1 {
+		t.Fatalf("first sequence = %d, want 1", next)
+	}
+	if flow.seq != 0 || flow.sent != 0 {
+		t.Fatalf("nextSeqLocked advanced state: seq %d, sent %d; want 0, 0", flow.seq, flow.sent)
+	}
+	flow.commitLocked(next)
+	if flow.seq != 1 || flow.sent != 1 {
+		t.Fatalf("after commit: seq %d, sent %d; want 1, 1", flow.seq, flow.sent)
+	}
+	flow.commitLocked(flow.nextSeqLocked())
+	if flow.canSend() {
+		t.Fatal("a window of two must be full after two commits")
+	}
+	flow.setLimitLocked(3)
+	if !flow.canSend() {
+		t.Fatal("a wider advertised window must admit another send")
+	}
+	if advanced, err := flow.recordConsumed(1); err != nil || !advanced {
+		t.Fatalf("recordConsumed(1) = %v, %v; want progress", advanced, err)
+	}
+}
+
+// TestSendFlowAccumulatesWait pins that the time spent blocked for credit is
+// recorded on the send direction, which is what StreamMetrics reports.
+func TestSendFlowAccumulatesWait(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	cond := sync.NewCond(&mu)
+	flow := newSendFlow(1)
+	mu.Lock()
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		mu.Lock()
+		cond.Broadcast()
+		mu.Unlock()
+	}()
+	err := flow.waitCreditLocked(&mu, cond, 0, "peer")
+	mu.Unlock()
+	if err != nil {
+		t.Fatalf("waitCredit: %v", err)
+	}
+	if flow.waited <= 0 {
+		t.Fatal("the wait must be recorded for StreamMetrics")
 	}
 }
 

@@ -14,7 +14,12 @@
 
 package connectnats
 
-import "connectrpc.com/connect/v2"
+import (
+	"sync"
+	"time"
+
+	"connectrpc.com/connect/v2"
+)
 
 // sendWindow is the sender half of one direction's message-count window. The
 // peer advertises how many un-consumed messages it can buffer; this side keeps
@@ -192,4 +197,165 @@ func (g *seqGate) check(seq int64) error {
 	}
 	g.want++
 	return nil
+}
+
+// recvFlow is one stream's receive direction: the wire sequence gate, the
+// advertised message window, the byte budget, and the queue the application
+// drains. The client and the server instantiate the same shape; only the owner
+// differs (response messages on the client, request messages on the server).
+//
+// recvFlow owns no lock. Every field is guarded by the owning stream's mu, and
+// the Locked suffix on each method is that contract. The caller keeps its own
+// termination semantics — the client aborts, the server terminates — so nothing
+// here calls back into the stream, allocates a closure, or unlocks.
+type recvFlow struct {
+	seqGate
+	recvWindow
+
+	pending []streamMessage
+	bytes   int
+	budget  streamBudget
+
+	// finalMessages and finalBytes snapshot the queue before a termination path
+	// drops it, so StreamEnded can report what was never consumed. captured
+	// guards the one-shot copy.
+	finalMessages int
+	finalBytes    int
+	captured      bool
+}
+
+// newRecvFlow builds the receive direction. window is what this side advertises
+// to the peer (0 means unlimited), maxBytes bounds the buffered payload, and
+// startSeq is 2 when the first message rode on the open frame.
+func newRecvFlow(window, maxBytes int, startSeq int64) recvFlow {
+	return recvFlow{
+		seqGate:    newSeqGate(startSeq),
+		recvWindow: recvWindow{limit: window},
+		budget:     streamBudget{limit: maxBytes},
+	}
+}
+
+// admitLocked accounts for one message taken off the wire, in the protocol's
+// order: a sequence gap is reported before a window violation, and nothing is
+// queued or counted when either check fails. The caller must hold mu.
+func (f *recvFlow) admitLocked(seq int64, payload []byte, compressed bool) error {
+	if err := f.check(seq); err != nil {
+		return err
+	}
+	if err := f.accept(); err != nil {
+		return err
+	}
+	if err := f.budget.admit(f.bytes, len(payload)); err != nil {
+		return err
+	}
+	f.pending = append(f.pending, streamMessage{raw: payload, compressed: compressed})
+	f.bytes += len(payload)
+	return nil
+}
+
+// popLocked removes the head message and accounts for the consumer side of the
+// window. It reports the cumulative credit that became due, if any; the caller
+// publishes that credit after unlocking. The caller must hold mu and have
+// checked that the queue is not empty.
+func (f *recvFlow) popLocked() (streamMessage, int64, bool) {
+	message := f.pending[0]
+	f.pending[0] = streamMessage{}
+	f.pending = f.pending[1:]
+	f.bytes -= len(message.raw)
+	f.dequeue()
+	credit, due := f.creditDue()
+	return message, credit, due
+}
+
+// clearLocked drops the queue of a locally terminated stream. It deliberately
+// leaves the window counters alone: the peer is never told about this call
+// again, and rolling received/dequeued back would be a write nobody reads
+// (state-invariants.md D-1).
+func (f *recvFlow) clearLocked() {
+	f.pending = nil
+	f.bytes = 0
+}
+
+// stampConsumedLocked restates the cumulative consumed count on frame when the
+// peer advertised a limited window. A ping carries it so a lost credit frame is
+// recovered without another round trip; an unlimited window never needs credit
+// (protocol.md §8.3).
+func (f *recvFlow) stampConsumedLocked(frame *frame) {
+	if f.limit > 0 {
+		setHeaderInt(frame.header, headerConsumed, f.dequeued)
+	}
+}
+
+// finalizeLocked records the queue size before a termination path drops it. The
+// first call wins, so the snapshot stays the state the caller actually saw. The
+// caller must hold mu.
+func (f *recvFlow) finalizeLocked() {
+	if f.captured {
+		return
+	}
+	f.captured = true
+	f.finalMessages = len(f.pending)
+	f.finalBytes = f.bytes
+}
+
+// countLocked reports the queue size for StreamEnded: the snapshot a termination
+// path took, or the live queue of a clean end. The caller must hold mu.
+func (f *recvFlow) countLocked() (messages, bytes int) {
+	if f.captured {
+		return f.finalMessages, f.finalBytes
+	}
+	return len(f.pending), f.bytes
+}
+
+// sendFlow is one stream's send direction: the peer's message window, the last
+// committed sequence, the optional stall timer, and the time spent waiting for
+// credit. It follows the same ownership rule as recvFlow: no lock of its own,
+// every method assumes the owning stream's mu is held.
+type sendFlow struct {
+	sendWindow
+
+	seq    int64
+	stall  sendStall
+	waited time.Duration
+}
+
+// newSendFlow builds the send direction with the window the peer advertised in
+// ready.
+func newSendFlow(limit int) sendFlow {
+	return sendFlow{sendWindow: sendWindow{limit: limit}}
+}
+
+// nextSeqLocked returns the number the next outbound message must carry. It does
+// not advance the sequence: the caller commits only after the publish succeeded,
+// so a failed publish leaves the peer's expectation intact.
+func (f *sendFlow) nextSeqLocked() int64 {
+	return f.seq + 1
+}
+
+// commitLocked records a sequence that reached the wire and accounts for the
+// message in the peer's window. The two belong together: both only become true
+// after a successful publish.
+func (f *sendFlow) commitLocked(next int64) {
+	f.seq = next
+	f.recordSent()
+}
+
+// setLimitLocked adopts the window a ready frame advertised.
+func (f *sendFlow) setLimitLocked(limit int) {
+	f.limit = limit
+}
+
+// waitCreditLocked blocks until the peer's window has room for one more message,
+// accumulating the time spent waiting. With a positive timeout a window that
+// stays full returns CodeResourceExhausted naming peer, and the timer is cleared
+// so the next attempt starts fresh. The caller must hold mu, and mu is held
+// again on return.
+func (f *sendFlow) waitCreditLocked(mu *sync.Mutex, cond *sync.Cond, timeout time.Duration, peer string) error {
+	start := time.Now()
+	err := awaitCredit(mu, cond, &f.stall, timeout, peer)
+	f.waited += time.Since(start)
+	if err != nil {
+		f.stall.resetLocked()
+	}
+	return err
 }

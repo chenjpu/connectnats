@@ -1691,3 +1691,29 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **边界**：只约束响应元数据；trailer 在 `end` 的 payload 里，仍只受 `max_payload` 约束；请求方向与 `open` 的 header 不走这条累计预算。若将来要统一口径，应让两处都按线格式 key 计（更严格），而不是反过来放宽。
 
 **证据**：`client_stream.go` 的 `handleReady`、`responseMetadataUsage`、`mergeResponseMetadataLocked`；`TestClientBoundsResponseMetadata`；ADR-046 第 2 条；`design.md` §12.3。
+
+---
+
+## ADR-048 方向记账收进 `recvFlow`/`sendFlow`：所有权留在流上，状态机仍对偶（supersede ADR-039 第 3 条）
+
+**背景**：2026-12-09 提出「按字段簇抽子结构体」，目标是 `clientStream` 59 → 49、`serverStream` 45 → 39，并给出三个候选：`flowControl{send,sendSeq,stall,recv,seq}`、`pendingSnapshot{...}`、`openingStop{settled,settledOnce,stopOnce,armed,cleanupPending}`。
+
+三项纯分组都被否决，理由不是「字段太多」而是**访问次数**：这三个簇合计约 76 个访问点，每个都会多一个不携带信息的 token，而声明处的 10 行只被读一次。`flowControl` 还额外有实质损害——`server_stream.go` 已经按方向切分（`seq`/`recv` 属请求方向，`send`/`sendSeq`/`stall` 属响应方向），把两个方向并进一个结构体是撤销已有的正确分组。`openingStop` 的名字也不对：`settled` 在 ready **成功**时同样关闭（`client_stream.go:903`），`armed`/`cleanupPending` 守的是构造期窗口，三者生命周期不同。
+
+真正有依据的是 ADR-047 §3.2 的 #2：拆成 `recvFlow`/`sendFlow` **两个单方向**结构，且把 credit/窗口/队列的记账方法搬进去。ADR-047 给该条的硬触发是「新增 ADR supersede ADR-039 第 3 条，且 #3/#4 已落地」；两者现在都满足（#3 `envelope.go`、#4 `terminateLocked` 已交付），本条即为那次 supersede。
+
+**决策**：
+
+1. **只废止 ADR-039 第 3 条的一个读法**：条目原文「不引入 `flowEndpoint` 大结构体」继续有效。本条不引入跨端共享：`recvFlow`/`sendFlow` 在客户端与服务端各自实例化、各自持有所在流的语义；`handleInbound`、`receiveOne`、`sendLocked`、构造函数**不合并**；类型不持有 `mu`、不接收回调、不在每帧路径上分配闭包。
+2. **嵌入叶子类型，不加字段前缀**。`recvFlow` 嵌入 `seqGate` + `recvWindow`，`sendFlow` 嵌入 `sendWindow`；因此 `s.recv.dequeue()`、`s.send.canSend()`、`s.recv.limit` 等约 40 处窗口/credit 访问的写法**不变**，只有搬家的字段改名（`s.pending` → `s.recv.pending`、`s.sendSeq` → `s.send.seq`、`s.sendWait` → `s.send.waited`、`s.finalPending*`/`s.pendingCaptured` → `s.recv.*`，以及 `s.stall` → `s.send.stall`）。
+3. **记账方法只有一份**：`admitLocked`（`seq.check → accept → budget.admit → append → bytes +=`）、`popLocked`（取头 → 零槽 → 前移 → `bytes -=` → `dequeue` → `creditDue`）、`clearLocked`（清队列、不动窗口，即 `state-invariants.md` D-1）、`stampConsumedLocked`（有限窗口下 ping 重述累计值）、`finalizeLocked`/`countLocked`（一次性快照或实时队列）；`sendFlow` 侧为 `nextSeqLocked`/`commitLocked`（序号与窗口槽只在发布成功后提交）、`setLimitLocked`、`waitCreditLocked`（累计 `SendWait`，超时后清计时器）。
+4. **分批推进，一次只碰一个宿主文件**：本批只加类型与单测（`flow_test.go` 六条用例），不改任何调用点；随后客户端迁移；再服务端迁移；最后同步 `design.md:330` 的字段草图（它现在还写着已废弃的 `frames chan *nats.Msg`）、`state-invariants.md` 的字段路径、`optimization-plan.md` §3.2 与 `code-review-tracker.md`。
+5. **证据口径按实验期执行**：每批跑 `gofmt -l .`、`go vet ./...`、`golangci-lint run ./...`（0 issue）、`go test -race -count=1 ./...`，并对改写过的变异逐条「应用 → 跑对应用例 → 还原」手杀；默认与夜间两份 trustlab 证据推迟到冻结提交统一重跑（`sourcehash` 覆盖全部跟踪文件，推迟不增加总量，只是不在中间提交上重复付费）。
+
+**证据**：本批新增 `TestRecvFlowAdmitPopAndCredit`、`TestRecvFlowStartSeqAfterEmbeddedMessage`、`TestRecvFlowRejectsBeyondWindow`、`TestRecvFlowRejectsOverBudget`、`TestRecvFlowClearKeepsWindow`、`TestRecvFlowSnapshotSurvivesClear`、`TestRecvFlowStampsConsumed`、`TestSendFlowCommitsAfterPublish`、`TestSendFlowAccumulatesWait`；门禁四项全绿，`golangci-lint` 0 issue（其间 QF1008 与 `unparam` 的告警通过改用提升选择器、补 `startSeq=2`/`compressed=true` 用例消除，未加 `nolint`）。既有用例与错误文案未改。
+
+**做不到的部分**：不减到第三方评审预估的 400–500 行，净减少预计约 40 行（`admit`/`pop`/`waitCredit`/`stampConsumed` 四处重复各塌成一份）；`dupl` 只能发现逐字重复，量不出「语义对偶」；`Locked` 后缀只是命名约定，编译期无法强制调用方持锁——真正的保证仍是不变量用例与 `-race`；本批不改变任何协议步骤，因此也不声称性能或分配有变化。
+
+**后果**：`flow.go` 成为方向记账的唯一维护点，`len(pending) == received − dequeued`、`bytes == Σ len(raw)`、`lastCredited ≤ dequeued ≤ received` 三条关系由类型方法维护，`clearLocked` 的签名里没有回滚窗口的入口；两端仍各写自己的终止入口与 `writeBlockerLocked` 语义（客户端要等 `ready`，服务端不等）。
+
+**已否决**：`flowControl` 单结构体（合并两个方向，且 5 个成员里 4 个已是有方法的类型，外面再套一层只是命名空间）；`pendingSnapshot` 独立成第三块（快照必须贴着它读的队列，应进 `recvFlow`）；`openingStop`（三个不同生命周期塞进一个名字，且 `armed`/`cleanupPending` 是 ADR-047 §2 #7 明确保留的构造期守卫）；给 `recvFlow`/`sendFlow` 自带 `mutex`（终止路径要在同一临界区里同时清队列与写终止态，两把锁会引入顺序约束，属 ADR-039 已否决的 `sendMu`/`mu` 拆分）；把 `rxEOF`/`rxCardinalityDone`/`singleRequest`/`terminating` 收进类型（它们是流的状态，不是方向的记账）。
