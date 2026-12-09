@@ -152,8 +152,9 @@ server := connect.NewServer(otelInterceptor, natsSpanAttributes)
 ## 7. 验证方式
 
 ```bash
-go run ./example/otel        # 需要 NATS_URL，默认 nats://127.0.0.1:4222
-go test ./example/otel/...   # 进程内 NATS，不需要外部进程
+cd example
+go run ./otel        # 需要 NATS_URL，默认 nats://127.0.0.1:4222
+go test ./otel/...   # 进程内 NATS，不需要外部进程
 ```
 
 `example/otel` 的两个测试分别验证「信任远端后 trace 连成一条」「默认 link 不连成一条」，并断言 `nats.subject` 与两个 RPC 指标真的被记录。改动接线方式时先跑它们。

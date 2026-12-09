@@ -4,6 +4,12 @@
 [`internal/example`](https://github.com/connectrpc/connect-go/tree/main/internal/example)：
 一个 `server/` 命令、一个 `client/` 命令，以及共享的服务定义。
 
+`example/` 是**独立模块**（自带 `go.mod`，用 `replace github.com/chenjpu/connectnats => ../` 指回仓库根）。这样库的 `go.mod` 不必携带只有示例才用的 OpenTelemetry 与 `otelconnect`；代价是下面的命令都要先进入这个目录：
+
+```bash
+cd example
+```
+
 `PingService` 覆盖四种 RPC 形状：
 
 | RPC | 形状 | 演示点 |
@@ -39,7 +45,7 @@ docker run --rm -p 4222:4222 nats:2
 默认连接 `nats://127.0.0.1:4222`；改用 `NATS_URL` 指向其他地址：
 
 ```bash
-NATS_URL=nats://10.0.0.5:4222 go run ./example/client
+NATS_URL=nats://10.0.0.5:4222 go run ./client
 ```
 
 ## 运行
@@ -47,7 +53,7 @@ NATS_URL=nats://10.0.0.5:4222 go run ./example/client
 两个终端，先起服务端：
 
 ```bash
-go run ./example/server
+go run ./server
 ```
 
 ```text
@@ -73,7 +79,7 @@ nats micro ls --server nats://127.0.0.1:4222
 再跑客户端：
 
 ```bash
-go run ./example/client
+go run ./client
 ```
 
 ```text
@@ -101,8 +107,8 @@ CumSum: sent 3, running total 6
 
 ```bash
 go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
-go install connectrpc.com/connect/v2/cmd/protoc-gen-connect-go@v2.0.0
-go generate ./example
+go install connectrpc.com/connect/v2/cmd/protoc-gen-connect-go@v2.1.0
+go generate ./...
 ```
 
 需要 `protoc`（生成文件记录为 v6.33.5）、`protoc-gen-go` 与 `protoc-gen-connect-go` 都在 `PATH` 上。版本要与 `ping.pb.go` 头部的注释一致，否则重新生成会产生与语义无关的 diff。生成命令在
@@ -111,7 +117,7 @@ go generate ./example
 ## 测试
 
 ```bash
-go test ./example/...
+go test ./...
 ```
 
 `server/main_test.go` 用 `internal/natstest` 起一个进程内 NATS，把示例的 handler 与客户端直接对跑，四种 RPC 都走真实的 subject、握手与流控，不需要外部进程或网络。
@@ -121,7 +127,7 @@ go test ./example/...
 `otel/` 把同一份 `PingService` 接上 [`otelconnect`](https://github.com/connectrpc/otelconnect)，跑一次一元与一次服务端流，把结束的 span 打印到 stdout：
 
 ```bash
-go run ./example/otel
+go run ./otel
 ```
 
 ```text

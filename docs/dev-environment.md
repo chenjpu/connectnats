@@ -82,6 +82,13 @@ WSL2（与 CI 同判据）：
 wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/e/Opensource/rpc-labs/connectnats-go && export CGO_ENABLED=1 GOMODCACHE=/mnt/d/go-tpl/pkg/mod && go test -race -count=1 -timeout 20m ./...'
 ```
 
+`example/` 与 `tools/` 是独立模块，`./...` 不会走进它们（Go 在模块边界停下），要各跑一遍：
+
+```powershell
+wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/e/Opensource/rpc-labs/connectnats-go/example && export CGO_ENABLED=1 GOMODCACHE=/mnt/d/go-tpl/pkg/mod && go test -race -count=1 ./...'
+wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/e/Opensource/rpc-labs/connectnats-go/tools && export GOMODCACHE=/mnt/d/go-tpl/pkg/mod && go test -count=1 ./...'
+```
+
 为什么验收仍走 WSL/Linux：
 
 - `internal/testgate` 的 fd 泄漏检查读 `/proc/self/fd`（`descriptors_linux.go` 带 `//go:build linux`），Windows 只有堆与监听检查（§2）。同一条命令在 Windows 上绿，覆盖范围比 Linux 少一项。

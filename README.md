@@ -227,7 +227,7 @@ tools/                                            独立模块：go vet -vettool
 errors.go / observability.go                     错误与 CallInfo
 status.go / compression.go                       状态与压缩
 internal/                                         进程内 NATS、堆与泄漏检查等测试辅助
-example/                                          可运行的 .proto + server/client 示例
+example/                                          独立模块：可运行的 .proto + server/client 示例
 docs/                                             设计、协议、决策与部署文档
 ```
 
@@ -259,7 +259,7 @@ docs/                                             设计、协议、决策与部
 
 ```
 require (
-    connectrpc.com/connect/v2 v2.0.0
+    connectrpc.com/connect/v2 v2.1.0
     github.com/nats-io/nats.go v1.56.0
 )
 ```
@@ -275,13 +275,18 @@ golangci-lint run ./...
 go test ./...
 ```
 
-`tools/` 是嵌套模块，上面四条命令在根目录不会走进它（Go 在模块边界停下），要单独跑：
+`tools/` 与 `example/` 都是嵌套模块，上面四条命令在根目录不会走进它们（Go 在模块边界停下），要各自单独跑：
 
 ```
 cd tools
 go build ./... && go vet ./... && go test ./... && golangci-lint run ./...
 go vet -vettool=$(which connectnats-vet) ..   # 用工具反过来查库本身，必须零告警
+
+cd ../example
+go build ./... && go vet ./... && go test -race ./... && golangci-lint run ./...
 ```
+
+`example/` 拆成独立模块是为了让库的 `go.mod` 不携带 OpenTelemetry 与 `otelconnect`——库本身不 import 它们，只有示例需要。代价是示例必须在 `example/` 目录里构建与运行（见 [`example/README.md`](example/README.md)）。
 
 CI 另外跑 `go test -race -count=1 -timeout=20m ./...`。`-race` 需要 cgo：本机 Windows 原生与 WSL 都能跑，但验收以 WSL/Linux 为准——fd 门禁只在该平台生效，CI 也用 `ubuntu-latest`（命令与原因见 `dev-environment.md` §5）。「本机 `go test` 通过」不能当作 `-race` 证据。
 

@@ -1775,3 +1775,21 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **已否决**：把标准 analyzer 一起编进二进制（维护成本全在库这边，收益为零）；做 golangci-lint 插件（用户必须自建 lint 二进制，插件 API 随大版本变）；只发独立 CLI（挂不到 `go vet` 的既有习惯上）；放到 1.0 之后（用户裁决：现在就做）。
 
 **后果**：`tools/` 是 v1.0.0 树的一部分，按子模块规则单独打 `tools/v1.0.0`；它不改变主模块的依赖图、公开 API 或运行期行为。
+
+## ADR-052 `example/` 拆成独立模块，把 OpenTelemetry 移出库的依赖图
+
+**背景**：外部评审 E4/E5 指出 `go.mod` 把只被测试与示例使用的模块列为直接依赖。「OTel 示例的模块归属」（V2-P16-U，2026-12-03）当时裁决留在主 module，理由是嵌套模块不会被 `go build ./...`、`go vet ./...`、`go test ./...` 与 CI 覆盖，`replace` 还会让示例在本地看起来一直通过。这个理由的前提是「没有独立门禁」；现在 `tools/` 已有专属 CI job 与 `trustlab` 门禁，同样的机制可以给 `example/`。另外，用只 import 库的消费者探针核对：OTel 留在主 module 时，这些模块的 `go.mod` 哈希与间接依赖会进入消费者的 `go.sum`；移出后消费者的 `go.sum` 里 `opentelemetry` 条目为 0。
+
+**决策**：
+
+1. `example/` 自带 `go.mod`（`module github.com/chenjpu/connectnats/example`），用 `replace github.com/chenjpu/connectnats => ../` 指回仓库根。`replace` 只对示例模块生效，消费者看不到；示例也永远不会作为依赖被 import。
+2. 库的 `go.mod` 只保留库与测试真正 import 的模块：`connect/v2`、`nats.go`、`protobuf`、`nats-server`（测试）、`nuid`（测试）、`goleak`（测试）。
+3. 覆盖由三处补上：CI 的 `examples` job（build / vet / `test -race` / lint / `connectnats-vet` dogfood）；`trustlab` 的 `examples-checks` 门禁（C31）；`gofmt -l .` 仍然在根目录遍历文件系统，示例格式依旧被检查。
+4. 示例与主模块的依赖版本同批升级，`go` 指令同为 1.27.4。
+5. 示例不打独立 tag：它随 `main` 以 `github.com/chenjpu/connectnats/example` 模块路径提供，`go install .../example/server@latest` 解析为伪版本。
+
+**证据**：`trustlab check` 33 gate / 44 mutation / 31 claim；`examples-checks` 在 `example/` 上跑 build、vet、`test -race`、lint、dogfood；消费者探针（只 import 库）的 `go.sum` 无 `opentelemetry` 条目。`go.mod` 从 28 条 require 降到 17 条：移出 13 个模块（`otelconnect`、`connect/v2` 的 v1 间接依赖、`otel`/`sdk`/`sdk/metric`/`trace`/`log`/`metric`、`auto/sdk`、`go-logr` 两件、`xxhash`、`uuid`），tidy 补入 2 个 `nats-server` 测试链上的间接模块（`testify`、`yaml`）。
+
+**已否决**：继续留在主 module（旧理由已被独立门禁解决）；把 `internal/natstest` 也拆出去（测试需要包内访问，`nats-server` 只是测试依赖，拆出的收益小于维护成本）；提交 `go.work`（会把多模块构建状态与证据树耦合，收益主要在 IDE，用 `replace` 已足够）。
+
+**后果**：库的依赖图净减 11 条 require；示例的所有命令必须以 `cd example` 为前提（README、`example/README.md`、`observability.md` 已改）；CI 多一个 `examples` job；冻结证据多一条 `examples-checks` 门禁。ADR-051 的 dogfood 范围相应调整为「主模块零告警，示例由 `examples-checks` 单独跑同一工具」，历史记录不改。
