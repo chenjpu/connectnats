@@ -1841,3 +1841,23 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 3. 文档里每个「失败时……」的句子都要有一条对端断言兜底，不能只凭日志与计数。
 
 本次补的四个测试、gate `publish-budget` 与 claim `C32` 按这个口径加入；`rejectUnary` 仍只发布一次，已登记为剩余盲区。补丁与 1.0.0 同日出现，说明冻结前的最后一遍应当按「对端可见行为」重读变更，而不是只看门禁是否全绿。
+
+---
+
+## ADR-054 被拒绝的一元请求也按 payload+header 预算降级重试一次
+
+**背景**：ADR-053 修了 `end` 帧、一元状态与一元成功响应三条路径，`rejectUnary` 留作剩余盲区（tracker §10）。它在三类情况下被调用：协议校验失败（`rejectUnaryRequest`）、运行期拒绝（预算、并发、关停直接调用）、以及未知方法。三者都只发布一次；拒绝文案本身会嵌入 procedure 与 subject，长 procedure 足以让 header 超过预算，于是调用方收不到 code，只能等到自己的 deadline——与 ADR-053 修掉的是同一类洞。
+
+**决策**：
+
+1. `rejectUnary` 拆出 `publishRejection(reply, err, withMessage)`；首次发布报 `ErrMaxPayload` 时用 `withMessage=false` 再发一次，正文用 `minimalEndPayload(err)`。
+2. 重试丢弃 message 与 details、保留 code；只重试一次，非 `ErrMaxPayload` 不重试；code-only 仍放不下时与之前一致（WARN + 计数）。
+3. 与 `end`/状态/成功响应三条路径共用同一套最小载荷构造，不新增第二套降级逻辑。
+
+**证据**：`TestUnaryRejectRetriesOnMaxPayload`——用 300 字符 service 名让「procedure 与 subject 不匹配」的拒绝文案超限，断言 `InvalidArgument` 到达且 message 为空。`trustlab` 新增 gate `reject-publish-budget`、claim `C33` 与变异 `unary-reject-no-retry`，默认规格 35 gate / 49 mutation / 33 claim。
+
+**做不到的部分**：与 ADR-053 相同——只覆盖 `ErrMaxPayload`；降级后调用方无法区分「服务端没写 message」与「被降级丢弃」；`max_payload` 小到连 code-only 都放不下时没有可用信号；证据仍只来自单机 loopback 与进程内 broker。
+
+**已否决**：为拒绝路径保留 message 而丢弃 code（code 是调用方唯一可编程的信号）；把降级做成循环（每次只少一个字段，收益有限）；把这条路径做成「只记 WARN、不算契约」（与 ADR-053 的口径冲突：拒绝本身就是终态）。
+
+**后果**：1.0.2 是兼容补丁，不改线协议、Go API 或默认值；1.0.0/1.0.1/1.0.2 可混用。服务端四条对端可见的终态发布路径（`end` 帧、一元状态、一元成功响应、一元拒绝）现在都带一次降级重试。

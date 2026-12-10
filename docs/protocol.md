@@ -416,7 +416,7 @@ payload 为空（零长度）等价于「成功、无 trailer」，用于省略�
 4. 服务端 MUST 先对 handler 错误做 scrub（见 design.md §6.4），再序列化；MUST NOT 把本地错误的 message 原样透出给非本进程的调用方。
 5. 服务端 MUST 先按 payload 预算降级：序列化结果超过 `max_payload` 时，依次去掉 `error.details`，再去掉 `metadata` 与 `error.message`（**保留原 `error.code`**），并在本地日志记录完整内容。降级后的载荷仍放不下时该响应无法发送。
    NATS 的实际上限按 `len(payload)+len(serialized headers)` 计，编码阶段只能看到 payload，因此首次发布仍可能以 `ErrMaxPayload` 失败。此时服务端 MUST 用最小载荷再发布一次：错误响应只保留 `error.code`，成功响应发空载荷；仍失败才按发布失败处理（WARN + 计数）。
-   这是本协议中唯一可能丢失 trailer 与 message 的情况，且对客户端可见（`code` 保持原值，`message` 为空）。MUST NOT 把 code 改成 `resource_exhausted`，否则调用方会误判为资源问题而不是原始业务错误。
+   这是本协议中唯一可能丢失 trailer 与 message 的情况（成功的单消息响应仍保留正文；请求被拒绝时的状态响应同样只保留 `code`），且对客户端可见（`code` 保持原值，`message` 为空）。MUST NOT 把 code 改成 `resource_exhausted`，否则调用方会误判为资源问题而不是原始业务错误。
 6. 接收方 MUST NOT 因为 payload 中的未知 JSON 字段而失败（向前兼容）。
 7. `metadata` 的 key MUST 已 canonicalize；`-Bin` 后缀的值 MUST 是 base64（同 §6.3）。
 8. `end` 的 payload MUST NOT 经过消息 codec（不是 proto/json codec 的输出），也 MUST NOT 压缩。它是固定的 JSON 形状，这样即使 codec 协商失败（§11 第 8 步）也能把错误表达出来。
@@ -670,6 +670,7 @@ server: ← end
 - 服务端还存在一个**路由已移除之前**的窗口：`end` 已发布或已进入 `terminating`，但 reader 仍可能收到已入队的帧。`handleInbound` 在入口处直接丢弃这些帧并计入内部 `lateFrames`；它们不推进接收窗口、不增加 pending、不触发任何指标。路由移除之后到达的帧仍由 demux 丢弃且不计数（那属于 NATS 层，不能算作传输层指标）。
 - `end`/`headers` 这类终结帧发布失败时，调用仍然结束。`end` 在 `ErrMaxPayload` 时会先用 code-only 载荷重试一次（§7.2 规则 5）；重试仍失败、或失败原因不是超限时，记一条 WARN（`connectnats: failed to publish a control frame`，含 stream、procedure、帧类型与错误）并计入内部 `publishFailures`，解释对端为何没看到终止帧。
 - 单消息一元没有帧通道：唯一响应发布失败时记同一条 WARN（`frame=status`），由该调用自己计数。首次发布若报 `ErrMaxPayload`，状态响应与成功响应都会先去掉 metadata/trailer 重试一次（状态保留 code 与 message，成功响应保留正文）；重试仍失败才 WARN + 计数。`StreamEnded` 仍报 handler 的终态，降级只改变对端看到的内容，不改变调用结果。
+- 请求还没成为调用时的拒绝（协议校验、缺 procedure、预算/并发/关停、未知方法）由 `rejectUnary` 发布一条状态：拒绝文案会嵌入 procedure 与 subject，可能让 `len(payload)+len(headers)` 超过 `max_payload`。首次发布报 `ErrMaxPayload` 时改用 code-only header 与 code-only 正文重试一次（§7.2 规则 5），保留 `error.code`、丢弃 message 与 details；仍失败才 WARN（`frame=status`）+ 计数。这条路径没有 `StreamEnded` 回调，调用方只能从收到的 code 或自己的 deadline 推断结果。
 - 一元响应的 `Connect-Res-*` 与 `Connect-Trailer-*` 无法表示为 header 时（名字非法，或值含 CR/LF/NUL），逐条丢弃并记一条 WARN（`connectnats: dropping unrepresentable response metadata`，含 `kind`、`name` 与原因）；若整条消息因这些 header 超过 `max_payload`，则整体去掉 metadata/trailer 后重试一次（§7.2 规则 5），响应本身照发。这与帧路径丢弃非法 trailer 键的取向一致，也避免把 handler 的命名错误报成调用方的 `InvalidArgument`。
 - `opening` 阶段的取消不是迟到帧：按 §10.5 的宽限期处理，宽限期内收到 `ready` 仍会发布 `cancel`。
 

@@ -336,6 +336,49 @@ func TestUnarySendRetriesWithoutTrailersOnMaxPayload(t *testing.T) {
 	}
 }
 
+// TestUnaryRejectRetriesOnMaxPayload shrinks the maximum payload so a validation
+// rejection carrying both its code and message is refused by NATS, then checks
+// that the code still arrives and only the message is dropped.
+func TestUnaryRejectRetriesOnMaxPayload(t *testing.T) {
+	t.Parallel()
+	const maxPayload = 520
+	conn, _ := natstest.RunServerWithOptions(t, func(options *server.Options) {
+		options.MaxPayload = maxPayload
+	})
+	// A rejection echoes the procedure and the subject, so a long service name
+	// puts the message-bearing status over the budget while the code-only retry
+	// still fits.
+	serviceName := strings.Repeat("s", 300) + ".Svc"
+	procedure := "/" + serviceName + "/Ping"
+	rpc := connect.NewServer()
+	rpc.Register(connect.Method{
+		Spec: connect.Spec{Procedure: procedure, StreamType: connect.StreamTypeUnary},
+		Handler: func(context.Context, connect.Spec, connect.ServerStream) error {
+			return nil
+		},
+	})
+	service, err := Mount(conn, rpc)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawUnaryCall(t, conn, procedure)
+	header := call.headers()
+	// Same service, different method: the subject decides ownership, so this is a
+	// validation rejection and not a bystander staying silent.
+	setHeader(header, headerProcedure, "/"+serviceName+"/Pong")
+	call.publish(call.subject, call.respInbox, header, marshalString(t, &wrapperspb.StringValue{Value: "x"}))
+
+	remote := call.expectError()
+	if remote.Code() != connect.CodeInvalidArgument {
+		t.Fatalf("code = %v, want invalid_argument", remote.Code())
+	}
+	if message := remote.Message(); message != "" {
+		t.Fatalf("oversized rejection kept its message: %q", message)
+	}
+}
+
 // TestClientSendSeqNotConsumedOnPublishFailure shrinks the server's max payload
 // so the client's first message fails inside PublishMsg, then checks that a
 // smaller retry is accepted rather than reported as a sequence gap.

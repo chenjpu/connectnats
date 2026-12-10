@@ -825,6 +825,7 @@ handler 返回 → 发 `end` → 从实例池移除该调用的路由。客户�
 | handler `*connect.Error` | 原样 |
 | server 并发超限 | `ResourceExhausted` |
 | `end` 序列化超过 `max_payload` | 按 protocol.md §7.2 两步降级：先丢 details，仍超限则去 metadata 与 message 并保留原 code；首次发布仍报 `ErrMaxPayload` 时用 code-only 载荷再试一次 |
+| 请求被拒绝（协议校验/预算/并发/关停/未知方法） | `rejectUnary` 发一条状态；首次发布报 `ErrMaxPayload` 时用 code-only header 与正文重试一次，保留 code、丢弃 message 与 details |
 | 客户端消失/keepalive 超时 | 服务端本地 `Canceled`，无需回帧 |
 
 ### 9.2 终止载荷

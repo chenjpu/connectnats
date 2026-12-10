@@ -9,9 +9,9 @@
 
 ## 状态
 
-> **1.0.1（已发布，2026-12-10）。**
+> **1.0.2（已发布，2026-12-10）。**
 >
-> 线协议只有 `Connect-Protocol-Version: 1` 一个版本，帧格式与 header 已冻结；1.0.0 是第一份公开规范，1.0.1 是它的兼容补丁（发布预算降级重试与 codec 名缓存）。不兼容变更留到 v2.x；1.x 不维护双版本、不做能力协商。**1.0.0 同时冻结 Go API 与选项默认值：1.x 内只做兼容变更，升级前看 [CHANGELOG.md](CHANGELOG.md)。** 升级细节与未验证项（route/leaf 拓扑、跨机器 WAN、网络分区）见同一份 CHANGELOG 的「升级说明」。
+> 线协议只有 `Connect-Protocol-Version: 1` 一个版本，帧格式与 header 已冻结；1.0.0 是第一份公开规范，1.0.1 与 1.0.2 是它的兼容补丁（发布预算降级重试、codec 名缓存，以及被拒绝的一元请求同样重试一次）。不兼容变更留到 v2.x；1.x 不维护双版本、不做能力协商。**1.0.0 同时冻结 Go API 与选项默认值：1.x 内只做兼容变更，升级前看 [CHANGELOG.md](CHANGELOG.md)。** 升级细节与未验证项（route/leaf 拓扑、跨机器 WAN、网络分区）见同一份 CHANGELOG 的「升级说明」。
 
 CI 与 nightly 的运行记录见 [Actions](https://github.com/chenjpu/connectnats/actions)；发版门禁见 [`docs/v1.0-release-checklist.md`](docs/v1.0-release-checklist.md)。未验证：route/leaf 跨主机、网络分区、跨机器 WAN RTT，以及网关对 `_cancel.>` 的限流。
 

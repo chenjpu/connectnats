@@ -777,6 +777,10 @@ func (s *Service) dispatchUnary(service string, msg *nats.Msg) {
 // one message, no body. The reply subject came from the peer, so it is
 // validated before it is used as a publish target; an invalid one is dropped,
 // exactly as the frame reject path does.
+//
+// If the first publish exceeds the NATS maximum payload, the status is rebuilt
+// with the code only: the message is the only optional part, and a rejection
+// the peer never learns about leaves the caller waiting for its deadline.
 func (s *Service) rejectUnary(reply, streamID, procedure string, err error) {
 	if invalid := validateInbox(s.opts.inboxPrefix, reply, serverToClient); invalid != nil {
 		if s.opts.logger != nil {
@@ -789,18 +793,37 @@ func (s *Service) rejectUnary(reply, streamID, procedure string, err error) {
 		return
 	}
 	final := connectErrorOf(err)
-	header := map[string][]string{}
-	setHeader(header, headerErrorCode, final.Code().String())
-	if message := final.Message(); message != "" {
-		setHeader(header, headerErrorMessage, truncateUTF8(message))
+	pubErr := s.publishRejection(reply, final, true)
+	if errors.Is(pubErr, nats.ErrMaxPayload) {
+		// encodeEndStream sizes the payload alone, but nats.go rejects on the
+		// payload plus the serialized headers. Drop the message header and
+		// retry once so the caller can still branch on the code.
+		pubErr = s.publishRejection(reply, final, false)
 	}
-	payload, encodeErr := encodeEndStream(final, nil, int(s.conn.MaxPayload()))
-	if encodeErr != nil {
-		payload = nil
-	}
-	if pubErr := s.conn.PublishMsg(&nats.Msg{Subject: reply, Header: nats.Header(header), Data: payload}); pubErr != nil {
+	if pubErr != nil {
 		s.opts.logControlPublishFailure(streamID, procedure, "status", pubErr)
 	}
+}
+
+// publishRejection builds and publishes one rejection status. withMessage
+// decides whether the error message rides along in the header.
+func (s *Service) publishRejection(reply string, err *connect.Error, withMessage bool) error {
+	header := map[string][]string{}
+	setHeader(header, headerErrorCode, err.Code().String())
+	var payload []byte
+	if withMessage {
+		if message := err.Message(); message != "" {
+			setHeader(header, headerErrorMessage, truncateUTF8(message))
+		}
+		var encodeErr error
+		payload, encodeErr = encodeEndStream(err, nil, int(s.conn.MaxPayload()))
+		if encodeErr != nil {
+			payload = nil
+		}
+	} else {
+		payload = minimalEndPayload(err)
+	}
+	return s.conn.PublishMsg(&nats.Msg{Subject: reply, Header: nats.Header(header), Data: payload})
 }
 
 // rejectUnaryRequest logs a request-validation failure and answers it with a

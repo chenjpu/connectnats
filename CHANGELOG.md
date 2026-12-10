@@ -2,6 +2,18 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.2] - 2026-12-10
+
+> **1.0.2（已发布）**：兼容补丁，不改线协议、Go API 或选项默认值。1.0.1 已覆盖 `end` 帧、一元状态与一元成功响应；本版补上最后一条对端可见的终态路径——被拒绝的一元请求。
+
+### 修复
+
+- **被拒绝的一元请求也会降级重试**：`rejectUnary`（协议校验、缺 procedure、预算/并发/关停、未知方法）此前只发布一次。拒绝文案会嵌入 procedure 与 subject，长 procedure 足以让 `len(payload)+len(headers)` 超过 `max_payload`；此时调用方收不到 code，只能等到自己的 deadline。现在首次报 `ErrMaxPayload` 时改用 code-only header 与 code-only 正文重试一次，保留 `error.code`、丢弃 message 与 details；code-only 仍放不下时行为与之前一致（WARN + 计数）。
+
+### 证据
+
+- 默认规格 `35 gate(s), 49 mutation(s), 33 claim(s)`，新增 gate `reject-publish-budget`、claim `C33` 与变异 `unary-reject-no-retry`；默认与夜间证据在打 tag 的提交上重跑。
+
 ## [1.0.1] - 2026-12-10
 
 > **1.0.1（已发布）**：兼容补丁，不改线协议、Go API 或选项默认值；1.0.0 仍是第一份冻结规范。证据由作者本地 `trustlab` 生成、可按需提供。

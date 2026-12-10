@@ -601,6 +601,19 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | `Close` 无限等待，应提供带超时的关闭 | 不修（已存在） | `Transport.Shutdown(ctx)` 就是带预算的版本；`production-deployment.md` 写明 `Transport.Close()` 无超时等待、有预算时用 `Transport.Shutdown(ctx)`，README 示例用 `Close()` 并注明会等在飞调用释放。不新增 API（ADR-042） |
 | `WithShutdownGrace`（排空） | 1.x 候选，ADR-042 不反转 | 先写 ADR supersede ADR-042 定义流与一元的排空边界，再谈选项（`optimization-plan.md` §3.3） |
 | 圈复杂度 ≥15 的函数有 9 个 | 不修（口径澄清） | 库内非测试函数 7 个，9 是含 `example/` 的口径；L1 长函数拆分按 `optimization-plan.md` §3.2 步 5 的触发，本来就要改时顺带 |
-| `rejectUnary` 仍只发布一次 | 已登记为剩余盲区 | §10：请求还没成为调用时的协议拒绝，失败只记 WARN；降级重试不覆盖这条路径 |
+| `rejectUnary` 仍只发布一次 | 已修（1.0.2） | 见 §12：请求还没成为调用时的协议拒绝、预算/并发/关停拒绝与未知方法现在同样按 `ErrMaxPayload` 降级重试一次；ADR-054 |
 
-本节不新增代码或证据：表内引用均指向已有提交与 `trustlab` 规格，`v1.0.1` 之后按 ADR-049 第 3 条无需重跑证据。
+本节只是台账：它落库时若只改文档，按 ADR-049 第 3 条无需重跑证据。§12 的修复改动了源码，因此重跑了默认与夜间两份证据。
+
+## 12. 1.0.2 补丁：被拒绝的一元请求降级重试（2026-12-10）
+
+1.0.1 的剩余盲区 `rejectUnary` 在 1.0.2 关闭（ADR-054）。线协议、Go API 与默认值都不变。
+
+| 项 | 内容 |
+|---|---|
+| 路径 | `rejectUnary`：协议校验、缺 procedure、预算/并发/关停、未知方法 |
+| 缺陷 | 只发布一次；拒绝文案嵌入 procedure 与 subject，长 procedure 让 `len(payload)+len(headers)` 超限时，调用方收不到 code，只能等自己的 deadline |
+| 修法 | 拆出 `publishRejection(reply, err, withMessage)`；首次报 `ErrMaxPayload` 时用 code-only header 与 `minimalEndPayload(err)` 重试一次；仍放不下时 WARN + 计数 |
+| 验证 | `TestUnaryRejectRetriesOnMaxPayload`：300 字符 service 名让「procedure 与 subject 不匹配」的拒绝文案超限，断言 `InvalidArgument` 到达且 message 为空；`trustlab` 新增 gate `reject-publish-budget`、claim `C33`、变异 `unary-reject-no-retry` |
+| 文档 | `protocol.md` §7.2 规则 5 与 §12.4、`design.md` §9、CHANGELOG `[1.0.2]`、ADR-054 |
+| 剩余 | 只覆盖 `ErrMaxPayload`；降级后调用方无法区分「服务端没写 message」与「被降级丢弃」；`max_payload` 小于 code-only 时无信号 |
