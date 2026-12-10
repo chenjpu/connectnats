@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.0 待发布（唯一 v1 线协议，设计已收敛） |
+| 状态 | v1.0.0 已发布（唯一 v1 线协议，设计已收敛） |
 | 适用版本 | connect-go v2（`connectrpc.com/connect/v2`）、nats.go v1.56+ |
 | 语义基准 | connect 协议与服务端/客户端契约；不引入 connect 之外的概念 |
 | 关联文档 | [protocol.md](protocol.md)、[development-plan.md](development-plan.md)、[decisions.md](decisions.md) |
@@ -1036,7 +1036,7 @@ micro 适配器除 `$SRV.>` 订阅外，还需要能发布到监控方的 reply 
    - 增加 `Connect-Resume-From` 与 `ack` 帧（新增帧属于破坏性变更，需提升 `Connect-Protocol-Version`，见 protocol.md §13）；
    - 代价是每流 consumer、清理策略（max age）与吞吐下降，建议独立开关。
 3. **单连接多路复用**：客户端响应池与服务端请求池均已完成（ADR-028 / ADR-029）；进一步可按客户端前缀缓存服务端路由，但需要额外的“前缀注册”握手，收益仅是省去每实例一条通配订阅。
-4. **NATS micro 发现**：预览期已实现 `WithMicroDiscovery`（默认关闭），随 1.0.0 发布，只发布 `$SRV` 元数据与可映射统计，供监控/发现，不参与数据面。发布名默认由 service token 按点换横线得到（`acme.files.v1.FileService` → `acme-files-v1-FileService`），`MicroServiceInfo.Name` 可覆写；重名在 `Mount` 时报错。
+4. **NATS micro 发现**：自 1.0.0 起提供 `WithMicroDiscovery`（默认关闭），只发布 `$SRV` 元数据与可映射统计，供监控/发现，不参与数据面。发布名默认由 service token 按点换横线得到（`acme.files.v1.FileService` → `acme-files-v1-FileService`），`MicroServiceInfo.Name` 可覆写；重名在 `Mount` 时报错。
 5. **字节窗口**：以字节计的 credit/背压尚未实现；当前的 `WithStreamMaxBytes` 只是接收缓冲的本地上界（design.md §12.3），不是端到端流控。
 
 ---

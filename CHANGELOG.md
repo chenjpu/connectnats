@@ -2,13 +2,13 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [0.9.0] - 2026-12-03（未发布）
+## [1.0.0] - 2026-12-10
 
-> **预览版（未打 tag）**：协议 v1 已冻结，API 与默认值仍在收集社区反馈，预览期内可能调整；正式版 `v1.0.0` 在反馈期结束后发布。预览期的锚点是 `main` 上的提交哈希（`trustlab` 证据按需提供），不发布 `v0.9.0` tag。下文提到「1.0.0」处指同一份规范在正式版中的版本号。
+> **1.0.0（已发布）**：v1 线协议与 Go API 在本版本冻结，1.x 只发布兼容变更，不兼容留到 v2.x。预览期这一节叫 `[0.9.0]（未发布）`，随本版本改名，没有单独的 `v0.9.0` tag。证据由作者本地 `trustlab` 生成、可按需提供；route/leaf 拓扑、跨机器 WAN 与网络分区未验证，基准只覆盖 loopback/单机。
 
 ### 变更
 
-- **模块路径改为 `github.com/chenjpu/connectnats`（破坏性）**：原 `connectrpc.com/connectnats` 没有 vanity import，`go get` 无法解析。0.1.0 从未发布，因此没有历史导入路径需要兼容；1.0.0 是第一个可被正常拉取的版本，沿用同一模块路径。本节的版本号只是预览期标题，不打 tag；1.0.0 时改名为 `[1.0.0]` 并移除「未发布」。
+- **模块路径改为 `github.com/chenjpu/connectnats`（破坏性）**：原 `connectrpc.com/connectnats` 没有 vanity import，`go get` 无法解析。0.1.0 从未发布，因此没有历史导入路径需要兼容；1.0.0 是第一个可被正常拉取的版本，沿用同一模块路径。本节标题在预览期写作 `[0.9.0]（未发布）`，1.0.0 发布时改名为 `[1.0.0]` 并写上日期。
 - **协议统一为 v1（破坏性）**：一元调用改为单消息——一条请求、一条响应，无 `open`/`ready`/每调用 `reqInbox`，happy path 2 条消息、1 个 RTT；取消改为服务级 `<prefix>.<service>._cancel.<streamID>`，每个服务一条常数订阅（不参与 queue group）、无 ack。流式调用保留帧形态。两种形态都声明 `Connect-Protocol-Version: 1`，由 1.0.0 冻结；帧式一元的入口已删除，用错形态得到 `Unimplemented`。本机 loopback 双连接实测（相对 v0.2 帧式一元）：每调用 2.00 对 5.00 条消息，饱和吞吐 2.0–2.3×，顺序延迟 1.18–1.30×——本机数字，不是跨机器承诺。
 - **默认单消息上限改为 4 MiB**：`WithReadMaxBytes` 的默认值从 0（不限）改为 4 MiB，与 connect 的 HTTP 传输一致；需要更大消息时显式调大或设为 0。超限仍为 `ResourceExhausted`。
 - **每流字节预算（`WithStreamMaxBytes`）**：限制一个流中尚未被应用取走的 payload 字节总量，超限以 `ResourceExhausted` 终止该流。默认关闭；`WithWindow(0)` 时必须在两侧显式设置，否则 `NewTransport`/`Mount` 返回配置错误。
@@ -102,7 +102,7 @@
 - 默认值：`WithReadMaxBytes` 为 4 MiB；`WithStreamMaxBytes` 默认关闭（`WithWindow(0)` 时必须显式设置）；`WithMaxConcurrentCalls(0)` 表示不限。
 - 新增 `Transport.Close` / `Transport.Shutdown`；不会关闭调用方持有的 `*nats.Conn`。
 - 一元取消需要调用方 `publish: <prefix>.<service>._cancel.>` 权限，且方法名不得以 `_cancel/` 开头；名字恰好是 `_cancel` 仍合法。
-- 完整发布门禁与回滚步骤见 [`docs/v1.0-release-checklist.md`](docs/v1.0-release-checklist.md)。按 2026-12-02 裁决，CI/nightly 与发版动作搁置，`v1.0.0` 尚未打 tag；route/leaf 拓扑与网络分区未验证。
+- 完整发布门禁与回滚步骤见 [`docs/v1.0-release-checklist.md`](docs/v1.0-release-checklist.md)。`ci` 与 `nightly` 已在被 tag 的提交上通过，`v1.0.0` 与 `tools/v1.0.0` 同日打签名 tag；route/leaf 拓扑与网络分区未验证。
 
 ## [0.1.0] - 2026-11-30（未发布）
 

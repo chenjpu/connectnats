@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.0 待发布（唯一 v1 线协议；语义基准为 connect） |
-| 目标版本 | `v1.0.0`（`v0.1.0` 的 tag 已删除，从未发布；0.x 线协议与 1.0.0 不互通） |
+| 状态 | v1.0.0 已发布（唯一 v1 线协议；语义基准为 connect） |
+| 目标版本 | `v1.0.0`（已发布；`v0.1.0` 的 tag 已删除，从未发布；0.x 线协议与 1.0.0 不互通） |
 | 依据 | [design.md](design.md)、[protocol.md](protocol.md)、[decisions.md](decisions.md) |
 | 用法 | 每个任务都有唯一 ID 与验收标准；PR 标题引用任务 ID（如 `M3-T2: client unary send/receive`） |
 

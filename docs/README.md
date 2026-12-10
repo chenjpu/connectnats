@@ -1,6 +1,6 @@
 # 文档索引
 
-仓库当前处于预览期：协议 v1 的帧格式与 header 已冻结，Go API 与默认值仍可能调整（ADR-043）。本页只做导航与状态标注，不重复正文；正文口径以各文档与 `decisions.md` 为准。
+`v1.0.0`（2026-12-10）是已发布的第一份冻结版本：协议 v1 的帧格式与 header 冻结，Go API 与默认值同样在 1.x 内冻结（ADR-043）。本页只做导航与状态标注，不重复正文；正文口径以各文档与 `decisions.md` 为准。
 
 | 文档 | 类型 | 状态 | 说明 |
 |---|---|---|---|
@@ -8,8 +8,8 @@
 | [protocol.md](protocol.md) | 规范 | 协议 v1 冻结 | 唯一 v1 线协议：单消息一元、流式帧、header、状态载荷、序号与 credit |
 | [stream-lifecycle.md](stream-lifecycle.md) | 设计 | 随实现更新 | 四种流型的终止原因、对端通知、清理与注册表不变量 |
 | [production-deployment.md](production-deployment.md) | 运维 | 随实现更新 | 账号与 ACL、前缀、inbox、尺寸预算、重连、滚动升级与验收 |
-| [micro-adapter.md](micro-adapter.md) | 设计 | 预览 | 默认关闭的 `$SRV` 发现与统计适配器 |
-| [observability.md](observability.md) | 使用 | 预览 | 用 `otelconnect` 接入 OpenTelemetry |
+| [micro-adapter.md](micro-adapter.md) | 设计 | 1.0.0 | 默认关闭的 `$SRV` 发现与统计适配器 |
+| [observability.md](observability.md) | 使用 | 1.0.0 | 用 `otelconnect` 接入 OpenTelemetry |
 | [dev-environment.md](dev-environment.md) | 开发 | 随环境更新 | 工具链、提交前门禁、Windows 坑与 `-race` 的两条路径 |
 | [decisions.md](decisions.md) | 决策 | 只追加 | ADR 与问题裁决；新决策不改写旧记录 |
 | [development-plan.md](development-plan.md) | 计划 | 历史 + 当前批次 | M0–M8 里程碑、V2 批次、验收标准与测试矩阵 |

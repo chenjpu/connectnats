@@ -1,6 +1,6 @@
 # 可观测性（OpenTelemetry）
 
-> 状态：预览期能力（2026-12-03）。库本身不依赖 OpenTelemetry；接线在应用侧，规范实现是 [`connectrpc.com/otelconnect`](https://github.com/connectrpc/otelconnect) v0.12.0。
+> 状态：1.0.0 能力（2026-12-10 随 1.0.0 发布）。库本身不依赖 OpenTelemetry；接线在应用侧，规范实现是 [`connectrpc.com/otelconnect`](https://github.com/connectrpc/otelconnect) v0.12.0。
 > 关联：[`example/otel`](../example/otel)、[`decisions.md`](decisions.md)「收包 header 零拷贝」（同轮分配优化）、[`v1.0-release-checklist.md`](v1.0-release-checklist.md)。
 
 ## 1. 目标与非目标

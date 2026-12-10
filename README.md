@@ -9,9 +9,9 @@
 
 ## 状态
 
-> **预览版（preview）。**
+> **1.0.0（已发布，2026-12-10）。**
 >
-> 线协议只有 `Connect-Protocol-Version: 1` 一个版本，帧格式与 header 已冻结；1.0.0 发布第一份公开规范。不兼容变更留到 v2.x；1.x 不维护双版本、不做能力协商。**Go API 与选项默认值仍在收集反馈，预览期内可能调整；升级前看 [CHANGELOG.md](CHANGELOG.md)。**
+> 线协议只有 `Connect-Protocol-Version: 1` 一个版本，帧格式与 header 已冻结；1.0.0 是第一份公开规范。不兼容变更留到 v2.x；1.x 不维护双版本、不做能力协商。**1.0.0 同时冻结 Go API 与选项默认值：1.x 内只做兼容变更，升级前看 [CHANGELOG.md](CHANGELOG.md)。** 升级细节与未验证项（route/leaf 拓扑、跨机器 WAN、网络分区）见同一份 CHANGELOG 的「升级说明」。
 
 CI 与 nightly 的运行记录见 [Actions](https://github.com/chenjpu/connectnats/actions)；发版门禁见 [`docs/v1.0-release-checklist.md`](docs/v1.0-release-checklist.md)。未验证：route/leaf 跨主机、网络分区、跨机器 WAN RTT，以及网关对 `_cancel.>` 的限流。
 
@@ -243,7 +243,7 @@ docs/                                             设计、协议、决策与部
 | [docs/development-plan.md](docs/development-plan.md) | M0–M8 里程碑、任务 ID、验收标准、测试矩阵、CI 门禁 |
 | [docs/decisions.md](docs/decisions.md) | 关键取舍与备选方案 |
 | [docs/v0.2-gap-analysis.md](docs/v0.2-gap-analysis.md) | v0.2 差异分析、协议状态表与 P0 实施计划 |
-| [docs/v1.0-release-checklist.md](docs/v1.0-release-checklist.md) | 发布门禁清单（当前处于预览期） |
+| [docs/v1.0-release-checklist.md](docs/v1.0-release-checklist.md) | 发布门禁清单（1.0.0 的冻结判据与锚点） |
 | [docs/micro-adapter.md](docs/micro-adapter.md) | `$SRV` 发现适配器（opt-in，默认关闭）的设计与取舍 |
 | [docs/observability.md](docs/observability.md) | 用 `otelconnect` 接入 OpenTelemetry：接线、默认行为、NATS 专有属性与开销 |
 | [docs/stream-lifecycle.md](docs/stream-lifecycle.md) | 四种流型的终止原因、对端通知、清理与注册表不变量，以及已声明缺口 |
