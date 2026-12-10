@@ -24,6 +24,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -290,6 +291,48 @@ func TestServerSendSeqNotConsumedOnHeaderEncodeFailure(t *testing.T) {
 	}
 	if err := stream.CloseSend(); err != nil {
 		t.Fatalf("CloseSend: %v", err)
+	}
+}
+
+// TestUnarySendRetriesWithoutTrailersOnMaxPayload shrinks the maximum payload so
+// the trailer-bearing response is rejected, then checks that the body still
+// arrives and the oversized trailer is dropped.
+func TestUnarySendRetriesWithoutTrailersOnMaxPayload(t *testing.T) {
+	t.Parallel()
+	const maxPayload = 1024
+	conn, _ := natstest.RunServerWithOptions(t, func(options *server.Options) {
+		options.MaxPayload = maxPayload
+	})
+	rpc := connect.NewServer()
+	rpc.Register(connect.Method{
+		Spec: connect.Spec{Procedure: testPingProcedure, StreamType: connect.StreamTypeUnary},
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			info, ok := connect.CallInfoForServerContext(ctx)
+			if !ok {
+				return connect.NewError(connect.CodeInternal, "missing CallInfo")
+			}
+			info.ResponseTrailer().Set("X-Fat", strings.Repeat("t", maxPayload))
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			return stream.Send(&wrapperspb.StringValue{Value: "pong:" + req.Value})
+		},
+	})
+	service, err := Mount(conn, rpc)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawUnaryCall(t, conn, testPingProcedure)
+	call.sendString("hello", nil)
+	message := call.expectSuccess()
+	if got := unmarshalString(t, message.data); got != "pong:hello" {
+		t.Fatalf("response = %q, want pong:hello", got)
+	}
+	if got := message.header[headerTrailerPrefix+"X-Fat"]; len(got) != 0 {
+		t.Fatalf("oversized trailer survived: %v", got)
 	}
 }
 

@@ -2,6 +2,19 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.1] - 2026-12-10
+
+> **1.0.1（已发布）**：兼容补丁，不改线协议、Go API 或选项默认值；1.0.0 仍是第一份冻结规范。证据由作者本地 `trustlab` 生成、可按需提供。
+
+### 修复
+
+- **发布预算按 payload+header 计，超限后降级重试一次**：NATS 的实际上限是 `len(payload)+len(serialized headers)`，而 `encodeEndStream` 只能按 payload 预判。`end` 帧、一元状态与一元成功响应现在在首次发布报 `ErrMaxPayload` 时各重试一次：`end` 与状态保留原 `error.code`（状态还保留 message），成功响应保留正文；metadata/trailer 在重试中丢弃。此前这类响应只记 WARN 并计数，对端收不到终态，只能等到自己的 deadline。若 code-only 载荷仍放不下（`max_payload` 小于约 30 字节），行为与之前一致：发布失败、WARN + 计数。
+- **codec 名构造期缓存（N10）**：`codecNames()` 由 `newOptions` 构造一次，`unary_server.go` 的每请求解析与 `connectnats.go` 的 `openPolicy()` 共用同一只读切片；此前两条路径每次都重建切片并逐个调用 `codec.Name()`。无 API 或线协议变化。
+
+### 证据
+
+- 默认规格 `34 gate(s), 48 mutation(s), 32 claim(s)`，新增 gate `publish-budget`、claim `C32` 与 4 条变异（`codec-names-per-call`、`end-max-payload-no-retry`、`unary-status-no-retry`、`unary-send-no-retry`）；默认与夜间证据在打 tag 的提交上重跑。
+
 ## [1.0.0] - 2026-12-10
 
 > **1.0.0（已发布）**：v1 线协议与 Go API 在本版本冻结，1.x 只发布兼容变更，不兼容留到 v2.x。预览期这一节叫 `[0.9.0]（未发布）`，随本版本改名，没有单独的 `v0.9.0` tag。证据由作者本地 `trustlab` 生成、可按需提供；route/leaf 拓扑、跨机器 WAN 与网络分区未验证，基准只覆盖 loopback/单机。

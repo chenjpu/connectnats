@@ -141,7 +141,7 @@ func (o *options) logMicroError(subject string, err error) {
 // logControlPublishFailure records a headers or end frame whose publish failed.
 // The peer will not learn why the call ended, so the record carries the stream,
 // procedure, frame kind, and publish error. It is a warning: the call is
-// already over and there is no retry.
+// already over and the one ErrMaxPayload retry, if any, has already run.
 func (o *options) logControlPublishFailure(streamID, procedure, kind string, err error) {
 	if o == nil || o.logger == nil {
 		return

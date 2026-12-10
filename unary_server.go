@@ -17,6 +17,7 @@ package connectnats
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"runtime/debug"
 	"strings"
@@ -120,10 +121,11 @@ type serverUnaryCall struct {
 	finishing    bool
 	err          error
 	publishedErr *connect.Error
-	// publishFailures counts terminal statuses that never reached the peer. The
-	// single-message form has no retry and no end-frame channel, so the failure
-	// is logged and counted instead of returned; the verdict itself stays in
-	// publishedErr so StreamEnded does not report a clean completion.
+	// publishFailures counts terminal statuses that never reached the peer,
+	// including a status that still failed after the single ErrMaxPayload retry.
+	// The single-message form has no end-frame channel left at that point, so
+	// the failure is logged and counted instead of returned; the verdict itself
+	// stays in publishedErr so StreamEnded does not report a clean completion.
 	publishFailures atomic.Int64
 
 	startedAt   time.Time
@@ -317,28 +319,45 @@ func (c *serverUnaryCall) finish(handlerErr error) {
 // writeStatus publishes one status response: the error code and message as
 // headers, plus the end-stream payload the frame path uses as its body, so
 // error details and debug info survive the single-message form.
+//
+// If the first publish exceeds the NATS maximum payload, the response is
+// rebuilt without handler metadata and trailers and with the code-only payload.
+// The status is the point of the call, so an oversized trailer must not leave
+// the peer waiting for its deadline.
 func (c *serverUnaryCall) writeStatus(err *connect.Error) error {
+	publishErr := c.publishStatusMessage(err, true)
+	if errors.Is(publishErr, nats.ErrMaxPayload) {
+		publishErr = c.publishStatusMessage(err, false)
+	}
+	return publishErr
+}
+
+// publishStatusMessage builds and publishes one status response. withTrailers
+// decides whether handler metadata and trailers ride along.
+func (c *serverUnaryCall) publishStatusMessage(err *connect.Error, withTrailers bool) error {
 	header := map[string][]string{}
 	setHeader(header, headerErrorCode, err.Code().String())
 	if message := err.Message(); message != "" {
 		setHeader(header, headerErrorMessage, truncateUTF8(message))
 	}
-	payload, encodeErr := encodeEndStream(err, nil, int(c.conn.MaxPayload()))
-	if encodeErr != nil {
-		payload = nil
+	var payload []byte
+	if withTrailers {
+		var encodeErr error
+		payload, encodeErr = encodeEndStream(err, nil, int(c.conn.MaxPayload()))
+		if encodeErr != nil {
+			payload = nil
+		}
+		c.writeTrailers(header)
+	} else {
+		payload = minimalEndPayload(err)
 	}
-	// Trailers travel as headers, exactly as they do on the success path; the
-	// body carries only the error so details and message survive. Metadata the
-	// wire cannot carry is dropped inside writeTrailers with a warning, so the
-	// status still reaches the peer.
-	c.writeTrailers(header)
 	return c.conn.PublishMsg(&nats.Msg{Subject: c.respInbox, Header: nats.Header(header), Data: payload})
 }
 
-// publishStatus writes one terminal status. A single-message call has no retry
-// and no end-frame channel, so a publish failure is logged and counted rather
-// than returned: the call is over either way, and an operator still needs to
-// know the peer never learned why.
+// publishStatus writes one terminal status. A single-message call has no
+// end-frame channel after its one ErrMaxPayload retry, so a publish failure is
+// logged and counted rather than returned: the call is over either way, and an
+// operator still needs to know the peer never learned why.
 func (c *serverUnaryCall) publishStatus(err *connect.Error) {
 	if pubErr := c.writeStatus(err); pubErr != nil {
 		c.publishFailures.Add(1)
@@ -425,12 +444,19 @@ func (c *serverUnaryCall) Send(msg any) error {
 		setHeaderBool(header, headerCompressed, true)
 	}
 	c.writeTrailers(header)
-	if err := c.conn.PublishMsg(&nats.Msg{
-		Subject: c.respInbox,
-		Header:  nats.Header(header),
-		Data:    payload,
-	}); err != nil {
-		return c.finishSend(mapPublishError(err))
+	publishErr := c.publishResponse(header, payload)
+	if errors.Is(publishErr, nats.ErrMaxPayload) {
+		// The response body is mandatory; response metadata and trailers are
+		// not. Retry once without them so the caller still gets the message.
+		header = map[string][]string{}
+		setHeader(header, headerContentEncoding, c.responseCoding)
+		if stats.CompressedSize > 0 {
+			setHeaderBool(header, headerCompressed, true)
+		}
+		publishErr = c.publishResponse(header, payload)
+	}
+	if publishErr != nil {
+		return c.finishSend(mapPublishError(publishErr))
 	}
 	c.mu.Lock()
 	c.sending = false
@@ -441,6 +467,15 @@ func (c *serverUnaryCall) Send(msg any) error {
 	c.info.SendStats = stats
 	c.mu.Unlock()
 	return nil
+}
+
+// publishResponse publishes the single response message.
+func (c *serverUnaryCall) publishResponse(header map[string][]string, payload []byte) error {
+	return c.conn.PublishMsg(&nats.Msg{
+		Subject: c.respInbox,
+		Header:  nats.Header(header),
+		Data:    payload,
+	})
 }
 
 // finishSend closes the publish window after a Send that did not reach the wire.

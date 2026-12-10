@@ -414,9 +414,8 @@ payload 为空（零长度）等价于「成功、无 trailer」，用于省略�
 2. `error` 存在但 `code` 缺省时，同样是 `CodeUnknown`，并保留 `message`。
 3. 客户端从 `end` 解出的错误 MUST 标记 `WithRemote()`（`connect.go:1068`），这样拦截器再次 scrub 时不会把它当成本地 handler 的错误外泄。
 4. 服务端 MUST 先对 handler 错误做 scrub（见 design.md §6.4），再序列化；MUST NOT 把本地错误的 message 原样透出给非本进程的调用方。
-5. 若序列化结果超过 `max_payload`，服务端 MUST 按以下顺序降级，并在本地日志记录完整内容：
-   1. 去掉 `error.details`；
-   2. 仍超限则去掉 `metadata` 与 `error.message`，**保留原 `error.code`**；只有 code 的载荷仍放不下时该响应无法发送（发布失败按 `max_payload` 处理）。
+5. 服务端 MUST 先按 payload 预算降级：序列化结果超过 `max_payload` 时，依次去掉 `error.details`，再去掉 `metadata` 与 `error.message`（**保留原 `error.code`**），并在本地日志记录完整内容。降级后的载荷仍放不下时该响应无法发送。
+   NATS 的实际上限按 `len(payload)+len(serialized headers)` 计，编码阶段只能看到 payload，因此首次发布仍可能以 `ErrMaxPayload` 失败。此时服务端 MUST 用最小载荷再发布一次：错误响应只保留 `error.code`，成功响应发空载荷；仍失败才按发布失败处理（WARN + 计数）。
    这是本协议中唯一可能丢失 trailer 与 message 的情况，且对客户端可见（`code` 保持原值，`message` 为空）。MUST NOT 把 code 改成 `resource_exhausted`，否则调用方会误判为资源问题而不是原始业务错误。
 6. 接收方 MUST NOT 因为 payload 中的未知 JSON 字段而失败（向前兼容）。
 7. `metadata` 的 key MUST 已 canonicalize；`-Bin` 后缀的值 MUST 是 base64（同 §6.3）。
@@ -669,9 +668,9 @@ server: ← end
 - 客户端收到 `end` 或本地 abort 后，reader 在终止路径内立即停止并把该 `streamToken` 从 `Transport` 的池路由表移除。此后到达的帧由 demux 丢弃，`Receive` 不会看到，也不会计数；已入队的 pending 仍按 §12.1 的 `Receive` 语义读完。
 - 服务端 `finalize` 发布 `end`、收到 `cancel`、deadline、keepalive 或 `Shutdown` 之后，`cleanup` 把该调用从实例池的路由表移除；池订阅本身仍在，但此后到达的帧在 demux 处被丢弃，同样不可见。
 - 服务端还存在一个**路由已移除之前**的窗口：`end` 已发布或已进入 `terminating`，但 reader 仍可能收到已入队的帧。`handleInbound` 在入口处直接丢弃这些帧并计入内部 `lateFrames`；它们不推进接收窗口、不增加 pending、不触发任何指标。路由移除之后到达的帧仍由 demux 丢弃且不计数（那属于 NATS 层，不能算作传输层指标）。
-- `end`/`headers` 这类终结帧发布失败时，调用仍然结束（没有重试），但会记一条 WARN（`connectnats: failed to publish a control frame`，含 stream、procedure、帧类型与错误）并计入内部 `publishFailures`，解释对端为何没看到终止帧。
-- 单消息一元没有帧通道：唯一响应发布失败时记同一条 WARN（`frame=status`），由该调用自己计数。`StreamEnded` 仍报 handler 的终态，发布失败只体现为 WARN 与计数，不改变对端可见行为。
-- 一元响应的 `Connect-Res-*` 与 `Connect-Trailer-*` 无法表示为 header 时（名字非法，或值含 CR/LF/NUL），逐条丢弃并记一条 WARN（`connectnats: dropping unrepresentable response metadata`，含 `kind`、`name` 与原因），响应本身照发。这与帧路径丢弃非法 trailer 键的取向一致，也避免把 handler 的命名错误报成调用方的 `InvalidArgument`。
+- `end`/`headers` 这类终结帧发布失败时，调用仍然结束。`end` 在 `ErrMaxPayload` 时会先用 code-only 载荷重试一次（§7.2 规则 5）；重试仍失败、或失败原因不是超限时，记一条 WARN（`connectnats: failed to publish a control frame`，含 stream、procedure、帧类型与错误）并计入内部 `publishFailures`，解释对端为何没看到终止帧。
+- 单消息一元没有帧通道：唯一响应发布失败时记同一条 WARN（`frame=status`），由该调用自己计数。首次发布若报 `ErrMaxPayload`，状态响应与成功响应都会先去掉 metadata/trailer 重试一次（状态保留 code 与 message，成功响应保留正文）；重试仍失败才 WARN + 计数。`StreamEnded` 仍报 handler 的终态，降级只改变对端看到的内容，不改变调用结果。
+- 一元响应的 `Connect-Res-*` 与 `Connect-Trailer-*` 无法表示为 header 时（名字非法，或值含 CR/LF/NUL），逐条丢弃并记一条 WARN（`connectnats: dropping unrepresentable response metadata`，含 `kind`、`name` 与原因）；若整条消息因这些 header 超过 `max_payload`，则整体去掉 metadata/trailer 后重试一次（§7.2 规则 5），响应本身照发。这与帧路径丢弃非法 trailer 键的取向一致，也避免把 handler 的命名错误报成调用方的 `InvalidArgument`。
 - `opening` 阶段的取消不是迟到帧：按 §10.5 的宽限期处理，宽限期内收到 `ready` 仍会发布 `cancel`。
 
 `lateFrames` 与 `publishFailures` 目前是内部计数，不对外暴露 API；1.0 只冻结日志消息与字段名（含 `stream`、`procedure`、`frame`，以及元数据丢弃记录的 `kind`、`name` 与 `error`），不冻结计数方法。

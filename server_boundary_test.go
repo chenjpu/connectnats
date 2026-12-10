@@ -24,6 +24,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"github.com/chenjpu/connectnats/internal/natstest"
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 )
 
@@ -89,6 +90,65 @@ func TestEndPublishFailureIsLoggedAndCounted(t *testing.T) {
 	)
 	if strings.Contains(logs.String(), "frame=headers") {
 		t.Fatalf("headers were flushed, so no headers failure should be logged:\n%s", logs.String())
+	}
+}
+
+// TestEndPublishRetriesWithoutTrailerOnMaxPayload shrinks the server's maximum
+// payload so the trailer-bearing end frame is rejected on payload plus header
+// size. The retry must still deliver the original code in a code-only payload.
+func TestEndPublishRetriesWithoutTrailerOnMaxPayload(t *testing.T) {
+	t.Parallel()
+	const maxPayload = 512
+	conn, _ := natstest.RunServerWithOptions(t, func(options *server.Options) {
+		options.MaxPayload = maxPayload
+	})
+	const inbox = "test.end.retry"
+	sub, err := conn.SubscribeSync(inbox)
+	if err != nil {
+		t.Fatalf("SubscribeSync: %v", err)
+	}
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+
+	final := connect.NewError(connect.CodeNotFound, "boom")
+	// Size the trailer so the payload alone fits under the limit while payload
+	// plus the serialized frame header does not.
+	empty := &connect.Header{}
+	empty.Set("X-Fat", "")
+	emptyPayload, err := encodeEndStream(final, empty, 0)
+	if err != nil {
+		t.Fatalf("encode empty trailer: %v", err)
+	}
+	trailer := &connect.Header{}
+	trailer.Set("X-Fat", strings.Repeat("t", maxPayload-8-len(emptyPayload)))
+
+	stream := &serverStream{
+		conn:      conn,
+		opts:      &options{},
+		service:   &Service{},
+		info:      &connect.CallInfo{},
+		streamID:  "end-retry",
+		spec:      connect.Spec{Procedure: testPingProcedure},
+		respInbox: inbox,
+		ctx:       context.Background(),
+		cancel:    func() {},
+	}
+	if err := stream.publishEndLocked(final, trailer); err != nil {
+		t.Fatalf("publishEndLocked: %v", err)
+	}
+
+	msg, err := sub.NextMsg(2 * time.Second)
+	if err != nil {
+		t.Fatalf("no end frame after the retry: %v", err)
+	}
+	decoded, gotTrailer, err := decodeEndStream(msg.Data)
+	if err != nil {
+		t.Fatalf("decode end frame: %v", err)
+	}
+	if decoded == nil || decoded.Code() != connect.CodeNotFound {
+		t.Fatalf("decoded = %v, want NotFound", decoded)
+	}
+	if gotTrailer.Len() != 0 {
+		t.Fatalf("oversized trailer survived: %v", gotTrailer.All())
 	}
 }
 

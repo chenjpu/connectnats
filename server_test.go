@@ -361,6 +361,24 @@ func TestOptionsDefaults(t *testing.T) {
 	}
 }
 
+// TestCodecNamesAreCached pins N10: the registered names are built once by
+// newOptions, so neither a unary request nor an open frame rebuilds the slice.
+func TestCodecNamesAreCached(t *testing.T) {
+	t.Parallel()
+	opts, err := newOptions(nil)
+	if err != nil {
+		t.Fatalf("newOptions: %v", err)
+	}
+	first := opts.codecNames()
+	second := opts.codecNames()
+	if len(first) == 0 || len(first) != len(second) {
+		t.Fatalf("codecNames = %v / %v", first, second)
+	}
+	if &first[0] != &second[0] {
+		t.Fatal("codecNames rebuilt the slice on every call")
+	}
+}
+
 // serverCallCapture records what the handler observed, so assertions happen on
 // the test goroutine rather than the handler's.
 type serverCallCapture struct {

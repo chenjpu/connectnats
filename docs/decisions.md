@@ -1802,3 +1802,26 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - `go install .../example/server@latest` 与 `@main` 都不行：父模块已有 `v1.0.0`，`@latest` 会选中父模块，报「does not contain package」；走 `@main` 时又会因为示例 `go.mod` 带 `replace` 而被 `go install` 拒绝（replace 会让模块被解释成与主模块不同的样子）。因此「装示例」只有一条可靠路径，就是 `cd example && go run ./server`，与「后果」里的前提一致。
 
 `tools/` 侧实测相反，可以钉版本：`go install github.com/chenjpu/connectnats/tools/cmd/connectnats-vet@v1.0.0` 走 `tools/v1.0.0` 标签解析为 `github.com/chenjpu/connectnats/tools v1.0.0` 并安装成功，`tools/README.md` 的示例已从 `@latest` 改为 `@v1.0.0`。
+
+---
+
+## ADR-053 发布预算按 payload+header 计；超限后降级重试一次，codec 名构造期缓存
+
+**背景**：1.0.0 发布后确认两项遗留。其一（N10）：`codecNames()` 每次调用都新建切片并逐个调用 `codec.Name()`，一元请求（`unary_server.go` 的 `newServerUnaryCall`）与每个 open 帧（`connectnats.go` 的 `openPolicy()`）都走它；`compressionList` 早已在 `newOptions` 构造期缓存，codec 侧漏了。其二：`encodeEndStream` 只用 `MaxPayload()` 比较 JSON payload 长度，不含 NATS 的帧头开销；nats.go 的预检是 `len(data)+len(hdr)`。因此 trailer 落在 `max_payload` 与 `max_payload-header` 之间时，编码器认为放得下，`PublishMsg` 却报 `ErrMaxPayload`；`publishEndLocked`、一元 `writeStatus` 与一元成功 `Send` 都只发布一次，对端收不到终态，只能等自己的 deadline。此前文档把它写成「发布失败只记 WARN + 计数」，对端可见行为是「什么都没有」。
+
+**决策**：
+
+1. **codec 名构造期缓存**：`options` 增加 `codecList`，由 `newOptions` 调用 `buildCodecNames()` 生成一次；`codecNames()` 返回该只读切片。一元请求与 open 帧共用，行为不变，只去掉每请求分配。
+2. **end 帧重试**：`publishEndLocked` 首次发布报 `ErrMaxPayload` 时，用 `minimalEndPayload(err)` 再发一次——错误只保留原 `error.code`，成功发空载荷。仍失败才记 WARN + `publishFailures`。
+3. **一元状态重试**：`writeStatus` 首次报 `ErrMaxPayload` 时，重建不带 `Connect-Res-*`/`Connect-Trailer-*` 的 header，并用 code-only 正文再发一次；保留 code 与 message。
+4. **一元成功响应重试**：`Send` 首次报 `ErrMaxPayload` 时，去掉 metadata/trailer 重发，保留正文与编码 header。
+5. **只重试一次**：重试不是循环；`max_payload` 小于约 30 字节（连 `{"error":{"code":"..."}}` 都放不下）时行为与之前一致，发布失败并计数。非 `ErrMaxPayload` 的错误不重试。
+6. **规范口径**：`protocol.md` §7.2 规则 5 与 §12.4、`design.md` §6.2/§9、README「已知限制」统一写成「预算按 `len(data)+len(headers)` 计；首次发布超限时用最小载荷重试一次」。
+
+**证据**：`TestCodecNamesAreCached`（同一底层数组）、`TestEndPublishRetriesWithoutTrailerOnMaxPayload`（payload 恰好放得下、payload+header 放不下，断言 code 到达且 trailer 被丢）、`TestUnaryStatusRetriesWithoutMetadataOnMaxPayload`（状态 code 到达、trailer 消失）、`TestUnarySendRetriesWithoutTrailersOnMaxPayload`（一元成功正文到达、trailer 消失）。`trustlab` 新增 gate `publish-budget`、claim `C32` 与 4 条变异（`codec-names-per-call`、`end-max-payload-no-retry`、`unary-status-no-retry`、`unary-send-no-retry`），四条变异全杀；默认规格为 34 gate / 48 mutation / 32 claim。四项本地门禁（`gofmt`、`go vet`、`golangci-lint` 0 issue、`go test -race`）在补丁提交上全绿。
+
+**做不到的部分**：重试只覆盖 `ErrMaxPayload`；连接关闭、权限拒绝等失败仍只记 WARN + 计数。降级会丢掉 trailer 与 message（状态保留 message），客户端无法区分「服务端没写」与「被降级丢弃」——这与 1.0.0 的 §7.2 规则一致，不新增线字段。`max_payload` 小到连 code 都放不下时没有可用信号。证据仍只来自单机 loopback 与缩小 `max_payload` 的进程内 broker。
+
+**已否决**：在 `encodeEndStream` 里精确扣除 NATS 序列化后的 header 长度（要复制 nats.go 的 header 编码，且 `nats.Header` 的序列化细节不是本库的契约）；把降级做成循环重试（每次只少一个字段，收益有限且会放大失败路径）；把 code 改成 `resource_exhausted`（调用方会误判为资源问题，早前 ADR 已否决）；为一元成功响应保留 trailer 而丢弃正文（正文是调用结果，不能丢）。
+
+**后果**：1.0.1 是兼容补丁，不改线协议、Go API 或默认值；1.0.0 与 1.0.1 可混用。`codecNames()` 的返回值为共享只读切片，内部调用方不得修改；这是一条内部约定，不新增公开 API。

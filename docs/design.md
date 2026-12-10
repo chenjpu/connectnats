@@ -511,7 +511,7 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 
 > `Server.Call` 的签名是 `Call(ctx, procedure string, info *CallInfo, stream ServerStream) error`（`connect.go:348`）——不接收 `Spec`，`CallInfo` 由传输层构造。`Procedure` 必须与 `CallInfo.Spec.Procedure` 一致。
 
-**单消息一元**不进入上述步骤：`dispatchUnary` 直接在方法 subject 的 queue group 回调里校验请求 header（版本、`Connect-Procedure`、`Connect-Stream-Type`、codec/编码与 `Reply` 合法性）、占用并发名额、构造 `CallInfo` 并调用 `server.Call`；handler 的 `Send` 或错误被写成那条唯一响应，然后释放名额与 `cancelRoutes` 条目。它没有 `ready`、`routeToken`、`reqInbox`、credit 或 keepalive。这条唯一响应没有重试，也没有 end 帧通道：发布失败不改变对端可见行为，但会写一条 `msgPublishFailure` WARN 并计入该调用的发布失败数，`StreamEnded` 仍报 handler 的终态。响应元数据里无法表示为 header 的条目（名字非法，或值含 CR/LF/NUL）逐条丢弃并记 WARN，响应照发。
+**单消息一元**不进入上述步骤：`dispatchUnary` 直接在方法 subject 的 queue group 回调里校验请求 header（版本、`Connect-Procedure`、`Connect-Stream-Type`、codec/编码与 `Reply` 合法性）、占用并发名额、构造 `CallInfo` 并调用 `server.Call`；handler 的 `Send` 或错误被写成那条唯一响应，然后释放名额与 `cancelRoutes` 条目。它没有 `ready`、`routeToken`、`reqInbox`、credit 或 keepalive。这条唯一响应没有 end 帧通道；首次发布若报 `ErrMaxPayload`，先去 metadata/trailer 重试一次（状态保留 code 与 message，成功响应保留正文），重试仍失败才写一条 `msgPublishFailure` WARN 并计入该调用的发布失败数，`StreamEnded` 仍报 handler 的终态。响应元数据里无法表示为 header 的条目（名字非法，或值含 CR/LF/NUL）逐条丢弃并记 WARN，响应照发。
 
 ### 6.3 ServerStream
 
@@ -824,12 +824,12 @@ handler 返回 → 发 `end` → 从实例池移除该调用的路由。客户�
 | handler 发送多条响应（一元） | 首条已发布，第二条 `Send` 返回 `io.EOF`；单消息形态无法回写 cardinality 错误 |
 | handler `*connect.Error` | 原样 |
 | server 并发超限 | `ResourceExhausted` |
-| `end` 序列化超过 `max_payload` | 按 protocol.md §7.2 两步降级：先丢 details，仍超限则去 metadata 与 message 并保留原 code |
+| `end` 序列化超过 `max_payload` | 按 protocol.md §7.2 两步降级：先丢 details，仍超限则去 metadata 与 message 并保留原 code；首次发布仍报 `ErrMaxPayload` 时用 code-only 载荷再试一次 |
 | 客户端消失/keepalive 超时 | 服务端本地 `Canceled`，无需回帧 |
 
 ### 9.2 终止载荷
 
-`end` 的 payload 就是 connect 的 end-stream message：`{"error": {...}, "metadata": {...}}`。规范见 [protocol.md](protocol.md) §7。超限时的降级顺序（先丢 `details`，再去 `metadata`/`message`、保留原 code）也在那里定义，实现不得自行发挥。
+`end` 的 payload 就是 connect 的 end-stream message：`{"error": {...}, "metadata": {...}}`。规范见 [protocol.md](protocol.md) §7。超限时的降级顺序（先丢 `details`，再去 `metadata`/`message`、保留原 code）与发布失败后的 code-only 重试也在那里定义，实现不得自行发挥。
 
 ### 9.3 客户端错误标记
 

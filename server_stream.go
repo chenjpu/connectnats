@@ -824,9 +824,10 @@ func (s *serverStream) finalize(handlerErr error) {
 	})
 }
 
-// logControlPublishFailure records a terminal or headers frame that never
-// reached the peer. The end frame has no retry: the call is over either way, so
-// the failure is logged and counted rather than returned.
+// logControlPublishFailure records a headers or end frame that never reached
+// the peer, including an end frame that still failed after the single
+// ErrMaxPayload retry in publishEndLocked. The call is over either way, so the
+// failure is logged and counted rather than returned.
 func (s *serverStream) logControlPublishFailure(kind string, err error) {
 	if err == nil {
 		return
@@ -843,6 +844,13 @@ func (s *serverStream) publishEndLocked(err *connect.Error, trailer *connect.Hea
 	}
 	frame := newFrame(frameEnd)
 	publishErr := s.publishRawLocked(s.respInbox, frame, payload)
+	if errors.Is(publishErr, nats.ErrMaxPayload) {
+		// encodeEndStream sizes the payload alone, but nats.go rejects on the
+		// payload plus the serialized headers. The trailer is the only optional
+		// part left, so retry once with the code-only payload: the caller can
+		// still branch on the code instead of waiting for its deadline.
+		publishErr = s.publishRawLocked(s.respInbox, frame, minimalEndPayload(err))
+	}
 	if publishErr == nil {
 		s.endSent = true
 		s.endErr = err

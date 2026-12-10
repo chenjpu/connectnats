@@ -92,6 +92,11 @@ type options struct {
 	metrics               Metrics
 	micro                 *microConfig
 
+	// codecList is derived once from codecs by newOptions. The unary request
+	// path and every open frame both validate against the registered names, so
+	// rebuilding the slice per request was pure garbage. Callers must treat it
+	// as read-only.
+	codecList []string
 	// compressionList is derived once from compressors by newOptions. Every
 	// publish advertises it and every open validates against it, so rebuilding
 	// the slice per call was pure garbage. Callers must treat it as read-only.
@@ -133,6 +138,7 @@ func newOptions(opts []Option) (*options, error) {
 	if err := settings.validate(); err != nil {
 		return nil, err
 	}
+	settings.codecList = settings.buildCodecNames()
 	settings.compressionList = settings.buildCompressionNames()
 	if joined, ok := headerListValue(settings.compressionList); ok {
 		settings.acceptEncoding = []string{joined}
@@ -279,8 +285,15 @@ func (o *options) codec(name string) connect.Codec {
 	return nil
 }
 
-// codecNames returns the registered codec names in registration order.
+// codecNames returns the registered codec names in registration order. The
+// result is precomputed by newOptions and shared, so callers must treat it as
+// read-only.
 func (o *options) codecNames() []string {
+	return o.codecList
+}
+
+// buildCodecNames is the one-time construction behind codecNames.
+func (o *options) buildCodecNames() []string {
 	names := make([]string, 0, len(o.codecs))
 	for _, codec := range o.codecs {
 		names = append(names, codec.Name())

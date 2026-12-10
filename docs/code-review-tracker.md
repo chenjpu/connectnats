@@ -563,3 +563,26 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 验证：`TestUnaryStatusPublishFailureIsLoggedAndCounted`、`TestUnaryTrailerNameFailureKeepsStatus`、`TestUnarySecondResponseIsCounted`；`trustlab` 规格锚点因 `log.go` 出现两处相同片段而改为带 `msgProtocolError` 前缀的唯一锚点（变异数不变，仍 39）。
 
 第四轮补充：`TestUnaryResponseMetadataIsDropped`、`TestPanicLogIsBounded`；`TestUnaryTrailerNameFailureKeepsStatus` 改为断言 `msgDroppedMetadata`。未修观察（记录在 `decisions.md`）：`cancelFromPeer` 不检查 `finishing`；运行时拒绝的 WARN 里 `stream` 可为空。
+
+---
+
+## 10. 1.0.1 补丁：发布预算与 codec 名缓存（2026-12-10）
+
+1.0.0 发布后复核遗留项，确认两条并修在 1.0.1（ADR-053）。线协议、Go API 与默认值都不变。
+
+| 项 | 内容 |
+|---|---|
+| N10（P2，性能） | `codecNames()` 每次调用都新建切片并逐个调用 `codec.Name()`；一元请求（`newServerUnaryCall`）与每个 open 帧（`openPolicy()`）都走它。修法：`options` 增加 `codecList`，`newOptions` 调用 `buildCodecNames()` 生成一次，`codecNames()` 返回共享只读切片；`compressionList` 早已如此，本次补齐 codec 侧 |
+| P-1（P1，可达性） | `encodeEndStream` 只用 `MaxPayload()` 比较 payload 长度，不含 NATS 的帧头开销（nats.go 预检 `len(data)+len(hdr)`）。trailer 落在 `max_payload` 与 `max_payload-header` 之间时编码器认为放得下，`PublishMsg` 却报 `ErrMaxPayload`，而 `publishEndLocked` 只发一次，对端收不到终态只能等 deadline |
+| P-2（P1，可达性） | 一元状态（`writeStatus`）与一元成功响应（`Send`）同样只发布一次；`ErrMaxPayload` 时调用方收不到 code 或正文 |
+| N11（P3，性能） | `decodeMetadata` 对每条消息遍历一遍 header，用前缀判断 `Connect-Res-*`/`Connect-Trailer-*` 等。评审记为未处理；复核后**不修**：这一遍同时完成元数据拷贝与方向校验（错方向是协议错误），去掉它等于去掉检查；剩余成本只是对非元数据 header 的 `HasPrefix`，且每条消息只扫一次，没有 profile 证据前不值得引入索引 |
+
+状态：N10 与 P-1/P-2 已修（2026-12-10）。`publishEndLocked`、`writeStatus` 与 `Send` 在首次发布报 `ErrMaxPayload` 时各降级重试一次：`end` 与状态用 `minimalEndPayload(err)` 保留原 `error.code`（状态还保留 message），成功响应去掉 metadata/trailer 但保留正文。只重试一次，非 `ErrMaxPayload` 不重试，code-only 仍放不下时行为与之前一致（WARN + 计数）。
+
+验证：`TestCodecNamesAreCached`、`TestEndPublishRetriesWithoutTrailerOnMaxPayload`、`TestUnaryStatusRetriesWithoutMetadataOnMaxPayload`、`TestUnarySendRetriesWithoutTrailersOnMaxPayload`（均用 `natstest.RunServerWithOptions` 缩小 `server.Options.MaxPayload`）。`trustlab` 新增 gate `publish-budget`、claim `C32` 与 4 条变异（`codec-names-per-call`、`end-max-payload-no-retry`、`unary-status-no-retry`、`unary-send-no-retry`），四条全杀；默认规格 34 gate / 48 mutation / 32 claim。
+
+文档同步：`protocol.md` §7.2 规则 5 与 §12.4、`design.md` §6.2/§9、README「已知限制」与 CHANGELOG `[1.0.1]` 统一写成「预算按 `len(data)+len(headers)` 计；首次发布超限时用最小载荷重试一次」。
+
+剩余盲区：重试只覆盖 `ErrMaxPayload`；降级后客户端无法区分「服务端没写 trailer」与「被降级丢弃」；`max_payload` 小于约 30 字节时无可用信号；`rejectUnary`（请求还没成为调用时的协议拒绝）仍只发布一次，失败只记 WARN；证据仍只来自单机 loopback 与进程内 broker。
+
+复杂度口径：库内非测试函数 ≥15 的有 7 个（`options.validate` 28、`keepaliveLoop.step` 25、`unaryCall.Receive` 24、`dispatchUnary` 22、`Mount` 20、`handleReady` 18、`dispatch` 16）；把 `example/` 的 `client.run`（20）与 `otel.run`（16）也算进来才是 9 个。引用这个数字时需注明范围。

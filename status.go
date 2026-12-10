@@ -99,6 +99,18 @@ func encodeEndStream(err *connect.Error, trailer *connect.Header, limit int) ([]
 	return payload, nil
 }
 
+// minimalEndPayload returns the smallest end payload that still carries the
+// verdict: an empty payload for success, or the original code with no message,
+// details, or metadata. The publish paths use it when nats.go rejects the sized
+// payload because it counts the serialized headers too.
+func minimalEndPayload(err *connect.Error) []byte {
+	payload, encodeErr := encodeEndStream(err, nil, 1)
+	if encodeErr != nil {
+		return []byte(`{"error":{"code":"internal"}}`)
+	}
+	return payload
+}
+
 // decodeEndStream parses an end payload. An empty payload means a clean
 // termination with no trailer. Errors decoded from the payload are marked
 // remote, so a client's interceptors cannot mistake a peer's message for a

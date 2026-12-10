@@ -17,12 +17,14 @@ package connectnats
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect/v2"
 	"github.com/chenjpu/connectnats/internal/natstest"
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 )
 
@@ -156,6 +158,56 @@ func TestUnaryResponseMetadataIsDropped(t *testing.T) {
 	}
 	for _, kind := range []string{"kind=header", "kind=trailer"} {
 		requireLogged(t, logs.String(), `msg="`+msgDroppedMetadata+`"`, kind)
+	}
+}
+
+// TestUnaryStatusRetriesWithoutMetadataOnMaxPayload shrinks the maximum payload
+// so the trailer-bearing status is rejected, then checks that the code still
+// reaches the peer and the trailer is gone.
+func TestUnaryStatusRetriesWithoutMetadataOnMaxPayload(t *testing.T) {
+	t.Parallel()
+	const maxPayload = 512
+	conn, _ := natstest.RunServerWithOptions(t, func(options *server.Options) {
+		options.MaxPayload = maxPayload
+	})
+	const inbox = "test.unary.status.retry"
+	sub, err := conn.SubscribeSync(inbox)
+	if err != nil {
+		t.Fatalf("SubscribeSync: %v", err)
+	}
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+
+	call := &serverUnaryCall{
+		conn:      conn,
+		opts:      &options{},
+		info:      &connect.CallInfo{},
+		streamID:  "unary-status-retry",
+		spec:      connect.Spec{Procedure: testPingProcedure},
+		respInbox: inbox,
+		ctx:       context.Background(),
+		cancel:    func() {},
+	}
+	call.info.ResponseTrailer().Set("X-Fat", strings.Repeat("t", maxPayload))
+
+	if err := call.writeStatus(errorf(connect.CodeNotFound, "boom")); err != nil {
+		t.Fatalf("writeStatus: %v", err)
+	}
+	msg, err := sub.NextMsg(2 * time.Second)
+	if err != nil {
+		t.Fatalf("status did not arrive: %v", err)
+	}
+	if got := msg.Header.Get(headerErrorCode); got != connect.CodeNotFound.String() {
+		t.Fatalf("%s = %q, want %q", headerErrorCode, got, connect.CodeNotFound.String())
+	}
+	if got := msg.Header.Get(headerTrailerPrefix + "X-Fat"); got != "" {
+		t.Fatalf("oversized trailer survived: %q", got)
+	}
+	decoded, _, err := decodeEndStream(msg.Data)
+	if err != nil {
+		t.Fatalf("decode status body: %v", err)
+	}
+	if decoded == nil || decoded.Code() != connect.CodeNotFound {
+		t.Fatalf("decoded = %v, want NotFound", decoded)
 	}
 }
 

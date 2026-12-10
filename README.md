@@ -9,9 +9,9 @@
 
 ## 状态
 
-> **1.0.0（已发布，2026-12-10）。**
+> **1.0.1（已发布，2026-12-10）。**
 >
-> 线协议只有 `Connect-Protocol-Version: 1` 一个版本，帧格式与 header 已冻结；1.0.0 是第一份公开规范。不兼容变更留到 v2.x；1.x 不维护双版本、不做能力协商。**1.0.0 同时冻结 Go API 与选项默认值：1.x 内只做兼容变更，升级前看 [CHANGELOG.md](CHANGELOG.md)。** 升级细节与未验证项（route/leaf 拓扑、跨机器 WAN、网络分区）见同一份 CHANGELOG 的「升级说明」。
+> 线协议只有 `Connect-Protocol-Version: 1` 一个版本，帧格式与 header 已冻结；1.0.0 是第一份公开规范，1.0.1 是它的兼容补丁（发布预算降级重试与 codec 名缓存）。不兼容变更留到 v2.x；1.x 不维护双版本、不做能力协商。**1.0.0 同时冻结 Go API 与选项默认值：1.x 内只做兼容变更，升级前看 [CHANGELOG.md](CHANGELOG.md)。** 升级细节与未验证项（route/leaf 拓扑、跨机器 WAN、网络分区）见同一份 CHANGELOG 的「升级说明」。
 
 CI 与 nightly 的运行记录见 [Actions](https://github.com/chenjpu/connectnats/actions)；发版门禁见 [`docs/v1.0-release-checklist.md`](docs/v1.0-release-checklist.md)。未验证：route/leaf 跨主机、网络分区、跨机器 WAN RTT，以及网关对 `_cancel.>` 的限流。
 
@@ -29,10 +29,10 @@ CI 与 nightly 的运行记录见 [Actions](https://github.com/chenjpu/connectna
 ## 快速开始
 
 ```bash
-go get github.com/chenjpu/connectnats@v1.0.0
+go get github.com/chenjpu/connectnats@v1.0.1
 ```
 
-1.0.0 是第一份冻结版本；1.x 只发布兼容变更，不兼容留到 v2.x（[CHANGELOG.md](CHANGELOG.md)）。
+1.0.0 是第一份冻结版本，1.0.1 是兼容补丁；1.x 只发布兼容变更，不兼容留到 v2.x（[CHANGELOG.md](CHANGELOG.md)）。
 
 客户端与服务端（完整可运行示例见 [`example/`](example/README.md)）。先 `Register`、再 `Mount`：
 
@@ -186,7 +186,7 @@ core NATS 是 at-most-once，传输层无法判断业务是否已执行。调用
 ## 已知限制与非目标
 
 - **at-most-once**：core NATS 不重传，不做断点续传；需要可靠投递时用 JetStream 或应用层确认。
-- **单条消息 ≤ `max_payload`**：超出映射为 `ResourceExhausted`，v1 不做分块。`end` 超限时先丢 `details`，再 `metadata`、`message`，保留原 `code`；完整错误只留服务端日志。
+- **单条消息 ≤ `max_payload`**：超出映射为 `ResourceExhausted`，v1 不做分块。`end` 超限时先丢 `details`，再 `metadata`、`message`，保留原 `code`；首次发布仍因 payload+header 超限时用 code-only 载荷重试一次。完整错误只留服务端日志。
 - **一元是单消息形态**：handler 不 `Send` 时服务端报 `Unimplemented`；`Send` 第二条被丢弃并返回 `io.EOF`，客户端看到第一条成功响应。connecthttp 是在客户端发现多条响应时才报 `Unimplemented`，这里无法回写该判定。
 - **负载均衡按调用分**：一元逐次经 queue group，流一旦 `open` 就粘在接单实例；无订阅者时 nats-server 回 `503`，映射为 `Unavailable`。
 - **拦截器不要假设 HTTP 字段**：`CallInfo.Protocol` 是 `nats`，`PeerAddr` 为空，`TransportInfo` 是 `*ClientInfo` / `*ServerInfo`；详见 [`docs/design.md`](docs/design.md)。
