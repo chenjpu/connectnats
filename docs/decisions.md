@@ -1741,6 +1741,8 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 **后果**：1.0.0 的 Release 证据与 tag 一一对应；仓库里的锚点文档比 tag 晚一个提交，这是有意的。后续任何 `*.go` 改动都要按新版本重出证据，不能把旧证据补记到 1.0.0。
 
+**补记（2026-12-10，1.0.0 实际执行结果）**：上面「证据」里「`2134cf5..753e77f` 只有本地门禁、§2 锚点未动」是登记时的状态，冻结时已按本条重锚。`v1.0.0` 指向 `f99c39f511cd`，它的 `ci` run `48441181411` 与 `nightly` run `48441191333` 都是 success 且 `head_sha` 就是该提交（`nightly` 用 `workflow_dispatch` 触发，没有退回到定时或 `push` 路径）。两份证据 `20261210T003158Z-f99c39f511cd` / `20261210T005702Z-f99c39f511cd` 的 `source` 同为 `sha256:dcaf4c36…`。锚点文档（发布清单 §2 与本节所在的 §3.1 记录）落在 tag 之后的提交里。
+
 ## ADR-050 `StreamTracker` 放进主包，作为 1.0 的标准交付
 
 **背景**：`Metrics` 的 `StreamStarted`/`StreamEnded` 天然成对，但每个用例都得自己记住比对。评估「调用方忘 `Close`」时确认：库只能把泄漏变成有界且可观测（`WithMaxConcurrentCalls` → `ResourceExhausted`、`Shutdown` 的 residue 计数），`go vet` 与 `golangci-lint` 都不认识「流必须 Close」。因此需要一个测试期断言，把「开了流没关」变成用例失败。
@@ -1793,3 +1795,10 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **已否决**：继续留在主 module（旧理由已被独立门禁解决）；把 `internal/natstest` 也拆出去（测试需要包内访问，`nats-server` 只是测试依赖，拆出的收益小于维护成本）；提交 `go.work`（会把多模块构建状态与证据树耦合，收益主要在 IDE，用 `replace` 已足够）。
 
 **后果**：库的依赖图净减 11 条 require；示例的所有命令必须以 `cd example` 为前提（README、`example/README.md`、`observability.md` 已改）；CI 多一个 `examples` job；冻结证据多一条 `examples-checks` 门禁。ADR-051 的 dogfood 范围相应调整为「主模块零告警，示例由 `examples-checks` 单独跑同一工具」，历史记录不改。
+
+**补记（2026-12-10，发布后实测）**：第 5 条的措辞在 `v1.0.0` 打出来之后不再准确，两件事需要分开说。
+
+- `go get github.com/chenjpu/connectnats/example@main` 解析为伪版本（`v0.0.0-20261210002704-f99c39f511cd`），说明示例模块以 `main` 提供这条路可行。
+- `go install .../example/server@latest` 与 `@main` 都不行：父模块已有 `v1.0.0`，`@latest` 会选中父模块，报「does not contain package」；走 `@main` 时又会因为示例 `go.mod` 带 `replace` 而被 `go install` 拒绝（replace 会让模块被解释成与主模块不同的样子）。因此「装示例」只有一条可靠路径，就是 `cd example && go run ./server`，与「后果」里的前提一致。
+
+`tools/` 侧实测相反，可以钉版本：`go install github.com/chenjpu/connectnats/tools/cmd/connectnats-vet@v1.0.0` 走 `tools/v1.0.0` 标签解析为 `github.com/chenjpu/connectnats/tools v1.0.0` 并安装成功，`tools/README.md` 的示例已从 `@latest` 改为 `@v1.0.0`。

@@ -15,7 +15,7 @@
 ## 用法
 
 ```sh
-go install github.com/chenjpu/connectnats/tools/cmd/connectnats-vet@latest
+go install github.com/chenjpu/connectnats/tools/cmd/connectnats-vet@v1.0.0
 
 go vet ./...                                     # 标准检查，照常跑
 go vet -vettool=$(which connectnats-vet) ./...   # 本模块的检查

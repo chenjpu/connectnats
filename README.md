@@ -29,8 +29,10 @@ CI 与 nightly 的运行记录见 [Actions](https://github.com/chenjpu/connectna
 ## 快速开始
 
 ```bash
-go get github.com/chenjpu/connectnats
+go get github.com/chenjpu/connectnats@v1.0.0
 ```
+
+1.0.0 是第一份冻结版本；1.x 只发布兼容变更，不兼容留到 v2.x（[CHANGELOG.md](CHANGELOG.md)）。
 
 客户端与服务端（完整可运行示例见 [`example/`](example/README.md)）。先 `Register`、再 `Mount`：
 
