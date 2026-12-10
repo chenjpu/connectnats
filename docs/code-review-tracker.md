@@ -598,7 +598,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | P-2 一元状态与成功响应超限后丢失 | 已修（1.0.1） | §10；ADR-053；变异 `unary-status-no-retry`、`unary-send-no-retry` |
 | N11 `decodeMetadata` 每条消息扫一遍 header | 不修 | §10：这一遍同时完成元数据拷贝与方向校验，去掉它等于去掉检查；无 profile 证据前不引入索引 |
 | 计数器（`publishFailures`/`duplicateResponses`/`lateFrames`）应暴露到 `Metrics` | 1.x 候选（部分） | `StreamMetrics.PublishFailures` 登记在 `optimization-plan.md` §3.3，附硬触发；`duplicateResponses` 是防御性计数、`lateFrames` 属池级，明确不暴露 |
-| `Close` 无限等待，应提供带超时的关闭 | 不修（已存在） | `Transport.Shutdown(ctx)` 就是带预算的版本，`Close` 的无限等待写进 README 与 `production-deployment.md`；不新增 API（ADR-042） |
+| `Close` 无限等待，应提供带超时的关闭 | 不修（已存在） | `Transport.Shutdown(ctx)` 就是带预算的版本；`production-deployment.md` 写明 `Transport.Close()` 无超时等待、有预算时用 `Transport.Shutdown(ctx)`，README 示例用 `Close()` 并注明会等在飞调用释放。不新增 API（ADR-042） |
 | `WithShutdownGrace`（排空） | 1.x 候选，ADR-042 不反转 | 先写 ADR supersede ADR-042 定义流与一元的排空边界，再谈选项（`optimization-plan.md` §3.3） |
 | 圈复杂度 ≥15 的函数有 9 个 | 不修（口径澄清） | 库内非测试函数 7 个，9 是含 `example/` 的口径；L1 长函数拆分按 `optimization-plan.md` §3.2 步 5 的触发，本来就要改时顺带 |
 | `rejectUnary` 仍只发布一次 | 已登记为剩余盲区 | §10：请求还没成为调用时的协议拒绝，失败只记 WARN；降级重试不覆盖这条路径 |
