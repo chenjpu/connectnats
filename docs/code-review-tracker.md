@@ -586,3 +586,21 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 剩余盲区：重试只覆盖 `ErrMaxPayload`；降级后客户端无法区分「服务端没写 trailer」与「被降级丢弃」；`max_payload` 小于约 30 字节时无可用信号；`rejectUnary`（请求还没成为调用时的协议拒绝）仍只发布一次，失败只记 WARN；证据仍只来自单机 loopback 与进程内 broker。
 
 复杂度口径：库内非测试函数 ≥15 的有 7 个（`options.validate` 28、`keepaliveLoop.step` 25、`unaryCall.Receive` 24、`dispatchUnary` 22、`Mount` 20、`handleReady` 18、`dispatch` 16）；把 `example/` 的 `client.run`（20）与 `otel.run`（16）也算进来才是 9 个。引用这个数字时需注明范围。
+
+## 11. 1.0.0 后复核：逐条三态（2026-12-10）
+
+1.0.0 发布后的外部复核共 9 条。本节按 ADR-053 复盘收紧后的准入条件逐条落表：每一项只能是「已修 / 不修+理由 / 1.x 候选」三态之一，不接受「评审提过但台账没有」。此后每轮评审先在本节落表，再谈代码。
+
+| 评审项 | 三态 | 依据 |
+|---|---|---|
+| N10 `codecNames()` 每请求分配 | 已修（1.0.1） | §10；ADR-053；变异 `codec-names-per-call` |
+| P-1 `end` 帧超限后终态丢失 | 已修（1.0.1） | §10；ADR-053；gate `publish-budget`、claim `C32`、变异 `end-max-payload-no-retry` |
+| P-2 一元状态与成功响应超限后丢失 | 已修（1.0.1） | §10；ADR-053；变异 `unary-status-no-retry`、`unary-send-no-retry` |
+| N11 `decodeMetadata` 每条消息扫一遍 header | 不修 | §10：这一遍同时完成元数据拷贝与方向校验，去掉它等于去掉检查；无 profile 证据前不引入索引 |
+| 计数器（`publishFailures`/`duplicateResponses`/`lateFrames`）应暴露到 `Metrics` | 1.x 候选（部分） | `StreamMetrics.PublishFailures` 登记在 `optimization-plan.md` §3.3，附硬触发；`duplicateResponses` 是防御性计数、`lateFrames` 属池级，明确不暴露 |
+| `Close` 无限等待，应提供带超时的关闭 | 不修（已存在） | `Transport.Shutdown(ctx)` 就是带预算的版本，`Close` 的无限等待写进 README 与 `production-deployment.md`；不新增 API（ADR-042） |
+| `WithShutdownGrace`（排空） | 1.x 候选，ADR-042 不反转 | 先写 ADR supersede ADR-042 定义流与一元的排空边界，再谈选项（`optimization-plan.md` §3.3） |
+| 圈复杂度 ≥15 的函数有 9 个 | 不修（口径澄清） | 库内非测试函数 7 个，9 是含 `example/` 的口径；L1 长函数拆分按 `optimization-plan.md` §3.2 步 5 的触发，本来就要改时顺带 |
+| `rejectUnary` 仍只发布一次 | 已登记为剩余盲区 | §10：请求还没成为调用时的协议拒绝，失败只记 WARN；降级重试不覆盖这条路径 |
+
+本节不新增代码或证据：表内引用均指向已有提交与 `trustlab` 规格，`v1.0.1` 之后按 ADR-049 第 3 条无需重跑证据。
