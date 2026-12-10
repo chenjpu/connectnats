@@ -13,7 +13,12 @@ on:
   # Workflow edits are rare, so run the whole thing once when the file changes:
   # a dispatch needs a token, and actionlint passing proves nothing about
   # whether the containers actually form a cluster.
+  #
+  # The branch filter is required, not decoration: GitHub does not evaluate
+  # path filters for tag pushes, so without it every release tag starts a full
+  # soak run (observed on v1.0.0 and tools/v1.0.0).
   push:
+    branches: [main]
     paths:
       - '.github/workflows/nightly.yml'
   workflow_dispatch:
