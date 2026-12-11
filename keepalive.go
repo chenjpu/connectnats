@@ -297,6 +297,8 @@ func (l *keepaliveLoop) run() {
 // step processes the earliest entry if it is due: it pings an idle stream,
 // declares a silent peer dead, ends a stream that made no progress, or
 // reschedules the entry for the activity that happened since it was queued.
+//
+//nolint:gocyclo // one branch per due-entry outcome; each shares the same heap pop and reschedule.
 func (l *keepaliveLoop) step(now time.Time) {
 	l.mu.Lock()
 	for len(l.entries) > 0 && !l.entries[0].active {

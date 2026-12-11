@@ -793,6 +793,8 @@ func (s *clientStream) handleInbound(msg *nats.Msg) bool {
 
 // handleReady processes the server's handshake frame and releases the queued
 // close-send, credit, and ping frames.
+//
+//nolint:gocyclo // one branch per ready field; a split hides that each check gates a state change.
 func (s *clientStream) handleReady(frame *frame) bool {
 	ready, err := validateReady(frame, s.opts.inboxPrefix)
 	if err != nil {

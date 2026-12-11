@@ -337,6 +337,8 @@ func (c *unaryCall) Send(msg any) error {
 // Receive reads the single response message. It blocks until the response
 // arrives, the call's context ends, or the transport aborts the call, and it
 // returns io.EOF for a call that was released without a response.
+//
+//nolint:gocyclo // one branch per response shape; a split repeats the settle-and-report path.
 func (c *unaryCall) Receive(msg any) (retErr error) {
 	// Record the outcome for Metrics before cleanup runs: CallUnary calls Close
 	// immediately after Receive, and Close must not turn a server status into a

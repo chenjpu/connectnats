@@ -122,6 +122,8 @@ type Service struct {
 // Mount is setup-time work: server.Register must not run concurrently with it.
 // If any subscription fails, the subscriptions already created are removed and
 // Mount returns the error, leaving no partially mounted service behind.
+//
+//nolint:gocyclo,funlen // the construction order is the safety property; a split hides pool-before-methods.
 func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service, error) {
 	if conn == nil {
 		return nil, errors.New("connectnats: Mount requires a NATS connection")

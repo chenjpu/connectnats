@@ -8,6 +8,7 @@
 | 关系 | 本文是问题台账 + 修复计划；三份评审原文保留为证据，不改写 |
 | 目标 | 1.0.0 前清掉全部 P0 与 1.0 范围内的 P1；其余进入显式待办 |
 | 约定 | 行号为 2026-12-06 快照，会随修复漂移；定位以符号名为主，行号为辅 |
+| 已修标注 | 必须引用测试名或提交；只改文档、行为未变的条目写「已文档化」，不得写「已修」 |
 
 状态取值：`待办` / `进行中` / `已修` / `部分修` / `已裁决不修` / `1.0 后`。
 
@@ -617,3 +618,17 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | 验证 | `TestUnaryRejectRetriesOnMaxPayload`：300 字符 service 名让「procedure 与 subject 不匹配」的拒绝文案超限，断言 `InvalidArgument` 到达且 message 为空；`trustlab` 新增 gate `reject-publish-budget`、claim `C33`、变异 `unary-reject-no-retry` |
 | 文档 | `protocol.md` §7.2 规则 5 与 §12.4、`design.md` §9、CHANGELOG `[1.0.2]`、ADR-054 |
 | 剩余 | 只覆盖 `ErrMaxPayload`；降级后调用方无法区分「服务端没写 message」与「被降级丢弃」；`max_payload` 小于 code-only 时无信号 |
+
+## 13. 质量棘轮（2026-12-11）
+
+来源：v1.0.0 第三方综合评测。四项都只影响工程门禁与证据，不改线协议、Go API 与默认值；按 ADR-049 第 3 条，它们落在 1.0.2 的 tag 之后，不重跑 1.0.2 的冻结证据。
+
+### 13.1 复杂度棘轮（`gocyclo` / `funlen`）
+
+| 项 | 内容 |
+|---|---|
+| 现状 | `.golangci.yml` 启用了 `gocyclo` 却没配 `min-complexity`，实际用默认 30；`funlen` 只出现在 `exclusions` 里，从未进 `enable`。两条对生产代码都是空转：按外部的近似口径数到 9 个函数 ≥15，`golangci-lint` 仍是 0 issue |
+| 改动 | `gocyclo.min-complexity: 15`；启用 `funlen`（100 行 / 60 语句），测试文件沿用既有排除规则 |
+| 命中 | `gocyclo` 7 个：`options.validate` 28、`keepaliveLoop.step` 25、`unaryCall.Receive` 24、`dispatchUnary` 22、`Mount` 20、`handleReady` 18、`Service.dispatch` 16；`funlen` 2 个：`Mount` 71 语句、`dispatchUnary` 112 行 |
+| 处置 | 每个函数在声明上带 `//nolint:<linter> // 理由`，理由写「为什么拆开更差」；不新增无理由的 `//nolint`。拆分仍按 `optimization-plan.md` §3.2 #6，只在改到该函数时顺带做 |
+| 判据 | 新增函数超限直接失败；删一条 `//nolint` 必须是真拆小了，不是调阈值 |

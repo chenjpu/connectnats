@@ -146,6 +146,10 @@ func newOptions(opts []Option) (*options, error) {
 	return settings, nil
 }
 
+// validate rejects option values and combinations that would otherwise surface
+// as a runtime failure, after the option that caused it is no longer visible.
+//
+//nolint:gocyclo // flat list of independent checks; grouping them hides which combinations conflict.
 func (o *options) validate() error {
 	if err := validateSubjectPrefix(o.subjectPrefix); err != nil {
 		return err

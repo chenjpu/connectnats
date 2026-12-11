@@ -27,6 +27,8 @@ import (
 // it must stay fast: validation is local, and everything that can block, from
 // subscribing to the request inbox to running the handler, happens in the
 // per-call goroutine started at the end.
+//
+//nolint:gocyclo // guards are cheap and ordered; a split re-checks closed/token on the callback path.
 func (s *Service) dispatch(service string, msg *nats.Msg) {
 	if msg == nil || s.isClosed() {
 		return

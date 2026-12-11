@@ -8,6 +8,7 @@ linters:
     - copyloopvar
     - dupl
     - errorlint
+    - funlen
     - gocritic
     - gocyclo
     - gosec
@@ -26,6 +27,16 @@ linters:
   settings:
     errcheck:
       check-type-assertions: true
+    # The stock thresholds (gocyclo 30, funlen disabled) let the largest
+    # functions in the tree pass unseen. These values are a ratchet: they sit
+    # below every deferred split in docs/optimization-plan.md §3.2, so a new
+    # function over the line fails lint while the known ones carry an explicit
+    # //nolint with a reason.
+    gocyclo:
+      min-complexity: 15
+    funlen:
+      lines: 100
+      statements: 60
     godox:
       keywords:
         - FIXME

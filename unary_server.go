@@ -635,6 +635,8 @@ func (s *Service) snapshotUnaryCalls() []*serverUnaryCall {
 // dispatchUnary handles one single-message unary request. It runs
 // on the subscription callback goroutine, so everything except starting the
 // handler goroutine stays local and non-blocking.
+//
+//nolint:gocyclo,funlen // validation, admission, and registration order is the contract; a split hides it.
 func (s *Service) dispatchUnary(service string, msg *nats.Msg) {
 	if msg.Reply == "" {
 		return

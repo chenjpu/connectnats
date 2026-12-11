@@ -39,6 +39,8 @@ go test -count=1 -timeout 10m ./...
 
 `gofmt -w *.go` 在 PowerShell 下不会展开 `*.go`，只会报文件不存在；写文件同样用上面的 `ForEach-Object` 形式。
 
+`golangci-lint` 还带两条复杂度棘轮：`gocyclo.min-complexity: 15` 与 `funlen`（100 行 / 60 语句）。阈值刻意低于 `optimization-plan.md` §3.2 里每一处推迟的拆分，所以**新增**函数超限必须拆开，或在声明上带一行 `//nolint:<linter> // 理由`；现有 7 个函数（`gocyclo`）与 2 个函数（`funlen`：`Mount`、`dispatchUnary`）就是这样标注的，无理由的 `//nolint` 不接受。顺带把函数拆小了，要同时删掉对应的 `//nolint`，否则棘轮只会越来越松。
+
 `go test` 还会在每个包的 `TestMain` 里跑资源泄漏检查，失败时直接让该包红：
 
 - 根包用 `goleak` 查 goroutine 泄漏；每个流必须恰好释放 reader、keepalive 与订阅。
