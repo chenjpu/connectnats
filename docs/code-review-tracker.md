@@ -71,7 +71,7 @@
 | R-P2-05 | 单连接吞吐瓶颈更可能是 nats.go 读协程，而非 `runPool` | 外部 P3 | 文档补「一个 Transport = 一条连接 + 一个读协程」+ 慢消费者共享池队列的爆炸半径；饱和基准见 `transport_bench_test.go` | 已修 |
 | R-P2-06 | 每帧 header 分配可再省约 3 次 | 外部 P4 | 微优化，1.0 后 | 1.0 后 |
 | R-P2-07 | 默认内存上界偏大（1024×16×1 MiB ≈ 16 GiB） | 外部 P7 | `Mount` 在 `≥1 GiB` 时打 WARN；不改默认值（ADR-044） | 已修 |
-| R-P2-08 | 编码/解压缓冲未池化；压缩项已被证伪 | 外部 P8 | 微优化，1.0 后按 ADR-045 的 profile 触发条件处理；压缩先实测 | 1.0 后 |
+| R-P2-08 | 编码/解压缓冲未池化；压缩项已被证伪 | 外部 P8 | 不修（分配 profile 未证明，ADR-060）：无压缩路径 `encodeMessage` 占 3.71%（第 9），identity 解压 0 分配；池化会把交给 `PublishMsg` 的切片放进共享池 | 不修（§13.7） |
 | R-P2-09 | 没有调用方身份，`Connect-Req-*` 身份 header 不可信 | 外部 S3 | README「已知限制」与 `production-deployment.md` §7 单列；不改代码 | 已修 |
 | R-P2-10 | Actions 用 tag 固定，`nats:2` 浮动 | 外部 E1 | Actions 固定到提交 SHA + Dependabot；镜像 digest 需访问镜像仓库，登记为发布清单已知问题 | 部分修 |
 | R-P2-11 | 缺 `SECURITY.md`、`dependabot.yml`、`CODEOWNERS` | 外部 E2 | 补前两项；`CODEOWNERS` 单人项目可免 | 已修 |
@@ -694,15 +694,16 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | 范围外 | 流式两条 `watchContext` 保留：ctx 结束可能发生在两次 `Send`/`Receive` 之间，只有常驻 watcher 能推进终止；一元在 ctx 结束且调用方不 `Receive`/`Close` 时不再自愈，见 ADR-058「做不到的部分」 |
 | 不记录 | 不给 `ns/op` 断言：loopback 基准的注释已说明单次采样证明不了时间差，收益落在 goroutine 数与分配数上 |
 
-### 13.7 两条 1.0 后候选项的 profile 裁决（2026-12-11）
+### 13.7 三条 1.0 后候选项的 profile 裁决（2026-12-11）
 
-ADR-045 里有两条的触发条件本身就是「profile 证明」。这一节把测量补上，两条都关闭（ADR-059），没有代码改动。
+ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节把测量补上，三项都关闭（ADR-059、ADR-060），没有代码改动。
 
 | 项 | 内容 |
 |---|---|
 | 口径 | `BenchmarkUnaryParallel`（i7-13700F，WSL2，进程内 nats-server，loopback）：3 s、320,137 次调用、11,002 ns/op，同时压服务端请求池与客户端响应池 |
 | `R-P2-04` `Dropped()` | mutex profile 合计 197.48 s delay：`(*Subscription).Dropped` 0.12 ms（0.00006%）、`runPool` 整个循环 2.94 ms（0.0015%，其中 1.43 ms 是 `signalLocked` 的 `closechan`）；延迟大头是进程内 nats-server 自己的锁（95.37% 在 inline `sync.(*Mutex).Unlock`）。CPU profile：`Dropped` 0 个样本。结论：不降频、不重写 `runPool`，`optimization-plan.md` §3.2 的 `#5 poolSub` 一并关闭 |
 | `C8#6` `metricsInfo` | CPU 累计 0.02 s / 19.57 s（0.1%），其中 `Service.SubscriptionCount` 0.02 s；距热点差两个数量级。`closed` 原子化已在 1.0 交付，这一半保持每次调用构造 |
-| 复现 | `go test -run '^$' -bench '^BenchmarkUnaryParallel$' -benchtime 3s -mutexprofile m.out -cpuprofile c.out .`；`go tool pprof -top -focus=Dropped m.out`、`-focus=metricsInfo c.out` |
+| `R-P2-08` 缓冲池化 | 另取一份 alloc_space（20,000 次调用，`-memprofilerate=1`，合计 115.65 MB）：`encodeMessage` cum 4.29 MB（3.71%，第 9），`bytes.Buffer.grow` 2.13%；identity 解压 0 分配（返回入参切片）。前面是每次调用的构造（两端各约 15%）与 nats.go 的 `readMIMEHeader`（14.78%）。结论：不池化，触发条件改成「压缩占主导且缓冲区进前 5」，重开时用每流 scratch 而非全局池（ADR-060） |
+| 复现 | `go test -run '^$' -bench '^BenchmarkUnaryParallel$' -benchtime 3s -mutexprofile m.out -cpuprofile c.out .`；`go tool pprof -top -focus=Dropped m.out`、`-focus=metricsInfo c.out`。分配：`-benchtime 20000x -memprofile m.out -memprofilerate=1`，`go tool pprof -sample_index=alloc_space -top m.out` |
 | 为什么不是降频 | 每 N 条或定时器检查会把丢包检测从「每条消息前」变成「最多晚 N 条」，代价没有测量支持；真要改就按 `#5` 单点重写。理由见 ADR-059「已否决」 |
 | 边界 | 单机 loopback，交叉验证需要部署侧 profile；mutex profile 只记等锁时间，所以同时看了 CPU profile。慢消费者压满池队列属于 C6，有独立探针 |

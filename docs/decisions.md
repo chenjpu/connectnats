@@ -1983,3 +1983,22 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **做不到的部分**：这是单机 loopback；交叉验证需要部署侧的 profile，本机拿不到。mutex profile 只记「等锁」的时间，不记无争用锁的 CPU 成本——所以同时看了 CPU profile，两者都没把这两项排进热点。慢消费者把池队列压满的场景属于 C6（ADR-055/056），有独立探针，不在本条结论里。
 
 **已否决**：按「每 N 条」或定时器给 `Dropped()` 降频。那会把丢包检测的语义从「每条消息前」变成「最多晚 N 条或一个周期」，而这个代价没有任何测量支持；真出现争用时正确做法是 §3.2 `#5` 的单点重写（丢包检测只留一处），不是带陈旧的计数器跑。把 `metricsInfo` 改成惰性构造只为省一次加锁（外部评审也承认「当前仅每次调用一次」），在没有 profile 支持时只是增加状态。
+
+---
+
+## ADR-060 编码/解压缓冲保持每消息分配：分配 profile 不支持池化（supersede ADR-045 的「header/缓冲池化」行）
+
+**背景**：ADR-045 把「header/缓冲池化」登记为 1.0 后，触发条件是「分配 profile 排名靠前，且池化不引入跨流生命周期错误」。ADR-059 的 mutex/CPU profile 不能回答分配问题，所以另外用 `-memprofile -memprofilerate=1` 取了一份 alloc_space。
+
+**决策**：
+
+1. **不池化 `encodeMessage` 的 `bytes.Buffer`**：它在默认路径（无压缩）占 4.29 MB / 115.65 MB（3.71%，按 cum 排第 9），其中 `bytes.Buffer.grow` 2.46 MB（2.13%）。同一份 profile 前面的分配是每次调用的构造（`newUnaryCall` 15.95%、`newServerUnaryCall` 15.44%）与 nats.go 的 `readMIMEHeader`（14.78%），缓冲区不在「排名靠前」这一档。另一方面，这个缓冲区最终以 `[]byte` 交给 `PublishMsg`，池化等于把一块刚交出去的内存放回共享池，正是触发条件里点名的生命周期风险，为 2% 的字节不值得。
+2. **不池化解压缓冲**：`decompressMessage` 在 identity 路径直接返回入参切片（0 分配），只有启用压缩时才有 `io.ReadAll` 的 `data`；压缩是显式 opt-in，且 ADR-045 的同一轮已把「压缩本身是优化」证伪。真正与解压路径有关的固定开销是 `bytes.NewReader`（1.83 MB，1.58%），换掉它属于另一个更小的改动，不在本条。
+3. **触发条件保留但改写**：只有出现「压缩占主导的部署」且 profile 里缓冲区进入前 5，才重开；重开时的形状是每流 scratch（不跨流复用、不交给 nats.go），而不是全局 `sync.Pool`。
+4. **不发版本**：无可观察变化。
+
+**证据**：`BenchmarkUnaryParallel`，20,000 次调用，`-memprofile -memprofilerate=1`，alloc_space 合计 115.65 MB：`encodeMessage` cum 4.29 MB（3.71%），`decompressMessage` 不在前 25（identity 路径 0 分配），`bytes.Buffer.grow` 2.46 MB（2.13%）；前四名是 `readMIMEHeader` 17.09 MB、`newServerUnaryCall` 13.43 MB（15.44% cum）、`newUnaryCall` 13.20 MB（15.95% cum）、`(*Conn).processMsg` 13.12 MB。命令：`go test -run '^$' -bench '^BenchmarkUnaryParallel$' -benchtime 20000x -memprofile m.out -memprofilerate=1 .`，`go tool pprof -sample_index=alloc_space -top m.out`。
+
+**做不到的部分**：这份 profile 只覆盖默认（identity）路径，压缩路径的缓冲区没有被测；也没有跨机器数据——但分配数与机器无关，这一条不受影响。更值得做的分配优化是每次调用的构造分配（两端各约 15%），它不是本行登记的项，需要单独测量与 ADR。
+
+**已否决**：为 `encodeMessage` 引入 `sync.Pool`（交出去的切片与池的生命周期冲突，收益 2%）；用固定大小的栈上数组替代 `bytes.Buffer`（`max_payload` 可到 1 MiB，栈上放不下，逃逸分析也会把它搬到堆上）；把 `bytes.NewReader` 换成自定义 reader（省 1.6%，但为 1 次分配引入一个新类型，收益与维护面不成比例）。
