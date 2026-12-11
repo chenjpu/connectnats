@@ -39,7 +39,9 @@ go test -count=1 -timeout 10m ./...
 
 `gofmt -w *.go` 在 PowerShell 下不会展开 `*.go`，只会报文件不存在；写文件同样用上面的 `ForEach-Object` 形式。
 
-`golangci-lint` 还带两条复杂度棘轮：`gocyclo.min-complexity: 15` 与 `funlen`（100 行 / 60 语句）。阈值刻意低于 `optimization-plan.md` §3.2 里每一处推迟的拆分，所以**新增**函数超限必须拆开，或在声明上带一行 `//nolint:<linter> // 理由`；现有 7 个函数（`gocyclo`）与 2 个函数（`funlen`：`Mount`、`dispatchUnary`）就是这样标注的，无理由的 `//nolint` 不接受。顺带把函数拆小了，要同时删掉对应的 `//nolint`，否则棘轮只会越来越松。
+`golangci-lint` 还带两条复杂度棘轮：`gocyclo.min-complexity: 15` 与 `funlen`（100 行 / 60 语句）。阈值刻意低于 `optimization-plan.md` §3.2 里每一处推迟的拆分，所以**新增**函数超限必须拆开，或在声明上带一行 `//nolint:<linter> // 理由`；现有 6 个函数（`gocyclo`，其中 2 个同时命中 `funlen`：`Mount`、`dispatchUnary`）就是这样标注的。`nolintlint` 的 `require-explanation` 与 `require-specific` 已启用，没写理由、没点名 linter 或已经用不上的 `//nolint` 都会让 lint 失败；`godox` 只盯 `FIXME`（`TODO` 是「计划中的事」，合法），全树为 0。顺带把函数拆小了，要同时删掉对应的 `//nolint`，否则棘轮只会越来越松。
+
+`dupl` 的阈值从默认 150 降到 100：唯一的超线处是两端 `metricsEndInfo` 的纯组装，已抽成 `metrics.go` 的 `endSnapshot.apply`，两端各留 5 行快照。不再往 80/60 压——ADR-039 已论证两端是「同一协议步骤 + 各自状态」，压太低会把合法对偶判成重复。
 
 棘轮只管库本身：`example/` 与 `tools/` 是独立的子模块，但 CI 用同一份配置跑它们，所以配置里按路径单独排除这两类 linter（其它 linter 照旧）。示例的 `run` 是一路 `if err != nil` 的线性脚本，分析器是单遍 AST 遍历，为分数拆开只会更难读。在 `example/` 或 `tools/` 里跑 `golangci-lint run ./...` 也走这份配置，路径前缀分别是 `example/`、`tools/`。
 

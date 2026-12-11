@@ -629,7 +629,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 |---|---|
 | 现状 | `.golangci.yml` 启用了 `gocyclo` 却没配 `min-complexity`，实际用默认 30；`funlen` 只出现在 `exclusions` 里，从未进 `enable`。两条对生产代码都是空转：外部按近似口径数到 9 个函数 ≥15，实测 7 个（见下行），而 `golangci-lint` 一直是 0 issue |
 | 改动 | `gocyclo.min-complexity: 15`；启用 `funlen`（100 行 / 60 语句），测试文件沿用既有排除规则 |
-| 命中 | `gocyclo` 7 个：`options.validate` 28、`keepaliveLoop.step` 25、`unaryCall.Receive` 24、`dispatchUnary` 22、`Mount` 20、`handleReady` 18、`Service.dispatch` 16；`funlen` 2 个：`Mount` 71 语句、`dispatchUnary` 112 行 |
+| 命中 | `gocyclo` 7 个：`options.validate` 28、`keepaliveLoop.step` 25、`unaryCall.Receive` 24、`dispatchUnary` 22、`Mount` 20、`handleReady` 18、`Service.dispatch` 16；`funlen` 2 个：`Mount` 71 语句、`dispatchUnary` 112 行。`options.validate` 已在 §13.4 拆开，现存 6 个 |
 | 处置 | 每个函数在声明上带 `//nolint:<linter> // 理由`，理由写「为什么拆开更差」；不新增无理由的 `//nolint`。拆分仍按 `optimization-plan.md` §3.2 #6，只在改到该函数时顺带做 |
 | 范围 | 只管库本身。CI 的 `examples`/`tools` job 用同一份配置跑子模块，所以配置按路径排除这两个目录的 `gocyclo`/`funlen`：示例是线性脚本、分析器是单遍 AST 遍历，为分数拆开只会更难读。其它 linter 在两个子模块照旧生效（`gosec` 对示例的 `G706` 之前就是这样单独处理的） |
 | 判据 | 新增函数超限直接失败；删一条 `//nolint` 必须是真拆小了，不是调阈值 |
@@ -655,3 +655,17 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | 结论 | 不改变 1.0.2 的行为，也不进 1.0.3：只在「对端不读且写缓冲已满」时出现，且有写超时兜底。但「一个慢消费端拖住同一条流的 `Receive`、`Close`、指标快照，并让 reader 停住」现在有数字，不再只是推断 |
 | 触发 | 按 ADR-055（supersede ADR-045 的 C6 行）：真实部署里出现「同进程一个慢消费者让同条流其它操作停顿」的 pprof/trace 证据，**且**原型证明修复能改善它。单机合成停顿不算满足；现场取证步骤见 `production-deployment.md` §12.1 |
 | 保护 | 该用例断言的是「当前会持锁」。修复后它必须被反转（探针等待接近 0），不能删掉 |
+
+### 13.4 让 lint 配置真正生效，并清掉 `dupl` 遗留（2026-12-11）
+
+来源：同一份评测报告的第二轮。§13.1 只立了阈值，这一批补「配置写了但没生效」和「已有重复没清」两类。
+
+| 项 | 内容 |
+|---|---|
+| `godox` | 一直只在 `settings` 里、从未进 `enable`，与当初的 `funlen` 同一类空转。本轮启用，关键字保持 `FIXME`（`TODO` 是计划，`FIXME` 是已知有问题）；全树 0 命中 |
+| `nolintlint` | 从未启用，「`//nolint` 必须写理由」此前只是文档约定。本轮开 `require-explanation` 与 `require-specific`：6 条现存 `//nolint` 全部点名 linter 并写了理由，启用即通过；以后没写理由、没点名或已经用不上的直接失败 |
+| `dupl` | 阈值从默认 150 降到 100。唯一超线处是 `clientStream.metricsEndInfo` / `serverStream.metricsEndInfo` 的 16 行纯组装，正是 ADR-039「后果」里点名可收敛的那一处。抽 `metrics.go` 的 `endSnapshot` + `apply`，两端各留 5 行（锁内取数、锁外组装）；不压到 80/60，理由见 ADR-039 |
+| `options.validate` | 全树最高复杂度 28。拆成 `validateSubjects` / `validateEncoding` / `validateBuffers` / `validateTimeouts`，分组顺序与原实现一致、错误文案逐字保留，`validate` 只剩四次调用（复杂度 4），删掉该函数的 `//nolint:gocyclo`。§13.1 里「分组会掩盖组合冲突」的 nolint 理由因此被推翻，但 §13.1 的记录不改 |
+| 现状 | `gocyclo` 6 个（`keepaliveLoop.step` 25、`unaryCall.Receive` 24、`dispatchUnary` 22、`Mount` 20、`handleReady` 18、`Service.dispatch` 16）；`funlen` 2 个（`Mount`、`dispatchUnary`）；`dupl` 0 |
+| 判据 | 四道门禁全绿；`TestBenchmarkBudgets` 通过（分配未变）；`options` 既有用例覆盖全部错误文案与检查顺序 |
+| 范围外 | 文档防漂移检查（ADR 编号、文档与 `trustlab` 规格的计数一致性）本轮不做；6 条 `//nolint` 仍是 §3.2 #6 的推迟拆分 |

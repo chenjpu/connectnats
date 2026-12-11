@@ -911,19 +911,16 @@ func (s *serverStream) metricsInfo() StreamMetrics {
 // The stream has finished when finish calls this, so the queue is final.
 func (s *serverStream) metricsEndInfo() StreamMetrics {
 	s.mu.Lock()
-	messages, bytes := s.recv.countLocked()
-	openLatency, sendWait := s.openLatency, s.send.waited
-	protocolErrors := s.protocolErrors
+	snapshot := endSnapshot{
+		sendWait:       s.send.waited,
+		dropped:        s.queue.dropped.Load(),
+		openLatency:    s.openLatency,
+		protocolErrors: s.protocolErrors,
+		startedAt:      s.startedAt,
+	}
+	snapshot.pendingMessages, snapshot.pendingBytes = s.recv.countLocked()
 	s.mu.Unlock()
-	info := s.metricsInfo()
-	info.PendingMessages = messages
-	info.PendingBytes = bytes
-	info.Duration = time.Since(s.startedAt)
-	info.OpenLatency = openLatency
-	info.SendWait = sendWait
-	info.DroppedMessages = int(s.queue.dropped.Load())
-	info.ProtocolErrors = protocolErrors
-	return info
+	return snapshot.apply(s.metricsInfo())
 }
 
 // outcome is the terminal error reported to Metrics: nil for a clean end, the

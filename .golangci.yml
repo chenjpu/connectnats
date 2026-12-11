@@ -11,10 +11,12 @@ linters:
     - funlen
     - gocritic
     - gocyclo
+    - godox
     - gosec
     - misspell
     - nilerr
     - noctx
+    - nolintlint
     - prealloc
     - predeclared
     - revive
@@ -25,6 +27,12 @@ linters:
     - wastedassign
     - whitespace
   settings:
+    # dupl's default 150 tokens is long enough to let a near-verbatim block of
+    # a dozen statements through; 100 is a ratchet, not a target. The streams'
+    # end-of-stream metrics used to be the only block over the line, and they
+    # now share one assembly function.
+    dupl:
+      threshold: 100
     errcheck:
       check-type-assertions: true
     # The stock thresholds (gocyclo 30, funlen disabled) let the largest
@@ -37,9 +45,18 @@ linters:
     funlen:
       lines: 100
       statements: 60
+    # FIXME marks code that is known to be wrong, not code that is planned;
+    # TODO stays legal. There are no FIXMEs in the tree, so enabling this is
+    # free, and a new one has to be resolved before lint passes.
     godox:
       keywords:
         - FIXME
+    # A //nolint is a promise that the code cannot be written another way, so
+    # it must name the linter and say why; an unused one is stale and must go.
+    # The six that exist all comply, which is what makes this a gate.
+    nolintlint:
+      require-explanation: true
+      require-specific: true
   exclusions:
     generated: lax
     presets:

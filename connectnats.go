@@ -148,9 +148,24 @@ func newOptions(opts []Option) (*options, error) {
 
 // validate rejects option values and combinations that would otherwise surface
 // as a runtime failure, after the option that caused it is no longer visible.
-//
-//nolint:gocyclo // flat list of independent checks; grouping them hides which combinations conflict.
+// The groups run in a fixed order and the first error wins, so a caller fixing
+// one option at a time sees the next problem only once the previous one is gone.
 func (o *options) validate() error {
+	if err := o.validateSubjects(); err != nil {
+		return err
+	}
+	if err := o.validateEncoding(); err != nil {
+		return err
+	}
+	if err := o.validateBuffers(); err != nil {
+		return err
+	}
+	return o.validateTimeouts()
+}
+
+// validateSubjects checks the three values that become NATS subjects or queue
+// groups, so a malformed prefix fails here instead of at the first Subscribe.
+func (o *options) validateSubjects() error {
 	if err := validateSubjectPrefix(o.subjectPrefix); err != nil {
 		return err
 	}
@@ -162,6 +177,12 @@ func (o *options) validate() error {
 			return fmt.Errorf("queue group: %w", err)
 		}
 	}
+	return nil
+}
+
+// validateEncoding checks that the codec and compressor names resolve and that
+// the compression threshold is not negative.
+func (o *options) validateEncoding() error {
 	if len(o.codecs) == 0 {
 		return errors.New("connectnats: at least one codec is required")
 	}
@@ -176,6 +197,13 @@ func (o *options) validate() error {
 	if o.compressMinBytes < 0 {
 		return errors.New("connectnats: minimum compressible size must not be negative")
 	}
+	return nil
+}
+
+// validateBuffers checks the receive window, its byte budgets, and the per-frame
+// limits. Without a count window the byte budget is the only bound on pending
+// messages, so an unlimited window must name one.
+func (o *options) validateBuffers() error {
 	if o.window < 0 {
 		return errors.New("connectnats: window must not be negative")
 	}
@@ -185,12 +213,16 @@ func (o *options) validate() error {
 	if o.readMaxBytes < 0 || o.sendMaxBytes < 0 || o.headerMaxBytes < 0 || o.streamMaxBytes < 0 {
 		return errors.New("connectnats: size limits must not be negative")
 	}
-	// Without a count window the byte budget is the only bound on pending
-	// messages, so require an explicit choice instead of buffering without
-	// limit.
 	if o.window == 0 && o.streamMaxBytes == 0 {
 		return errors.New("connectnats: an unlimited window requires WithStreamMaxBytes")
 	}
+	return nil
+}
+
+// validateTimeouts checks the optional time bounds. The keepalive pair is
+// all-or-nothing: a half-configured keepalive would either never ping or never
+// reap a silent peer.
+func (o *options) validateTimeouts() error {
 	if o.keepaliveInterval != 0 || o.keepaliveTimeout != 0 {
 		if o.keepaliveInterval <= 0 || o.keepaliveTimeout <= 0 {
 			return errors.New("connectnats: keepalive interval and timeout must be positive, or both zero to disable")

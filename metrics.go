@@ -203,6 +203,32 @@ func (o *options) creditBlocked(info StreamMetrics) {
 	}
 }
 
+// endSnapshot is what a released stream adds to StreamEnded beyond the base
+// fields. A stream reads it under its own lock, then applies it after the
+// unlock: the termination paths drop the queue before the callback runs, so
+// they snapshot the queue first, and the snapshot is the only per-side part.
+type endSnapshot struct {
+	pendingMessages int
+	pendingBytes    int
+	sendWait        time.Duration
+	dropped         int64
+	openLatency     time.Duration
+	protocolErrors  int
+	startedAt       time.Time
+}
+
+// apply fills the timing and buffered-message fields of info.
+func (e endSnapshot) apply(info StreamMetrics) StreamMetrics {
+	info.PendingMessages = e.pendingMessages
+	info.PendingBytes = e.pendingBytes
+	info.Duration = time.Since(e.startedAt)
+	info.OpenLatency = e.openLatency
+	info.SendWait = e.sendWait
+	info.DroppedMessages = int(e.dropped)
+	info.ProtocolErrors = e.protocolErrors
+	return info
+}
+
 // isProtocolViolation reports a local frame, header, or state violation. DataLoss
 // is excluded: a lost stream is already reported through DroppedMessages and its
 // terminal code, and counting it twice would conflate a slow consumer with a

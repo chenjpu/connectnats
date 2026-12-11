@@ -1918,3 +1918,25 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **已否决**：把两臂合成「通过即认为 C6 已修」的用例（第二臂是假设，不是被测代码）；让原型直接长成实现（顺序与终态会在没有证据的情况下进入 `main`）。
 
 **后果**：C6 仍是 1.1 候选；台账 §13.3 引用本条。ADR-055「没有原型」一句由本条更新，其余不变。
+
+---
+
+## ADR-057 补上三处「写了但没生效」的 lint 配置；拆掉全树最复杂的 `options.validate`
+
+**背景**：ADR-039 的「后果」、`dev-environment.md` §2 与台账 §13.1 都把「`//nolint` 必须写理由」「`dupl` 只收敛纯组装」写成了约定，但机器侧没有兑现：`godox` 只在 `settings` 里、从未进 `enable`（与 1.0.0 之前的 `funlen` 同一类空转）；`nolintlint` 从未启用，所以无理由的 `//nolint` 只是「评审时会有人提」；`dupl` 用默认 150，ADR-039 点名可收敛的 `metricsEndInfo` 重复仍在。另外 `options.validate` 的复杂度 28 是全树最高，它当初的 `//nolint` 理由是「分组会掩盖组合冲突」，本轮实测分组后最大只有 10，理由不成立。
+
+**决策**：
+
+1. **`godox` 进 `enable`，关键字保持 `FIXME`**：`TODO` 是「计划中的事」，`FIXME` 是「已知有问题」，只有后者出现即失败。全树 0 命中，启用是免费的。
+2. **`nolintlint` 开 `require-explanation` 与 `require-specific`**：现存 6 条全部点名 linter 并写了理由；未使用、没写理由或没点名 linter 的 `//nolint` 直接失败。这样「删 nolint 必须是真拆小了」从文档约定变成机器检查。
+3. **`dupl.threshold: 100`**（默认 150）：唯一超线处是两端 `metricsEndInfo` 的 16 行纯组装。抽 `metrics.go` 的 `endSnapshot` 与 `apply`，两端各留 5 行——锁内取数、锁外组装，与既有的「终止路径先快照队列」注释一致。不做 80/60：ADR-039 已论证两端是「同一协议步骤 + 各自状态」，压太低会把合法对偶判成重复。
+4. **`options.validate` 拆成四组**：`validateSubjects`（前缀与队列组）、`validateEncoding`（codec / compressor / 压缩阈值）、`validateBuffers`（窗口、字节预算、单帧上限）、`validateTimeouts`（keepalive、并发、stall、调用与流时长）。分组顺序与原实现完全一致，错误文案逐字保留，`validate` 只剩四次调用（复杂度 4），删除该函数的 `//nolint:gocyclo`。
+5. **不发版本**：只动 lint 配置、内部组装与一个私有校验函数的形状，模块使用者不可见；`CHANGELOG` 不为内部门禁开版本。
+
+**证据**：四道门禁全绿（`gofmt -l .` 无输出、`go vet ./...`、`golangci-lint run ./...` 0 issue、`go test -race -count=1 ./...` 通过），`TestBenchmarkBudgets` 通过（三条热路径的分配未变）。`gocyclo` 命中从 7 降为 6：`keepaliveLoop.step` 25、`unaryCall.Receive` 24、`dispatchUnary` 22、`Mount` 20、`handleReady` 18、`Service.dispatch` 16；`funlen` 仍是 `Mount` 与 `dispatchUnary`。`dupl` 阈值 100 下 0 issue。`options` 的既有用例覆盖全部错误文案与「第一个错先返回」的顺序。
+
+**做不到的部分**：棘轮只阻止增长，6 条 `//nolint` 仍是 `optimization-plan.md` §3.2 #6 的推迟拆分；`dupl` 只测 token 重复，测不出语义重复；文档防漂移检查（ADR 编号唯一递增、文档里的 gate/mutation/claim 数与 `trustlab` 规格一致）本轮不做。
+
+**已否决**：一次把剩下 6 个函数都拆了（每个都有独立的「为什么拆开更差」理由，混在一批里无法逐条复核，且会掩盖行为变化）；`dupl` 压到 80/60；把 `godox` 关键字放宽到默认全量（`BUG`/`HACK` 常出现在解释「为什么不这么做」的注释里，会误报）；把四组校验做成表驱动（错误文案与顺序会变成数据，读起来离原逻辑更远）；为这批开 1.0.3。
+
+**后果**：`.golangci.yml` 的注释、`dev-environment.md` §2、台账 §13.1/§13.4 与 `optimization-plan.md` §3.2 同步为 6 个 `//nolint`；ADR-039 的「后果」项已兑现，ADR-039 其余裁决不变。
