@@ -69,6 +69,7 @@
 | 6 | #2 `recvFlow`/`sendFlow`（**已落地，ADR-048**） | 新增 ADR supersede ADR-039，且 #3/#4 已落地 | credit 语义只有一份实现；两端变异各自仍有锚点；`flow_test.go`/`credit_test.go` 不改断言 |
 | — | 一元 `watchContext` → `wake` 通道（**已落地，ADR-058**） | ADR-045 的触发：每调用一个 goroutine 的成本可测 | 32 在途调用 96 → 64 goroutine；`BenchmarkUnary` 78 → 77 `allocs/op`、5735 B；流式两条 watcher 按 ADR-058 保留 |
 | — | 每调用构造的两个 `sync.Once` 闭包对与一元派生 ctx（**已落地，ADR-061**） | ADR-060 的 alloc_space：两端构造各约 15% cum | `BenchmarkUnary` 77 → 70 `allocs/op`、5750 → 5449 B；新增 `BenchmarkBidiOpen` 169 → 164；服务端构造只归因未改 |
+| — | 入站队列排空后丢弃底层数组（**已落地，ADR-062**） | `BenchmarkBidiPingPong` 的 alloc profile：`admitLocked` 的 append 每次收帧 1 次分配 | `BenchmarkBidiPingPong` 46 → 44 `allocs/op`、2740 → 2580 B；不变量断言只改取值方式（`queuedLocked()`），语义未改 |
 | — | #8 `callMetrics` | 随 `C8#6`（ADR-045）一起 | 不单独排期 |
 
 `#7` 不做，除非先有构造期并发终止的新用例；它的收益是负的（删的是正确代码）。

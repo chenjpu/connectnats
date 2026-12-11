@@ -510,7 +510,7 @@ func (s *clientStream) rememberSingleErr(err error) error {
 func (s *clientStream) receiveOne(msg any) error {
 	s.mu.Lock()
 	for {
-		if len(s.recv.pending) > 0 {
+		if s.recv.queuedLocked() > 0 {
 			message, credit, due := s.recv.popLocked()
 			s.mu.Unlock()
 			if due {

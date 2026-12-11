@@ -2033,3 +2033,27 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - 单机 loopback；分配数与机器无关，`ns/op` 不作断言。
 
 **已否决**：用 `sync.Pool` 复用 `unaryCall`（它持有 `nats.Msg`、通道与调用方 ctx，跨 goroutine 的回收点不可判定，这正是 ADR-060 拒绝池化的同一类风险）；在 `Transport` 上缓存 `ServerURL`；把服务端的 `CallInfo` 改成惰性构造；保留一元派生 ctx 只为与流式「对称」。
+
+---
+
+## ADR-062 入站队列排空后复用底层数组（`recvFlow.pending` 的每次收帧分配）
+
+**背景**：ADR-060 的 alloc_space 与 ADR-061 的 alloc_objects 都只覆盖构造与发送侧。`BenchmarkBidiPingPong` 的 alloc_objects 里，`(*recvFlow).admitLocked` 的 append 每次往返固定 2 次分配（20,000 次往返 40,006 个对象，客户端与服务端各一），每次 80 B。原因是 `popLocked` 用 `pending = pending[1:]` 消费：队列深度为 1 时（ping-pong 的常态）一次 append 后 cap 恰好为 1，pop 把 cap 降到 0，下一帧只能重新分配。分配率只与收帧数有关，与队列深度无关。
+
+**决策**：
+
+1. `recvFlow` 增加 `head`，`pending[head:]` 才是未投递消息。`popLocked` 先把槽位置零（保持「不滞留载荷」的既有性质）再前移 `head`；`head == len(pending)` 时把切片截回 0、`head` 归零。
+2. `queueLocked` 在 `len == cap` 且 `head > 0` 时先把存活消息拷到数组头部并清零尾部，再 append；只有在没有已消费槽位时才让 append 扩容。这样数组规模跟随「同时排队的条数」而不是「收过的帧数」，避免一个深度恒为 1、永不排空的流把数组涨到与帧数同阶。
+3. `len(pending)` 不再等于队列深度：新增 `queuedLocked()`，两端的 `receiveOne`、`finalizeLocked`、`countLocked` 与测试取样都改用它。取值的表达式变了，断言与不变量没有变。
+4. 不动 `frameQueue`（通道），不动窗口/预算语义，不引入固定容量的环形缓冲：`head` + 排空回收是能去掉这次分配的最小改动，没有容量上限要调。
+
+**证据**（本机 linux/amd64，i7-13700F，WSL2，进程内 nats-server，loopback）：
+
+- 归因：`go test -run '^$' -bench '^BenchmarkBidiPingPong$' -benchtime 20000x -memprofile m.out -memprofilerate=1 .`，`go tool pprof -sample_index=alloc_objects -list=admitLocked m.out`：append 行 40,006 个对象（2/op）。
+- `BenchmarkBidiPingPong`：**46 → 44** `allocs/op`，**2740 → 2576–2582 B/op**（`-benchtime 20000x` 与 `1s` 各 3 次均为 44）。`streamMessage` 为 80 B，2 × 80 = 160 B，与 B/op 的差值一致。
+- `TestBenchmarkBudgets` 收窄到 **44 / 2650 B**；`BenchmarkUnary` 仍 70 / 约 5450 B（一元不走这条队列），`BenchmarkBidiOpen` 仍 164。
+- 新用例 `TestRecvFlowCompactsInsteadOfGrowing`：128 次「收一帧、弹出到深度 1」后数组不超过 4 个槽；把 `queueLocked` 换回直接 append 时，该用例失败在 153 个槽。
+
+**代价与边界**：数组在流存活期间保留到其高水位，而峰值本来就分配过同样大小；终止时 `clearLocked` 照旧置 nil。有限窗口下高水位受窗口约束，`WithWindow(0)` 下受对端发送量与字节预算约束（与改动前一致）。压实只在队列已满且存在空槽时发生，成本按释放这些槽的 pop 摊销。
+
+**已否决**：`copy` 式弹出（每次 pop 移动整个队列，O(n²)）；预分配固定容量后继续从前端切片（每个 pop 仍烧掉一个槽，只是把分配摊薄）；用 `sync.Pool` 复用数组（ADR-060 的生命周期结论同样适用）；真正的环形缓冲（要取模索引与溢出策略，收益不抵复杂度）。

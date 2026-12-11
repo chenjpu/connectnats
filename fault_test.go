@@ -307,7 +307,7 @@ func TestClientRejectsSequenceFaults(t *testing.T) {
 			}
 			state.mu.Lock()
 			terminalErr := state.terminalErr
-			pending := len(state.recv.pending)
+			pending := state.recv.queuedLocked()
 			state.mu.Unlock()
 			natstest.RequireCode(t, terminalErr, connect.CodeDataLoss)
 			if pending != 0 {

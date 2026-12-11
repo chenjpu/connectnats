@@ -36,7 +36,7 @@ func TestBenchmarkBudgets(t *testing.T) {
 		// A full unary call: two NATS messages, both ends in this process.
 		{name: "BenchmarkUnary", fn: BenchmarkUnary, allocs: 70, bytes: 5500},
 		// One bidi round trip on an already-open stream.
-		{name: "BenchmarkBidiPingPong", fn: BenchmarkBidiPingPong, allocs: 46, bytes: 2790},
+		{name: "BenchmarkBidiPingPong", fn: BenchmarkBidiPingPong, allocs: 44, bytes: 2650},
 	}
 	for _, budget := range budgets {
 		result := testing.Benchmark(budget.fn)

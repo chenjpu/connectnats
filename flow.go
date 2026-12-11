@@ -213,8 +213,13 @@ type recvFlow struct {
 	recvWindow
 
 	pending []streamMessage
-	bytes   int
-	budget  streamBudget
+	// head is the index of the oldest queued message; pending[head:] are the
+	// undelivered ones. Popping only advances head, and queueLocked compacts
+	// (or, when nothing was consumed, grows) so the array tracks the queued
+	// messages instead of the number of frames the stream has received.
+	head   int
+	bytes  int
+	budget streamBudget
 
 	// finalMessages and finalBytes snapshot the queue before a termination path
 	// drops it, so StreamEnded can report what was never consumed. captured
@@ -242,7 +247,7 @@ func newRecvFlow(window, maxBytes int, startSeq int64) recvFlow {
 // bounded by the NATS max payload.
 func (f *recvFlow) seedLocked(payload []byte, compressed bool) {
 	f.received++
-	f.pending = append(f.pending, streamMessage{raw: payload, compressed: compressed})
+	f.queueLocked(streamMessage{raw: payload, compressed: compressed})
 	f.bytes += len(payload)
 }
 
@@ -259,9 +264,24 @@ func (f *recvFlow) admitLocked(seq int64, payload []byte, compressed bool) error
 	if err := f.budget.admit(f.bytes, len(payload)); err != nil {
 		return err
 	}
-	f.pending = append(f.pending, streamMessage{raw: payload, compressed: compressed})
+	f.queueLocked(streamMessage{raw: payload, compressed: compressed})
 	f.bytes += len(payload)
 	return nil
+}
+
+// queueLocked appends one message. When the slice is full it first compacts the
+// live entries to the front if any head slots were consumed; growing instead
+// would make the array follow the number of frames received rather than the
+// number of frames waiting. Compaction only runs when the queue is full, so its
+// cost is amortized over the pops that freed the slots.
+func (f *recvFlow) queueLocked(message streamMessage) {
+	if len(f.pending) == cap(f.pending) && f.head > 0 {
+		live := copy(f.pending, f.pending[f.head:])
+		clear(f.pending[live:])
+		f.pending = f.pending[:live]
+		f.head = 0
+	}
+	f.pending = append(f.pending, message)
 }
 
 // popLocked removes the head message and accounts for the consumer side of the
@@ -269,9 +289,13 @@ func (f *recvFlow) admitLocked(seq int64, payload []byte, compressed bool) error
 // publishes that credit after unlocking. The caller must hold mu and have
 // checked that the queue is not empty.
 func (f *recvFlow) popLocked() (streamMessage, int64, bool) {
-	message := f.pending[0]
-	f.pending[0] = streamMessage{}
-	f.pending = f.pending[1:]
+	message := f.pending[f.head]
+	f.pending[f.head] = streamMessage{}
+	f.head++
+	if f.head == len(f.pending) {
+		f.pending = f.pending[:0]
+		f.head = 0
+	}
 	f.bytes -= len(message.raw)
 	f.dequeue()
 	credit, due := f.creditDue()
@@ -284,6 +308,7 @@ func (f *recvFlow) popLocked() (streamMessage, int64, bool) {
 // (state-invariants.md D-1).
 func (f *recvFlow) clearLocked() {
 	f.pending = nil
+	f.head = 0
 	f.bytes = 0
 }
 
@@ -313,8 +338,14 @@ func (f *recvFlow) finalizeLocked() {
 		return
 	}
 	f.captured = true
-	f.finalMessages = len(f.pending)
+	f.finalMessages = f.queuedLocked()
 	f.finalBytes = f.bytes
+}
+
+// queuedLocked reports how many messages are waiting to be delivered. The
+// caller must hold mu.
+func (f *recvFlow) queuedLocked() int {
+	return len(f.pending) - f.head
 }
 
 // countLocked reports the queue size for StreamEnded: the snapshot a termination
@@ -323,7 +354,7 @@ func (f *recvFlow) countLocked() (messages, bytes int) {
 	if f.captured {
 		return f.finalMessages, f.finalBytes
 	}
-	return len(f.pending), f.bytes
+	return f.queuedLocked(), f.bytes
 }
 
 // sendFlow is one stream's send direction: the peer's message window, the last

@@ -172,17 +172,17 @@ func TestRecvFlowAdmitPopAndCredit(t *testing.T) {
 	if err := flow.admitLocked(1, []byte("one"), false); err != nil {
 		t.Fatalf("admit 1: %v", err)
 	}
-	if len(flow.pending) != 1 || flow.bytes != 3 {
-		t.Fatalf("after admit: %d messages, %d bytes; want 1, 3", len(flow.pending), flow.bytes)
+	if flow.queuedLocked() != 1 || flow.bytes != 3 {
+		t.Fatalf("after admit: %d messages, %d bytes; want 1, 3", flow.queuedLocked(), flow.bytes)
 	}
 	gapErr := flow.admitLocked(3, []byte("gap"), false)
 	if gapErr == nil {
 		t.Fatal("a sequence gap must be rejected")
 	}
 	requireCode(t, gapErr, connect.CodeDataLoss)
-	if len(flow.pending) != 1 || flow.bytes != 3 {
+	if flow.queuedLocked() != 1 || flow.bytes != 3 {
 		t.Fatalf("the rejected gap changed the queue: %d messages, %d bytes; want 1, 3",
-			len(flow.pending), flow.bytes)
+			flow.queuedLocked(), flow.bytes)
 	}
 	if err := flow.admitLocked(2, []byte("two"), false); err != nil {
 		t.Fatalf("admit 2 after the rejected gap: %v", err)
@@ -200,8 +200,43 @@ func TestRecvFlowAdmitPopAndCredit(t *testing.T) {
 	if _, credit, due := flow.popLocked(); !due || credit != 2 {
 		t.Fatalf("second pop credit = %d, %v; want 2, true", credit, due)
 	}
-	if len(flow.pending) != 0 || flow.bytes != 0 {
-		t.Fatalf("queue after draining = %d messages, %d bytes; want 0, 0", len(flow.pending), flow.bytes)
+	if flow.queuedLocked() != 0 || flow.bytes != 0 {
+		t.Fatalf("queue after draining = %d messages, %d bytes; want 0, 0", flow.queuedLocked(), flow.bytes)
+	}
+}
+
+// TestRecvFlowCompactsInsteadOfGrowing pins the other half of the queue reuse:
+// a stream that keeps at least one message queued must reuse consumed slots
+// instead of letting the array follow the number of frames received. Without
+// compaction the slice would grow for the whole life of a busy stream even
+// though its depth never exceeds one.
+func TestRecvFlowCompactsInsteadOfGrowing(t *testing.T) {
+	t.Parallel()
+	flow := newRecvFlow(0, 0, 1)
+	nextSeq := int64(1)
+	queued := 0
+	for i := 0; i < 128; i++ {
+		payload := fmt.Sprintf("m%d", i)
+		if err := flow.admitLocked(nextSeq, []byte(payload), false); err != nil {
+			t.Fatalf("admit %d: %v", nextSeq, err)
+		}
+		nextSeq++
+		queued++
+		if queued < 2 {
+			continue
+		}
+		message, _, _ := flow.popLocked()
+		if want := fmt.Sprintf("m%d", i-1); string(message.raw) != want {
+			t.Fatalf("pop at %d = %q, want %q", i, message.raw, want)
+		}
+		queued--
+	}
+	if slots := cap(flow.pending); slots > 4 {
+		t.Fatalf("queue array grew to %d slots while depth stayed at one", slots)
+	}
+	message, _, _ := flow.popLocked()
+	if want := "m127"; string(message.raw) != want {
+		t.Fatalf("last pop = %q, want %q", message.raw, want)
 	}
 }
 
@@ -217,9 +252,9 @@ func TestRecvFlowStartSeqAfterEmbeddedMessage(t *testing.T) {
 	if err := flow.admitLocked(2, []byte("next"), true); err != nil {
 		t.Fatalf("admit 2: %v", err)
 	}
-	if len(flow.pending) != 1 || !flow.pending[0].compressed {
+	if flow.queuedLocked() != 1 || !flow.pending[flow.head].compressed {
 		t.Fatalf("queued message = %d entries, compressed %v; want 1, true",
-			len(flow.pending), flow.pending[0].compressed)
+			flow.queuedLocked(), flow.pending[flow.head].compressed)
 	}
 }
 
@@ -235,8 +270,8 @@ func TestRecvFlowRejectsBeyondWindow(t *testing.T) {
 	}
 	err := flow.admitLocked(2, []byte("b"), false)
 	requireCode(t, err, connect.CodeDataLoss)
-	if len(flow.pending) != 1 || flow.bytes != 1 {
-		t.Fatalf("after the rejected frame: %d messages, %d bytes; want 1, 1", len(flow.pending), flow.bytes)
+	if flow.queuedLocked() != 1 || flow.bytes != 1 {
+		t.Fatalf("after the rejected frame: %d messages, %d bytes; want 1, 1", flow.queuedLocked(), flow.bytes)
 	}
 	if flow.received != 2 {
 		t.Fatalf("received = %d after the rejected frame, want 2", flow.received)
@@ -253,8 +288,8 @@ func TestRecvFlowRejectsOverBudget(t *testing.T) {
 	}
 	err := flow.admitLocked(2, []byte("e"), false)
 	requireCode(t, err, connect.CodeResourceExhausted)
-	if len(flow.pending) != 1 || flow.bytes != 4 {
-		t.Fatalf("after the rejected frame: %d messages, %d bytes; want 1, 4", len(flow.pending), flow.bytes)
+	if flow.queuedLocked() != 1 || flow.bytes != 4 {
+		t.Fatalf("after the rejected frame: %d messages, %d bytes; want 1, 4", flow.queuedLocked(), flow.bytes)
 	}
 }
 
@@ -275,8 +310,8 @@ func TestRecvFlowClearKeepsWindow(t *testing.T) {
 	}
 	received, dequeued := flow.received, flow.dequeued
 	flow.clearLocked()
-	if len(flow.pending) != 0 || flow.bytes != 0 {
-		t.Fatalf("queue after clear = %d messages, %d bytes; want 0, 0", len(flow.pending), flow.bytes)
+	if flow.queuedLocked() != 0 || flow.bytes != 0 {
+		t.Fatalf("queue after clear = %d messages, %d bytes; want 0, 0", flow.queuedLocked(), flow.bytes)
 	}
 	if flow.received != received || flow.dequeued != dequeued {
 		t.Fatalf("clear rolled the window back: received %d->%d, dequeued %d->%d",

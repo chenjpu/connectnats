@@ -87,6 +87,7 @@
 | R-P2-21 | 陈旧注释：`M6 adds the timer`、`reader 退订` | 自查 | 改注释：keepalive 指向 `keepalive.go`，`design.md` §5.5 改为「停止收帧并清理路由」 | 已修 |
 | R-P2-22 | `Service.isClosed()` 每次 dispatch 取 `service.mu`；`metricsInfo()` 在判空之前求值 | 外部 C8#5/#6 | `closed` 改 `atomic.Bool`（1.0 已交付）；`metricsInfo` 惰性构造按 profile 关闭：CPU 累计 0.02 s / 19.57 s（0.1%），不进热点（ADR-059） | 已结（§13.7） |
 | R-P2-23 | 每次调用的构造分配（两端各约 15% cum） | 自查（ADR-060 遗留） | 两个 `sync.Once` + 闭包对改为字段 + 方法；一元删掉派生 ctx 与 `cancel`，`cleanup` 直接关 `wake`。`BenchmarkUnary` 77 → 70 `allocs/op`，新增 `BenchmarkBidiOpen` 169 → 164（ADR-061） | 已修（§13.8） |
+| R-P2-24 | 入站队列每收一帧分配一次底层数组（`popLocked` 从前端切片，深度 1 时 cap 归零） | 自查（ADR-062） | `recvFlow` 加 `head`，排空后截回 0；队列满且有空槽时先把存活消息压实到头部再扩容。`BenchmarkBidiPingPong` 46 → 44 `allocs/op`、2740 → 2580 B（ADR-062） | 已修（§13.9） |
 
 ### 2.4 不采纳 / 已证伪
 
@@ -722,3 +723,16 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 判据 | 四道门禁全绿 + `TestBenchmarkBudgets`；`TestUnaryInFlightGoroutines` 仍是 64，构造期没有新增 goroutine |
 | 范围外 | 服务端 `CallInfo`/`ServerInfo`（metadata 方向校验与 handler 状态）与 handler ctx 保持；`ServerURL` 不缓存（重连后必须报新地址）；流式保留派生 ctx |
 | 不记录 | `BenchmarkBidiOpen` 不进分配预算：`-benchtime` 非整除时 `allocs/op` 会差 1（建流与 setup 的摊销），做成断言就是 flaky |
+
+### 13.9 入站队列不再为每一帧分配数组（2026-12-11）
+
+来源：`BenchmarkBidiPingPong` 的 alloc_objects（`R-P2-24`）。§13.6/§13.8 处理的是每调用的构造，这条是第一个落在稳态收帧路径上的分配。
+
+| 项 | 内容 |
+|---|---|
+| 触发 | `admitLocked` 的 append 每次往返 2 次分配（两端各一），20,000 次往返 40,006 个对象；`popLocked` 的 `pending[1:]` 在深度 1 时把 cap 降到 0，下一帧只能重新分配 |
+| 改动 | `recvFlow` 增加 `head`；`popLocked` 清零槽位后前移，排空时截回 0；`queueLocked` 在队列已满且存在空槽时压实存活消息而不是扩容；`queuedLocked()` 取代 `len(pending)`（ADR-062） |
+| 数据 | `BenchmarkBidiPingPong` 46 → 44 `allocs/op`、2740 → 2576–2582 B/op，预算收窄到 44 / 2650；`BenchmarkUnary` 70 / 约 5450 B 不变，`BenchmarkBidiOpen` 164 不变 |
+| 反向验证 | 把 `queueLocked` 换回直接 append，新用例 `TestRecvFlowCompactsInsteadOfGrowing` 失败在 153 个槽；恢复后通过。128 次深度 1 的收发后数组不超过 4 个槽 |
+| 判据 | 四道门禁全绿 + `TestBenchmarkBudgets`；`received-dequeued == queuedLocked()` 等不变量断言未改，只改了取队列深度的表达式 |
+| 边界 | 数组保留到流的高水位（峰值本来就要分配），终止时 `clearLocked` 置 nil；不引入环形缓冲，不改窗口/预算语义 |

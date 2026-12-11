@@ -74,7 +74,7 @@ func sampleClient(s *clientStream) clientState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sum := 0
-	for _, message := range s.recv.pending {
+	for _, message := range s.recv.pending[s.recv.head:] {
 		sum += len(message.raw)
 	}
 	return clientState{
@@ -90,7 +90,7 @@ func sampleClient(s *clientStream) clientState {
 		cleanupPending: s.cleanupPending,
 		metaBytes:      s.responseMetaBytes,
 		headerMax:      s.opts.headerMaxBytes,
-		pending:        len(s.recv.pending),
+		pending:        s.recv.queuedLocked(),
 		pendingBytes:   s.recv.bytes,
 		sumRaw:         sum,
 		received:       s.recv.received,
@@ -175,11 +175,11 @@ func sampleServer(s *serverStream) serverState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sum := 0
-	for _, message := range s.recv.pending {
+	for _, message := range s.recv.pending[s.recv.head:] {
 		sum += len(message.raw)
 	}
 	return serverState{
-		pending:         len(s.recv.pending),
+		pending:         s.recv.queuedLocked(),
 		pendingBytes:    s.recv.bytes,
 		sumRaw:          sum,
 		received:        s.recv.received,
