@@ -85,7 +85,7 @@ func TestUnaryStreamIDCollisionIsRejected(t *testing.T) {
 	if err := second.expectError(); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("second call = %v (code %v), want invalid_argument", err, connect.CodeOf(err))
 	}
-	if got := syncMapLen(&service.cancelRoutes); got != 1 {
+	if got := service.cancelRouteCount(); got != 1 {
 		t.Fatalf("cancelRoutes = %d, want 1: the rejected call left a route behind", got)
 	}
 	service.mu.Lock()
@@ -116,6 +116,6 @@ func TestUnaryStreamIDCollisionIsRejected(t *testing.T) {
 		service.mu.Lock()
 		live := service.unaryLive
 		service.mu.Unlock()
-		return live == 0 && syncMapLen(&service.cancelRoutes) == 0
+		return live == 0 && service.cancelRouteCount() == 0
 	})
 }

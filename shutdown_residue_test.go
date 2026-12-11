@@ -137,7 +137,7 @@ func TestShutdownTimeoutLogsResidualCalls(t *testing.T) {
 		service.mu.Lock()
 		streams, unary := len(service.streams), service.unaryLive
 		service.mu.Unlock()
-		return streams == 0 && unary == 0 && syncMapLen(&service.cancelRoutes) == 0
+		return streams == 0 && unary == 0 && service.cancelRouteCount() == 0
 	})
 	if err := service.Shutdown(context.Background()); err != nil {
 		t.Fatalf("second Shutdown after the drain: %v", err)

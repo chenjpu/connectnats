@@ -2188,3 +2188,33 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **后果与复查条件**：共享切片是只读约定——只允许整片赋值，不允许 `append` 或原地改元素；违反会污染后续帧，且现有测试只在极端场景下才可能发现。若将来需要 per-call 可变 header 值，必须重新分配而不是复用。收益与机器无关；`ns/op` 只记录不断言。
 
 **修正**：ADR-060「已否决 `sync.Pool` 复用编码缓冲」只针对缓冲池化，本条不涉及；编码缓冲仍是每次新建。
+
+---
+
+## ADR-068 两个每调用路由表改用普通 map + 锁，去掉 `sync.Map` 的节点与键装箱
+
+**背景**：ADR-067 之后 `BenchmarkUnary` 为 60 `allocs/op`。`alloc_objects` 里还剩 `sync.Map` 的两处写入：客户端 `Transport.routes` 的 `Store`（`attach`）与服务端 `Service.cancelRoutes` 的 `LoadOrStore`（`registerUnary`）。每次写入贡献 2 个对象：一个 `internal/sync` 的 entry 节点，一个把 string 键装箱成 `any` 的 16 B 副本。两处合计 **4.0/op**，比 ADR-067 估算表里的「约 2」大一倍。
+
+**事实**（2026-12-11，WSL2 linux/amd64）：
+
+1. 这两个表都是「写一次、读一次」的调用登记表，不是读多写多的缓存：`routes` 在 attach 写、detach 删，demux 每条响应读一次；`cancelRoutes` 在 `registerUnary` 写、`unregisterUnary` 删，取消帧与 Shutdown 快照读。
+2. `dispatch` 不能改读 `Transport.streams`（同一批键已存在那张表里），因为 `streams` 由 `mu` 保护，而 demux 每条消息取 `mu` 会与 attach/detach/Shutdown 争用；注释里原本就写明这一点。
+3. 服务端 `cancelRoutes` 与 `unaryLive` 本来就要一起变动（注册时先查重再计数，注销时删除再减计数），共用 `mu` 后一次锁就能让路由与计数处在同一瞬态，`Shutdown` 的残留日志也不必再分两次采样。
+4. `subjects`（procedure 缓存）与 `poolRoutes`（每条流一个、取消时读）继续用 `sync.Map`：前者是读多写少且写入只在 miss，后者不是每调用路径。
+
+**决策**：
+
+1. **客户端**：`Transport.routes` 改为 `map[string]clientCall`，由新的 `routesMu sync.RWMutex` 保护；`dispatch` 取 `RLock` 读出后立即释放再投递，`attach`/`detach` 取 `Lock`。锁序固定为 `mu → routesMu`（只有 `attach` 嵌套），`detach` 先动 `routesMu` 再取 `mu`，不存在反向嵌套。
+2. **服务端**：`Service.cancelRoutes` 改为 `map[string]*serverUnaryCall`，复用既有的 `s.mu`；`registerUnary` 用存在性检查替代 `LoadOrStore`，`unregisterUnary` 在锁内删除并减计数，`dispatchCancel` 在锁内取指针后立即释放，`snapshotUnaryCalls` 在锁内拷贝，`logShutdownResidue` 一次读三个数。
+3. **测试钩子**：`Transport.routeCount()` 与 `Service.cancelRouteCount()` 供测试断言「没有调用泄漏」，替代对 `sync.Map` 的 `Range` 计数；`syncMapLen` 仍用于 `poolRoutes`。
+
+**证据**：
+
+- `BenchmarkUnary`：**60 → 56** `allocs/op`，5302 → **5159–5167 B/op**（`20000x`，五次）；预算收窄到 **56 / 5200 B**。
+- `BenchmarkBidiPingPong` 不变：42 / 2546 B（它不构造调用，路由表只在 open 时写一次）。
+- `ns/op` 仍在 116–138k 区间，与改动前同分布；没有可测的锁开销。
+- 全量 `-race` 通过；`registry_ceiling`/`registry_injection`/`termination_matrix`/`unary_collision`/`shutdown_residue` 的计数断言只换了取值方式，语义未改。
+
+**已否决**：把 `routes` 分片（键空间是并发调用数，分片只会多一层间接与更多锁）；让 `dispatch` 读 `streams`（争用 `mu`，见事实 2）；把 string 键预装箱存进调用对象（读路径仍要 entry 节点，且给每个调用多加一个字）；对 `cancelRoutes` 单独加一把锁（`unaryLive` 与它必须同时变动，共用 `mu` 更简单）。
+
+**后果与复查条件**：demux 每条响应多一次 `RLock`/`RUnlock`（两个原子操作），换掉每调用两次堆分配；如果真实部署里并发 attach 很高、`routesMu` 出现可测争用，再评估分片或回到 `sync.Map`。不改协议、API、选项默认值。

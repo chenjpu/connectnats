@@ -436,14 +436,14 @@ func (h *terminationHarness) shutdownAndDrain() {
 		live := h.service.unaryLive + len(h.service.streams)
 		h.service.mu.Unlock()
 		return live == 0 &&
-			syncMapLen(&h.service.cancelRoutes) == 0 &&
+			h.service.cancelRouteCount() == 0 &&
 			syncMapLen(&h.service.poolRoutes) == 0
 	})
 	eventually(h.t, 5*time.Second, "the transport registries to drain", func() bool {
 		h.transport.mu.Lock()
 		live := len(h.transport.streams) + h.transport.pending
 		h.transport.mu.Unlock()
-		return live == 0 && syncMapLen(&h.transport.routes) == 0
+		return live == 0 && h.transport.routeCount() == 0
 	})
 	if got := h.service.SubscriptionCount(); got != 0 {
 		h.t.Fatalf("service subscriptions after drain = %d, want 0", got)

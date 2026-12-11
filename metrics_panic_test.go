@@ -90,7 +90,7 @@ func TestMetricsPanicDuringConstructionReleasesTheSlot(t *testing.T) {
 			if streams != 0 || pending != 0 {
 				t.Fatalf("after the panic: %d streams, %d pending, want 0 and 0", streams, pending)
 			}
-			if got := syncMapLen(&transport.routes); got != 0 {
+			if got := transport.routeCount(); got != 0 {
 				t.Fatalf("after the panic: %d routes, want 0", got)
 			}
 			if got := started.Load(); got != 1 {

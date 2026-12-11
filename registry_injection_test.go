@@ -192,10 +192,10 @@ func registrySnapshotOf(service *Service, transport *Transport) registrySnapshot
 	transport.mu.Unlock()
 	return registrySnapshot{
 		serverPool:   syncMapLen(&service.poolRoutes),
-		serverCancel: syncMapLen(&service.cancelRoutes),
+		serverCancel: service.cancelRouteCount(),
 		serverStream: serverStream,
 		unaryLive:    unaryLive,
-		clientRoutes: syncMapLen(&transport.routes),
+		clientRoutes: transport.routeCount(),
 		clientStream: clientStream,
 	}
 }

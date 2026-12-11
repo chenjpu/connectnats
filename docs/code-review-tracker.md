@@ -802,3 +802,16 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 反向验证 | 改动后 `setHeader` 从 `alloc_objects` 前列消失；服务端构造的 `streamMessage` 项消失；open/ready 帧的常量值全部命中共享切片 |
 | 判据 | 四道门禁全绿 + `TestBenchmarkBudgets`；header 值与协议不变，失败的 procedure 仍不缓存，`subjectFor` 测试未改 |
 | 边界 | 共享切片只读（只允许整片赋值）；`ServerInfo` 仍每调用新建；不改协议、API、选项默认值 |
+
+### 13.15 每调用路由表去掉 `sync.Map`（2026-12-11）
+
+来源：ADR-067 之后的 alloc profile。`setHeader` 与构造分配都清掉后，`sync.Map` 的两处 per-call 写入成为下一档。
+
+| 项 | 内容 |
+|---|---|
+| 触发 | `attach` 的 `routes.Store` 与 `registerUnary` 的 `cancelRoutes.LoadOrStore` 各 1 个 entry 节点 + 1 次 string 键装箱，合计 4.0/op |
+| 改动 | 客户端 `routes` 改 `map` + `RWMutex`（demux 只读，attach/detach 写）；服务端 `cancelRoutes` 改 `map`，与 `unaryLive` 共用 `s.mu`；测试改用 `routeCount`/`cancelRouteCount`（ADR-068） |
+| 数据 | `BenchmarkUnary` 60 → 56 `allocs/op`、5302 → 5159–5167 B，预算 56 / 5200；`BidiPingPong` 仍 42 / 2546 |
+| 反向验证 | `ns/op` 仍在 116–138k 同分布；`registry_ceiling`/`registry_injection`/`termination_matrix`/`unary_collision`/`shutdown_residue` 的计数断言换成锁内读取，语义未改 |
+| 判据 | 四道门禁全绿 + 全量 `-race` + `TestBenchmarkBudgets`；锁序固定 `mu → routesMu`，无反向嵌套 |
+| 边界 | `subjects` 与 `poolRoutes` 继续用 `sync.Map`；不改协议、API、选项默认值 |

@@ -608,33 +608,41 @@ func (s *Service) registerUnary(call *serverUnaryCall) error {
 	if s.closed.Load() {
 		return errorf(connect.CodeUnavailable, "server is not accepting calls")
 	}
-	if _, loaded := s.cancelRoutes.LoadOrStore(call.streamID, call); loaded {
+	if _, exists := s.cancelRoutes[call.streamID]; exists {
 		return errorf(connect.CodeInvalidArgument, "stream ID %q is already active", call.streamID)
 	}
+	s.cancelRoutes[call.streamID] = call
 	s.unaryLive++
 	return nil
 }
 
 // unregisterUnary removes the call and wakes Shutdown when it was the last one.
 func (s *Service) unregisterUnary(streamID string) {
-	s.cancelRoutes.Delete(streamID)
 	s.mu.Lock()
+	delete(s.cancelRoutes, streamID)
 	s.unaryLive--
 	s.closeDrainedLocked()
 	s.mu.Unlock()
+}
+
+// cancelRouteCount reports the number of live unary calls. Tests use it to
+// assert that no call leaks.
+func (s *Service) cancelRouteCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.cancelRoutes)
 }
 
 // snapshotUnaryCalls returns the single-message unary calls that were live when
 // Shutdown began. No call can register after closed is set, so the snapshot is
 // complete.
 func (s *Service) snapshotUnaryCalls() []*serverUnaryCall {
-	var calls []*serverUnaryCall
-	s.cancelRoutes.Range(func(_, value any) bool {
-		if call, ok := value.(*serverUnaryCall); ok {
-			calls = append(calls, call)
-		}
-		return true
-	})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	calls := make([]*serverUnaryCall, 0, len(s.cancelRoutes))
+	for _, call := range s.cancelRoutes {
+		calls = append(calls, call)
+	}
 	return calls
 }
 
@@ -873,11 +881,9 @@ func (s *Service) dispatchCancel(msg *nats.Msg) {
 	if streamID == "" || strings.Contains(streamID, ".") {
 		return
 	}
-	value, ok := s.cancelRoutes.Load(streamID)
-	if !ok {
-		return
-	}
-	call, ok := value.(*serverUnaryCall)
+	s.mu.Lock()
+	call, ok := s.cancelRoutes[streamID]
+	s.mu.Unlock()
 	if !ok {
 		return
 	}

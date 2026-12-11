@@ -74,9 +74,14 @@ type Transport struct {
 	poolStopOnce sync.Once
 	// poolDone closes when the demux goroutine has exited.
 	poolDone chan struct{}
-	// routes maps a stream token to its call without taking mu on the delivery
-	// path. Entries are added by attach and removed by detach.
-	routes sync.Map
+	// routesMu guards routes. The delivery path takes it for reading, while
+	// attach and detach take it for writing; a per-message lookup therefore
+	// never waits on the Transport's own mu. attach holds mu and then takes
+	// routesMu; no path takes them in the opposite order.
+	routesMu sync.RWMutex
+	// routes maps a stream token to its call. Entries are added by attach and
+	// removed by detach.
+	routes map[string]clientCall
 	// subjects caches the open subject of each procedure this transport has
 	// called. Generated clients fix the procedure per RPC, so the key space is
 	// the application's method surface, not traffic, and entries never need
@@ -149,6 +154,7 @@ func NewTransport(conn *nats.Conn, options ...Option) (*Transport, error) {
 		poolGone:   make(chan struct{}),
 		poolDone:   make(chan struct{}),
 		streams:    make(map[string]clientCall),
+		routes:     make(map[string]clientCall),
 		drained:    make(chan struct{}),
 	}
 	if err := transport.openPool(); err != nil {
@@ -311,15 +317,21 @@ func (t *Transport) dispatch(msg *nats.Msg) {
 	if !ok || streamID == "" || strings.Contains(streamID, ".") {
 		return
 	}
-	value, ok := t.routes.Load(streamID)
-	if !ok {
-		return
-	}
-	call, ok := value.(clientCall)
+	t.routesMu.RLock()
+	call, ok := t.routes[streamID]
+	t.routesMu.RUnlock()
 	if !ok {
 		return
 	}
 	call.deliver(msg)
+}
+
+// routeCount reports the number of attached routes. Tests use it to assert
+// that no call leaks; the delivery path never needs a count.
+func (t *Transport) routeCount() int {
+	t.routesMu.RLock()
+	defer t.routesMu.RUnlock()
+	return len(t.routes)
 }
 
 // abortStreams ends every registered call with err. It does not close the pool:
@@ -584,7 +596,9 @@ func (t *Transport) attach(stream clientCall) error {
 	}
 	t.pending--
 	t.streams[stream.id()] = stream
-	t.routes.Store(stream.id(), stream)
+	t.routesMu.Lock()
+	t.routes[stream.id()] = stream
+	t.routesMu.Unlock()
 	return nil
 }
 
@@ -593,7 +607,9 @@ func (t *Transport) attach(stream clientCall) error {
 // ends during the opening handshake stops counting against maxConcurrent even
 // while its route stays for the grace period.
 func (t *Transport) detach(stream clientCall) {
-	t.routes.Delete(stream.id())
+	t.routesMu.Lock()
+	delete(t.routes, stream.id())
+	t.routesMu.Unlock()
 	t.mu.Lock()
 	delete(t.streams, stream.id())
 	t.closeDrainedLocked()

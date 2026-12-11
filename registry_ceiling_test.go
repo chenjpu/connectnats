@@ -244,5 +244,5 @@ func serviceRegistryEntries(service *Service) int {
 	service.mu.Lock()
 	streams := len(service.streams)
 	service.mu.Unlock()
-	return streams + syncMapLen(&service.cancelRoutes)
+	return streams + service.cancelRouteCount()
 }

@@ -98,10 +98,11 @@ type Service struct {
 	poolRoutes sync.Map
 	// cancelRoutes maps a client stream token to a single-message unary call. It
 	// is written by dispatchUnary and read by dispatchCancel, both on NATS
-	// callback goroutines, so a sync.Map keeps the broadcast path lock-free.
-	cancelRoutes sync.Map
+	// callback goroutines. mu guards it together with unaryLive, so a call is
+	// counted and routed under one lock and Shutdown can read both at once.
+	cancelRoutes map[string]*serverUnaryCall
 	// unaryLive counts single-message unary calls. It is guarded by mu because
-	// Shutdown waits for it; cancelRoutes has no length.
+	// Shutdown waits for it.
 	unaryLive int
 
 	mu      sync.Mutex
@@ -206,23 +207,24 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		opts.metrics = composeMicroMetrics(opts.metrics, recorder)
 	}
 	service := &Service{
-		conn:        conn,
-		server:      server,
-		opts:        opts,
-		routes:      routes,
-		owners:      owners,
-		queueGroups: queueGroups,
-		sem:         newCallLimiter(opts.maxConcurrent),
-		keepalive:   newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout, opts.streamIdleTimeout),
-		instanceID:  instanceID,
-		microID:     microID,
-		started:     started,
-		poolPrefix:  opts.inboxPrefix + "." + instanceID + ".",
-		poolFrames:  make(chan *nats.Msg, poolQueueCapacity(opts)),
-		poolGone:    make(chan struct{}),
-		poolDone:    make(chan struct{}),
-		streams:     make(map[*serverStream]struct{}),
-		drained:     make(chan struct{}),
+		conn:         conn,
+		server:       server,
+		opts:         opts,
+		routes:       routes,
+		owners:       owners,
+		queueGroups:  queueGroups,
+		sem:          newCallLimiter(opts.maxConcurrent),
+		keepalive:    newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout, opts.streamIdleTimeout),
+		instanceID:   instanceID,
+		microID:      microID,
+		started:      started,
+		poolPrefix:   opts.inboxPrefix + "." + instanceID + ".",
+		poolFrames:   make(chan *nats.Msg, poolQueueCapacity(opts)),
+		poolGone:     make(chan struct{}),
+		cancelRoutes: make(map[string]*serverUnaryCall),
+		poolDone:     make(chan struct{}),
+		streams:      make(map[*serverStream]struct{}),
+		drained:      make(chan struct{}),
 	}
 	// The request-inbox pool comes first: ready names an inbox rooted in
 	// poolPrefix, so the subscription has to exist before any method
@@ -503,19 +505,13 @@ func (s *Service) Shutdown(ctx context.Context) error {
 }
 
 // logShutdownResidue reports the calls Shutdown is still waiting on when its
-// context expires. The first two counts are read under mu; cancelRoutes has no
-// length and is ranged separately, so a call that releases while the timeout
-// fires may appear in one count and not the next. The record explains the
-// residue; it is not an audit trail.
+// context expires. All three counts are read under one lock, so the record is
+// a single instant rather than three samples. The record explains the residue;
+// it is not an audit trail.
 func (s *Service) logShutdownResidue() {
 	s.mu.Lock()
-	streams, unaryCalls := len(s.streams), s.unaryLive
+	streams, unaryCalls, cancelRoutes := len(s.streams), s.unaryLive, len(s.cancelRoutes)
 	s.mu.Unlock()
-	cancelRoutes := 0
-	s.cancelRoutes.Range(func(_, _ any) bool {
-		cancelRoutes++
-		return true
-	})
 	s.opts.logShutdownResidue(streams, unaryCalls, cancelRoutes)
 }
 
