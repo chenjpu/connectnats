@@ -3,9 +3,14 @@ name: nightly
 # The cluster job starts a three-node NATS cluster on the runner, so the
 # cross-node tests run on every scheduled build without repository secrets. It
 # is single-host with routes: interest propagation and route forwarding are
-# exercised, WAN latency and network partitions are not. A real deployment can
-# still override CONNECTNATS_CLUSTER_URL with a secret. The soak job runs an
-# in-process NATS server and needs no deployment.
+# exercised. A real deployment can still override CONNECTNATS_CLUSTER_URL with a
+# secret. The soak job runs an in-process NATS server and needs no deployment.
+#
+# The wan job adds the failure shapes the cluster cannot: a loopback TCP proxy
+# injects a 40 ms round trip and a hard cut at the client edge, and the leaf test
+# (which also runs in ci) starts a hub and a leaf node in process. That is
+# emulation, not a real cross-machine WAN, and the cut is at the client, not a
+# split between NATS servers; both limits are recorded in ADR-071.
 
 on:
   schedule:
@@ -142,6 +147,25 @@ jobs:
             echo "=== nats-$node ==="
             docker logs "nats-$node" || true
           done
+
+  # No container and no second host: the proxy and the leaf node both live in
+  # the test process (internal/natstest/proxy.go, leaf_test.go). The tests are
+  # gated by CONNECTNATS_WAN because the delay makes them slower than the
+  # default suite; this job is the nightly gate, and a developer can run the
+  # same command locally.
+  wan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Delayed link and client-edge partition
+        run: go test -race -count=1 -timeout=10m -run '^(TestWANLatencyKeepsCallsCorrect|TestPartitionEndsInflightCallAndRecovers)$' .
+        env:
+          CONNECTNATS_WAN: '1'
 
   soak:
     runs-on: ubuntu-latest

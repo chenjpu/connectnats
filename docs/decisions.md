@@ -2286,3 +2286,35 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - 用单流 `ns/op` 推断 demux 饱和（单流 85–89µs 由往返延迟主导，测不到分发吞吐）。
 
 **后果与复查条件**：基准是进程内 broker，客户端、服务端与 nats-server 共享一个 Go 运行时，syscall 与调度占比与真实部署不同；它只能用于相对判断「有没有饱和点」，不能当容量数字。若真实部署证据推翻本条，按 §8.6 的候选顺序重开，并在新 ADR 里注明 supersede 本条的「暂不分片」。
+
+---
+
+## ADR-071 把 leaf 与 WAN/分区边界补成可复现测试：进程内 leaf + 环回代理，nightly 跑延迟与客户端断链
+
+**背景**：2026-12-02 的 V2-P1-4 裁决把 route/leaf 断线与网络延迟/分区复现搁置，理由是没有可用的外部 hub/leaf 环境；`design.md` §8.4 与 `v0.2-gap-analysis.md` §9.4 如实记着这一点，P16-H 的剩余格与 P16-R 的验收都指向同一缺口。本轮要把能单机复现的部分补成测试，而不是继续以「需要外部部署」为由留空。
+
+**事实**：2026-12-11，WSL2 linux/amd64，Go 1.27.4，nats-server v2.15.3。
+
+1. hub + leaf 可以在同一进程里起：hub 设 `LeafNode.Host/Port`，leaf 设 `LeafNode.Remotes` 指向该端口；`NumLeafNodes() > 0` 后跨节点投递可用（本次约 60ms 建链，`TestLeafNodeCrossesInterestAndStreams` 全流程 0.06s）。
+2. 环回 TCP 代理（`internal/natstest/proxy.go`）可在每个 Write 前注入固定单向延迟，也可关闭全部连接并拒绝新连接；nats.go 按 `ReconnectWait` 重连，恢复后池订阅自动重建。`CONNECTNATS_WAN=1` 下两条用例在 `-race -count=2` 通过（1.5s 与 3.0s）。
+
+**决定**：
+
+1. 新增 `TestLeafNodeCrossesInterestAndStreams`，默认进常规 CI：服务在 hub，客户端连 leaf，一元与 bidi 都要跨 leaf 成功；不引入容器或外部进程。
+2. 新增 `wan_test.go` 两条，`CONNECTNATS_WAN=1` 门控，nightly 的 `wan` job 以 `-race` 运行：
+   - `TestWANLatencyKeepsCallsCorrect`：20ms 单向（40ms RTT），window=1 的 20 条服务端流、10 次 bidi 往返与一次一元；断言正确性与「观测耗时 ≥ 注入延迟」，不设上限。
+   - `TestPartitionEndsInflightCallAndRecovers`：handler 运行中切断代理；在途调用必须在 6s 内结束，路由计数回到 0；恢复链路后 20s 内新一元调用成功，不重建 transport。
+3. 代理只在测试内使用（`internal/natstest`，不拆包），生产代码不引入任何延迟或故障注入开关。
+
+**已否决**：
+
+- 用 toxiproxy / `tc netem` / 一次性容器：需要权限或新服务，而 nightly 已有一个 docker 集群 job；这里要的是能本地复现的最小注入，不是第二套基础设施。
+- 为延迟用例断言上限耗时：共享 runner 上只会变成 flake；注入延迟是下界，失败只可能来自功能错误。
+- 为断链用例断言具体错误码：nats.go 在重连期间可能缓冲 publish，最终错误取决于计时；本例只要求「在途调用结束且有错误」，并记录实际 code。
+
+**supersede 的范围**：
+
+- 2026-12-02 V2-P1-4 裁决中「搁置 route/leaf 断开、网络延迟/分区」的范围收窄：leaf 跨节点与客户端侧延迟/断链已进入测试与 nightly；仍未覆盖的是 route 切换（节点间链路断开/重连）、NATS 服务器之间的分区，以及真实跨机器 WAN。
+- `design.md` §8.4 与 `v0.2-gap-analysis.md` §9.4 中「没有可用的外部环境」的结论按新证据改写，旧句保留日期，不改写历史判断。
+
+**后果与复查条件**：代理是单进程环回，40ms 是注入值而不是测量值，不能当容量或 SLA 数字；断链在客户端边缘，不等于集群分区。若 nightly 出现 flake，先检查 20s 恢复窗口在共享 runner 上是否过紧：只允许放宽等待上限，不放宽「在途调用必须结束、路由必须释放、链路恢复后必须可用」三条断言。route 切换与真实跨机器 WAN 仍按原计划（`TestRouteLoss…`）待补。
