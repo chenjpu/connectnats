@@ -227,6 +227,19 @@
 - route / leaf 拓扑与跨集群 subject 传播；
 - 网络分区、跨机器 RTT、网关对 `_cancel.>` 的限流；
 - 真实 24 小时流量与跨机器长稳（本仓库只有本机 loopback 基准与可选的夜间 soak）；
-- 不同版本客户端与服务端混跑（v1 明确不承诺跨版本互通）。
+- 不同版本客户端与服务端混跑（v1 明确不承诺跨版本互通）；
+- 慢消费者把一条流的写阻塞住时的尾延迟：本机已定量（ADR-055/056，400 ms 写超时下该流 reader 在 200 ms 窗口内完成 0/200 帧），真实网络与网关下未测。
 
 环境具备后，先按 [development-plan.md](development-plan.md) 的 P16-H/P16-R 补齐故障用例，再更新本文。
+
+### 12.1 `C6` 锁窗口的现场取证
+
+线上若出现「单条流的 `Receive`/`Close`/指标回调停顿，且与某个慢消费者相关」，按 ADR-055 的触发留一条证据，步骤：
+
+1. 抓两次 goroutine 全栈，间隔 30 秒：`kill -QUIT <pid>`（Go 会把所有栈打到 stderr），或 `curl 'http://127.0.0.1:<addr>/debug/pprof/goroutine?debug=1'`（仅当进程启用了 `net/http/pprof`）。
+2. 找阻塞方：同一条流上 `serverStream.sendLocked` → `publishLocked` → `PublishMsg` → `net.(*conn).Write` 或 `syscall.Write`。Go 的 dump 不直接标出锁持有者，靠这条调用链判断是它握着 `mu` 在写。
+3. 找等锁方：同一时刻的 `handleInbound` → `late` 停在 `sync.runtime_SemacquireMutex`，或 `Close`、指标快照停在同一处。
+4. 顺手看后果：reader 停住后该流队列会填满，`Dropped()` 增长、调用以 `DataLoss` 结束；两条栈加这一条就是完整故事。
+5. 本地复核机制（不改变结论，只确认现象）：`go test -tags c6proto -run TestWriterPrototypeUnblocksReader -v .`，见 ADR-056。
+
+拿到第 2、3 步的栈就满足 ADR-055 的第一个条件。第二个条件已有机制数据，但真正的写协程实现还要一轮批次：`awaitCredit` 目前用 `sync.Cond` 等待，写协程阻塞在里面时终止帧排不进队列，得先把它改成可取消等待，`Close` 才能在写卡住时照样收尾。
