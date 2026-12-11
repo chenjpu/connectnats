@@ -41,6 +41,8 @@ go test -count=1 -timeout 10m ./...
 
 `golangci-lint` 还带两条复杂度棘轮：`gocyclo.min-complexity: 15` 与 `funlen`（100 行 / 60 语句）。阈值刻意低于 `optimization-plan.md` §3.2 里每一处推迟的拆分，所以**新增**函数超限必须拆开，或在声明上带一行 `//nolint:<linter> // 理由`；现有 7 个函数（`gocyclo`）与 2 个函数（`funlen`：`Mount`、`dispatchUnary`）就是这样标注的，无理由的 `//nolint` 不接受。顺带把函数拆小了，要同时删掉对应的 `//nolint`，否则棘轮只会越来越松。
 
+棘轮只管库本身：`example/` 与 `tools/` 是独立的子模块，但 CI 用同一份配置跑它们，所以配置里按路径单独排除这两类 linter（其它 linter 照旧）。示例的 `run` 是一路 `if err != nil` 的线性脚本，分析器是单遍 AST 遍历，为分数拆开只会更难读。在 `example/` 或 `tools/` 里跑 `golangci-lint run ./...` 也走这份配置，路径前缀分别是 `example/`、`tools/`。
+
 分配预算是单独一条用例：`go test -run '^TestBenchmarkBudgets$' -count=1 .`。它断言三条热路径的 `allocs/op` 与 `B/op` 不超过 v1.0.2 的记录值，`ns/op` 只写日志（跨机器噪声大于要抓的漂移）。它在 `-race` 下自我跳过，因为竞态运行时的分配会计进同一个计数器，所以 CI 的 `test` job 在 `-race` 全量之前单独跑一次。
 
 `go test` 还会在每个包的 `TestMain` 里跑资源泄漏检查，失败时直接让该包红：

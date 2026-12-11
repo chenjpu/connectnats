@@ -60,6 +60,14 @@ linters:
       - linters:
           - canonicalheader
         path: _test.go
+      # The ratchet guards the library's per-call paths. The example commands are
+      # linear demo scripts, where every `if err != nil` adds a branch, and the
+      # analyzers are single-pass AST walks; splitting either for the score would
+      # make them harder to follow, so the two limits do not apply there.
+      - linters:
+          - funlen
+          - gocyclo
+        path: ^(example|tools)/
       # The example commands print RPC responses to stdout for demonstration.
       # gosec's log-injection taint analysis (G706) does not model %d/%q, and a
       # demo has no log integrity boundary to protect.

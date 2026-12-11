@@ -621,7 +621,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 
 ## 13. 质量棘轮（2026-12-11）
 
-来源：v1.0.0 第三方综合评测。四项都只影响工程门禁与证据，不改线协议、Go API 与默认值；按 ADR-049 第 3 条，它们落在 1.0.2 的 tag 之后，不重跑 1.0.2 的冻结证据。
+来源：v1.0.0 第三方综合评测。四项都只影响工程门禁与证据，不改线协议、Go API 与默认值；按 ADR-049 第 3 条，它们落在 1.0.2 的 tag 之后，不重跑 1.0.2 的冻结证据。也因此不发 1.0.3：模块使用者看不到任何变化，`CHANGELOG` 不为内部门禁开版本；改动随下一次有实质内容的发布一起进入 tag。
 
 ### 13.1 复杂度棘轮（`gocyclo` / `funlen`）
 
@@ -631,6 +631,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | 改动 | `gocyclo.min-complexity: 15`；启用 `funlen`（100 行 / 60 语句），测试文件沿用既有排除规则 |
 | 命中 | `gocyclo` 7 个：`options.validate` 28、`keepaliveLoop.step` 25、`unaryCall.Receive` 24、`dispatchUnary` 22、`Mount` 20、`handleReady` 18、`Service.dispatch` 16；`funlen` 2 个：`Mount` 71 语句、`dispatchUnary` 112 行 |
 | 处置 | 每个函数在声明上带 `//nolint:<linter> // 理由`，理由写「为什么拆开更差」；不新增无理由的 `//nolint`。拆分仍按 `optimization-plan.md` §3.2 #6，只在改到该函数时顺带做 |
+| 范围 | 只管库本身。CI 的 `examples`/`tools` job 用同一份配置跑子模块，所以配置按路径排除这两个目录的 `gocyclo`/`funlen`：示例是线性脚本、分析器是单遍 AST 遍历，为分数拆开只会更难读。其它 linter 在两个子模块照旧生效（`gosec` 对示例的 `G706` 之前就是这样单独处理的） |
 | 判据 | 新增函数超限直接失败；删一条 `//nolint` 必须是真拆小了，不是调阈值 |
 
 ### 13.2 分配预算（`TestBenchmarkBudgets`）
