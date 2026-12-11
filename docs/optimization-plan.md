@@ -70,6 +70,7 @@
 | — | 一元 `watchContext` → `wake` 通道（**已落地，ADR-058**） | ADR-045 的触发：每调用一个 goroutine 的成本可测 | 32 在途调用 96 → 64 goroutine；`BenchmarkUnary` 78 → 77 `allocs/op`、5735 B；流式两条 watcher 按 ADR-058 保留 |
 | — | 每调用构造的两个 `sync.Once` 闭包对与一元派生 ctx（**已落地，ADR-061**） | ADR-060 的 alloc_space：两端构造各约 15% cum | `BenchmarkUnary` 77 → 70 `allocs/op`、5750 → 5449 B；新增 `BenchmarkBidiOpen` 169 → 164；服务端构造只归因未改 |
 | — | 入站队列排空后丢弃底层数组（**已落地，ADR-062**） | `BenchmarkBidiPingPong` 的 alloc profile：`admitLocked` 的 append 每次收帧 1 次分配 | `BenchmarkBidiPingPong` 46 → 44 `allocs/op`、2740 → 2580 B；不变量断言只改取值方式（`queuedLocked()`），语义未改 |
+| — | 每调用小字符串：`CallInfo.QueueGroup`、inbox 校验的 token 切片、编码列表的 `strings.Split`（**已落地，ADR-064**） | `BenchmarkUnary` 的 alloc profile：`queueGroupFor` 1/op + `validateInbox` 1.5/op + `headerList` 1/op | `BenchmarkUnary` 70 → 66 `allocs/op`、5454 → 5318 B；`CallInfo` 与校验规则不变，队列组在 `Mount` 时按服务算好 |
 | — | #8 `callMetrics` | 随 `C8#6`（ADR-045）一起 | 不单独排期 |
 
 `#7` 不做，除非先有构造期并发终止的新用例；它的收益是负的（删的是正确代码）。

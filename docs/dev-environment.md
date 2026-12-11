@@ -45,7 +45,7 @@ go test -count=1 -timeout 10m ./...
 
 棘轮只管库本身：`example/` 与 `tools/` 是独立的子模块，但 CI 用同一份配置跑它们，所以配置里按路径单独排除这两类 linter（其它 linter 照旧）。示例的 `run` 是一路 `if err != nil` 的线性脚本，分析器是单遍 AST 遍历，为分数拆开只会更难读。在 `example/` 或 `tools/` 里跑 `golangci-lint run ./...` 也走这份配置，路径前缀分别是 `example/`、`tools/`。
 
-分配预算是单独一条用例：`go test -run '^TestBenchmarkBudgets$' -count=1 .`。它断言三条热路径的 `allocs/op` 与 `B/op` 不超过当前树的记录值（1.0.2 时为 `ParseFrame` 1 / 48 B、`Unary` 78 / 5900 B、`BidiPingPong` 46 / 2790 B；ADR-058 之后 `Unary` 收窄为 77 / 5800 B，ADR-061 之后为 70 / 5500 B，ADR-062 之后 `BidiPingPong` 为 44 / 2650 B），`ns/op` 只写日志（跨机器噪声大于要抓的漂移）。它在 `-race` 下自我跳过，因为竞态运行时的分配会计进同一个计数器，所以 CI 的 `test` job 在 `-race` 全量之前单独跑一次。收益型改动把上限调低是这条用例的一部分：不收窄就等于把省下来的分配又还回去。
+分配预算是单独一条用例：`go test -run '^TestBenchmarkBudgets$' -count=1 .`。它断言三条热路径的 `allocs/op` 与 `B/op` 不超过当前树的记录值（1.0.2 时为 `ParseFrame` 1 / 48 B、`Unary` 78 / 5900 B、`BidiPingPong` 46 / 2790 B；ADR-058 之后 `Unary` 收窄为 77 / 5800 B，ADR-061 之后为 70 / 5500 B，ADR-062 之后 `BidiPingPong` 为 44 / 2650 B，ADR-064 之后 `Unary` 为 66 / 5400 B），`ns/op` 只写日志（跨机器噪声大于要抓的漂移）。它在 `-race` 下自我跳过，因为竞态运行时的分配会计进同一个计数器，所以 CI 的 `test` job 在 `-race` 全量之前单独跑一次。收益型改动把上限调低是这条用例的一部分：不收窄就等于把省下来的分配又还回去。
 
 需要判断「某处加锁或分配是不是热点」时，用同一条基准同时取两份 profile：`go test -run '^$' -bench '^BenchmarkUnaryParallel$' -benchtime 3s -mutexprofile m.out -cpuprofile c.out .`，再 `go tool pprof -top -focus=<符号名> m.out`（或 `c.out`）。`Dropped()` 与 `metricsInfo` 两条挂账就是用这条命令关闭的，数字与边界见台账 §13.7。
 

@@ -34,7 +34,7 @@ func TestBenchmarkBudgets(t *testing.T) {
 		// Parsing one frame is the only pure-CPU hot path in the tree.
 		{name: "BenchmarkParseFrame", fn: BenchmarkParseFrame, allocs: 1, bytes: 48},
 		// A full unary call: two NATS messages, both ends in this process.
-		{name: "BenchmarkUnary", fn: BenchmarkUnary, allocs: 70, bytes: 5500},
+		{name: "BenchmarkUnary", fn: BenchmarkUnary, allocs: 66, bytes: 5400},
 		// One bidi round trip on an already-open stream.
 		{name: "BenchmarkBidiPingPong", fn: BenchmarkBidiPingPong, allocs: 44, bytes: 2650},
 	}

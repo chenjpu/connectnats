@@ -191,7 +191,7 @@ func newServerStream(
 			RequestSubject:  reqInbox,
 			ResponseSubject: respInbox,
 			StreamID:        req.streamID,
-			QueueGroup:      queueGroupFor(service.opts.queueGroup, req.service),
+			QueueGroup:      service.queueGroups[req.service],
 		},
 	}
 	for key, values := range req.requestHeader.All() {

@@ -221,7 +221,7 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 			Subject:         msg.Subject,
 			ResponseSubject: msg.Reply,
 			StreamID:        streamID,
-			QueueGroup:      queueGroupFor(s.opts.queueGroup, service),
+			QueueGroup:      s.queueGroups[service],
 		},
 	}
 	if err := decodeMetadata(header, headerRequestPrefix, headerResponsePrefix, call.info.RequestHeader()); err != nil {

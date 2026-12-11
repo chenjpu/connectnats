@@ -2083,3 +2083,32 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **边界**：`strconv.FormatInt` 的 1.15/op 要省只能借 `unsafe.String` 把栈上格式化的结果当 string 用，不为 1 次小分配引入 unsafe；`bytes.NewReader` 与 `encodeMessage` 的缓冲已在 ADR-060 裁决。benchmark 的对象数前十仍以 nats.go 的 `readMIMEHeader`/`processMsg`/`DecodeHeadersMsg` 为主，本仓库的每帧分配已经只剩必要的帧对象与协议值。
 
 **已否决**：把 `[4]string` 嵌进 `frame`（接收侧白付 72 B/帧）；用指针数组换分配数（字节仍变差）；每流复用 header map（依赖 nats.go 的序列化时机）；为 `FormatInt` 引入 `unsafe.String`。
+
+---
+
+## ADR-064 每调用的小字符串不再现算（QueueGroup、inbox 校验、编码列表）
+
+**背景**：ADR-061/062/063 之后，`BenchmarkUnary` 剩 70 `allocs/op`。再按 alloc_objects 归因，本仓库里还有三处每次调用现算的字符串，都不是协议要求的对象，只是「用现成的标准库函数最省事」：
+
+- `CallInfo`/`ServerInfo` 的 `QueueGroup`：`queueGroupFor` 的 `base + "-" + service` **20,003 个对象（1/op）、937.64 kB（48 B/op）**。这个值由「实例的队列组基名 + 服务名」决定，`Mount` 时本来就为每个服务算过一次（`QueueSubscribe` 的参数），每次请求再算一遍只为了填 `CallInfo`。
+- `validateInbox`：`prefix := inboxPrefix + "."` **10,564 个对象（0.53/op）** 加 `strings.Split(subject[len(prefix):], ".")` **20,001 个对象（1/op）**。函数只需要 token 个数、是否有空 token、最后一个 token，却为此分配一个 `[]string`。
+- `headerList`：`strings.Split(value, ",")` **20,001 个对象（1/op）、16 B/op**。同样只需要按逗号走一遍。
+
+三处合计约 **3.5 个对象/调用**，都在服务端一元的稳态路径上（`BenchmarkUnary` 每次调用服务端校验一次 inbox、读一次 `Connect-Accept-Encoding`、构造一次 `CallInfo`）。
+
+**决策**：
+
+1. `Service` 增加 `queueGroups map[string]string`，在 `Mount` 已经遍历 `services` 的同一轮里填好，`QueueSubscribe` 与两处 `CallInfo` 共用。`Mount` 返回前不会再写，读侧无锁；键空间是注册的服务数，不随流量增长。`CallInfo`/`ServerInfo` 的结构与字段不变，只是取值来源从现算改为查表。
+2. `validateInbox` 用 `strings.CutPrefix` 取前缀，再按字节扫点号数 token、顺手拒绝空 token，最后用 `LastIndexByte` 取末 token。校验规则与顺序不变：空 subject、前缀、字符集、结尾点号、token 数、空 token、方向后缀；错误分支仍按原顺序返回，错误文案不变。
+3. `headerList` 用 `strings.Cut` 逐段取逗号前的元素，`TrimSpace`、跳过空元素、拒绝元素内空白的规则不变；返回值仍是 `[]string`。
+
+**证据**（本机 linux/amd64，i7-13700F，WSL2，进程内 nats-server，loopback）：
+
+- 归因：`go test -run '^$' -bench '^BenchmarkUnary$' -benchtime 20000x -memprofile u.out -memprofilerate=1 .`；上述三处的逐行数字见背景。
+- `BenchmarkUnary`：**70 → 66** `allocs/op`，**5454 → 5317–5318 B/op**（`20000x` 三次 66/5317–5318；`TestBenchmarkBudgets` 报 66/5324，预算收窄为 **66 / 5400**）。
+- 改动后同一 profile：`validateInbox` 与 `headerList` 的 `strings.Split` 归零（合计只剩测试运行器的 408 个对象与 `Mount` 时 `validateSubjectPrefix` 的 12 个）；`queueGroupFor` 不再出现在对象列表中。
+- `headerList` 仍有 1 个对象/调用：那是它返回给 `negotiateCompression` 的结果切片本身，不是拆分用的临时数组。`BenchmarkBidiPingPong` 44 / 2580 B、`BenchmarkParseFrame` 1 / 48 B 不变，`BenchmarkBidiOpen` 164 不变。
+
+**代价与边界**：`queueGroups` 只增不减，生命周期与 `Service` 相同；查表以服务名为键，服务名来自已注册的订阅，不会未命中（未命中得到空串，与「未配置队列组」同义）。三处都不改协议、API、选项默认值；`CallInfo` 仍是每次调用一个新对象（ADR-061 的边界不变）。
+
+**已否决**：把队列组缓存在 `options` 上（队列组按服务名区分，不是每实例一个值）；把 `CallInfo` 改成惰性构造（ADR-061 已裁决保留）；让两个校验函数共用一个手写迭代器（inbox 按点号、编码列表按逗号，且空 token 的处置不同，合并只会多一层条件）；`headerList` 改为返回拼接后的字符串（调用方还要再拆一次，反而多分配）。

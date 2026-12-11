@@ -60,10 +60,14 @@ type Service struct {
 	// nest, so one request can reach several subscriptions; the single-message
 	// form has no procedure header to tell an owner from a bystander, and this
 	// table does.
-	owners    map[string]string
-	subs      []*nats.Subscription
-	sem       callLimiter
-	keepalive *keepaliveLoop
+	owners map[string]string
+	// queueGroups is the queue group each service was subscribed with. The group
+	// is fixed at Mount, but deriving it per call concatenated base+service and
+	// allocated a new string on every request just to report CallInfo.QueueGroup.
+	queueGroups map[string]string
+	subs        []*nats.Subscription
+	sem         callLimiter
+	keepalive   *keepaliveLoop
 
 	// poolPrefix roots every request inbox this instance hands out:
 	// <inboxPrefix>.<instanceToken>. The client learns the full subject from
@@ -172,6 +176,10 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		services = append(services, service)
 	}
 	sort.Strings(services)
+	queueGroups := make(map[string]string, len(services))
+	for _, name := range services {
+		queueGroups[name] = queueGroupFor(opts.queueGroup, name)
+	}
 
 	var plan *microPlan
 	var microID string
@@ -198,22 +206,23 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		opts.metrics = composeMicroMetrics(opts.metrics, recorder)
 	}
 	service := &Service{
-		conn:       conn,
-		server:     server,
-		opts:       opts,
-		routes:     routes,
-		owners:     owners,
-		sem:        newCallLimiter(opts.maxConcurrent),
-		keepalive:  newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout, opts.streamIdleTimeout),
-		instanceID: instanceID,
-		microID:    microID,
-		started:    started,
-		poolPrefix: opts.inboxPrefix + "." + instanceID + ".",
-		poolFrames: make(chan *nats.Msg, poolQueueCapacity(opts)),
-		poolGone:   make(chan struct{}),
-		poolDone:   make(chan struct{}),
-		streams:    make(map[*serverStream]struct{}),
-		drained:    make(chan struct{}),
+		conn:        conn,
+		server:      server,
+		opts:        opts,
+		routes:      routes,
+		owners:      owners,
+		queueGroups: queueGroups,
+		sem:         newCallLimiter(opts.maxConcurrent),
+		keepalive:   newKeepaliveLoop(opts.keepaliveInterval, opts.keepaliveTimeout, opts.streamIdleTimeout),
+		instanceID:  instanceID,
+		microID:     microID,
+		started:     started,
+		poolPrefix:  opts.inboxPrefix + "." + instanceID + ".",
+		poolFrames:  make(chan *nats.Msg, poolQueueCapacity(opts)),
+		poolGone:    make(chan struct{}),
+		poolDone:    make(chan struct{}),
+		streams:     make(map[*serverStream]struct{}),
+		drained:     make(chan struct{}),
 	}
 	// The request-inbox pool comes first: ready names an inbox rooted in
 	// poolPrefix, so the subscription has to exist before any method
@@ -226,7 +235,7 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		subject := serviceSubject(opts.subjectPrefix, name)
 		subscription, subErr := conn.QueueSubscribe(
 			subject,
-			queueGroupFor(opts.queueGroup, name),
+			queueGroups[name],
 			func(msg *nats.Msg) {
 				service.dispatch(name, msg)
 			},

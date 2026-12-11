@@ -262,15 +262,19 @@ func headerList(headers map[string][]string) ([]string, error) {
 	}
 	var list []string
 	for _, value := range values {
-		for _, element := range strings.Split(value, ",") {
+		for {
+			var element string
+			element, value, _ = strings.Cut(value, ",")
 			element = strings.TrimSpace(element)
-			if element == "" {
-				continue
+			if element != "" {
+				if strings.ContainsAny(element, " \t") {
+					return nil, errorf(connect.CodeInternal, "header %q: element %q contains whitespace", headerAcceptEncoding, element)
+				}
+				list = append(list, element)
 			}
-			if strings.ContainsAny(element, " \t") {
-				return nil, errorf(connect.CodeInternal, "header %q: element %q contains whitespace", headerAcceptEncoding, element)
+			if value == "" {
+				break
 			}
-			list = append(list, element)
 		}
 	}
 	return list, nil

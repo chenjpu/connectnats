@@ -134,9 +134,9 @@ func validateInbox(inboxPrefix, subject string, dir direction) error {
 	if subject == "" {
 		return errorf(connect.CodeInternal, "inbox subject must not be empty")
 	}
-	prefix := inboxPrefix + "."
-	if !strings.HasPrefix(subject, prefix) {
-		return errorf(connect.CodeInternal, "inbox %q must start with %q", subject, prefix)
+	rest, ok := strings.CutPrefix(subject, inboxPrefix)
+	if !ok || rest == "" || rest[0] != '.' {
+		return errorf(connect.CodeInternal, "inbox %q must start with %q", subject, inboxPrefix+".")
 	}
 	if strings.ContainsAny(subject, " \t\r\n*/>") {
 		return errorf(connect.CodeInternal, "inbox %q must not contain whitespace, wildcards, or '/'", subject)
@@ -144,22 +144,34 @@ func validateInbox(inboxPrefix, subject string, dir direction) error {
 	if strings.HasSuffix(subject, ".") {
 		return errorf(connect.CodeInternal, "inbox %q must not end with '.'", subject)
 	}
-	tokens := strings.Split(subject[len(prefix):], ".")
-	// <poolToken>.<streamToken>.<direction>
-	if len(tokens) < 3 {
-		return errorf(connect.CodeInternal, "inbox %q must be %s<pool>.<stream>.<dir>", subject, prefix)
-	}
-	for _, token := range tokens {
-		if token == "" {
+	// Count the tokens directly instead of splitting: this runs on every call,
+	// and a []string just to count dots and find the last token allocated a
+	// slice per request. A trailing empty token is already rejected above.
+	tail := rest[1:]
+	tokens := 1
+	for i := 0; i < len(tail); i++ {
+		if tail[i] != '.' {
+			continue
+		}
+		if i == 0 || tail[i-1] == '.' {
 			return errorf(connect.CodeInternal, "inbox %q contains an empty token", subject)
 		}
+		tokens++
+	}
+	// <poolToken>.<streamToken>.<direction>
+	if tokens < 3 {
+		return errorf(connect.CodeInternal, "inbox %q must be %s<pool>.<stream>.<dir>", subject, inboxPrefix+".")
+	}
+	last := tail
+	if dot := strings.LastIndexByte(tail, '.'); dot >= 0 {
+		last = tail[dot+1:]
 	}
 	want := inboxRequestSuffix
 	if dir == serverToClient {
 		want = inboxResponseSuffix
 	}
-	if got := tokens[len(tokens)-1]; got != want {
-		return errorf(connect.CodeInternal, "inbox %q must end with %q, got %q", subject, want, got)
+	if last != want {
+		return errorf(connect.CodeInternal, "inbox %q must end with %q, got %q", subject, want, last)
 	}
 	return nil
 }

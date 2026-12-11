@@ -88,6 +88,7 @@
 | R-P2-22 | `Service.isClosed()` 每次 dispatch 取 `service.mu`；`metricsInfo()` 在判空之前求值 | 外部 C8#5/#6 | `closed` 改 `atomic.Bool`（1.0 已交付）；`metricsInfo` 惰性构造按 profile 关闭：CPU 累计 0.02 s / 19.57 s（0.1%），不进热点（ADR-059） | 已结（§13.7） |
 | R-P2-23 | 每次调用的构造分配（两端各约 15% cum） | 自查（ADR-060 遗留） | 两个 `sync.Once` + 闭包对改为字段 + 方法；一元删掉派生 ctx 与 `cancel`，`cleanup` 直接关 `wake`。`BenchmarkUnary` 77 → 70 `allocs/op`，新增 `BenchmarkBidiOpen` 169 → 164（ADR-061） | 已修（§13.8） |
 | R-P2-24 | 入站队列每收一帧分配一次底层数组（`popLocked` 从前端切片，深度 1 时 cap 归零） | 自查（ADR-062） | `recvFlow` 加 `head`，排空后截回 0；队列满且有空槽时先把存活消息压实到头部再扩容。`BenchmarkBidiPingPong` 46 → 44 `allocs/op`、2740 → 2580 B（ADR-062） | 已修（§13.9） |
+| R-P2-25 | 每调用现算小字符串：`CallInfo.QueueGroup`、inbox 校验的 token 切片、编码列表的拆分 | 自查（ADR-064） | 队列组在 `Mount` 按服务算好放进 `Service.queueGroups`；`validateInbox` 与 `headerList` 改为无分配的切分。`BenchmarkUnary` 70 → 66 `allocs/op`、5454 → 5318 B（ADR-064） | 已修（§13.11） |
 
 ### 2.4 不采纳 / 已证伪
 
@@ -749,3 +750,16 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 唯一双向都赢的改法 | 每流复用一张 header map + 值切片（约 -6 allocs/op、-96 B/op），但依赖 nats.go v1.56.0 `PublishMsg` 在返回前序列化 header 这一未导出行为；ADR-060 已以同一理由拒绝池化 encode 缓冲区 |
 | 结论 | 保持现状，`R-P2-06` 关闭；预算 44 / 2650 不动（ADR-062） |
 | 范围外 | `FormatInt` 要省只能引入 `unsafe.String`；`bytes.NewReader`/`encodeMessage` 已在 ADR-060 裁决；benchmark 前十仍是 nats.go 的读/解码路径 |
+
+### 13.11 每调用的小字符串改为查表或单遍扫描（2026-12-11）
+
+来源：`BenchmarkUnary` 的 alloc_objects（`R-P2-25`）。§13.8/§13.9 处理对象本身，这条处理「为了填字段而现算的字符串」。
+
+| 项 | 内容 |
+|---|---|
+| 触发 | 70 `allocs/op` 里仍有 `queueGroupFor` 1/op（48 B）、`validateInbox` 的 `strings.Split` 1/op 加前缀拼接 0.53/op、`headerList` 的 `strings.Split` 1/op（16 B） |
+| 改动 | `Service.queueGroups` 在 `Mount` 的同一轮里按服务填好，`QueueSubscribe` 与两处 `CallInfo` 共用；`validateInbox` 用 `CutPrefix` + 单遍点号扫描，`headerList` 用 `strings.Cut` 循环（ADR-064） |
+| 数据 | `BenchmarkUnary` 70 → 66 `allocs/op`、5454 → 5317–5318 B/op，预算收窄到 66 / 5400；`BidiPingPong` 44 / 2580 B、`ParseFrame` 1 / 48 B、`BidiOpen` 164 不变 |
+| 反向验证 | 改动后 profile 里 `validateInbox`/`headerList` 的 `strings.Split` 归零，`queueGroupFor` 不再出现在对象列表；`headerList` 剩下的 1/op 是返回给 `negotiateCompression` 的结果切片 |
+| 判据 | 四道门禁全绿 + `TestBenchmarkBudgets`；`TestValidateInbox` 的合法/非法用例与 `TestHeaderList` 的表未改，`CallInfo` 字段与校验规则未变 |
+| 边界 | 队列组只按注册服务缓存，不随流量增长；`CallInfo` 仍是每调用一个新对象（ADR-061）；不改协议、API、选项默认值 |
