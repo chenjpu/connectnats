@@ -2112,3 +2112,46 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **代价与边界**：`queueGroups` 只增不减，生命周期与 `Service` 相同；查表以服务名为键，服务名来自已注册的订阅，不会未命中（未命中得到空串，与「未配置队列组」同义）。三处都不改协议、API、选项默认值；`CallInfo` 仍是每次调用一个新对象（ADR-061 的边界不变）。
 
 **已否决**：把队列组缓存在 `options` 上（队列组按服务名区分，不是每实例一个值）；把 `CallInfo` 改成惰性构造（ADR-061 已裁决保留）；让两个校验函数共用一个手写迭代器（inbox 按点号、编码列表按逗号，且空 token 的处置不同，合并只会多一层条件）；`headerList` 改为返回拼接后的字符串（调用方还要再拆一次，反而多分配）。
+
+---
+
+## ADR-065 测试依赖留在主模块：`internal/natstest` 不拆，不引入 `go.work`
+
+**背景**：外部评审 E4 要求把只被测试/示例使用的模块移出库的 `go.mod`，别放大使用者的依赖图。`example/` 与 OTel 依赖已按 ADR-052 拆出，E4 点名的依赖里只剩 `nats-server`（测试用）。`R-P2-12` 在 1.0 后重新核对：把 `internal/natstest` 拆成嵌套模块，是否真能把 `nats-server` 从根 `go.mod` 去掉，以及消费者侧实际会看到什么。
+
+**事实**（2026-12-11，Go 1.27.4，WSL2 linux/amd64）：
+
+1. **消费者侧的实际影响比评审描述窄。** 用只 import 库的探针模块（`go get github.com/chenjpu/connectnats@v1.9.9` + `go mod tidy`）核对：消费者 `go.mod` 与 `go.sum` 里 `nats-server` 条目均为 **0**，`go build ./...` 通过；只有 `go list -m all` 仍列出 **24** 个模块，其中含 `nats-server v2.15.3` 及其链（`antithesis-sdk-go`、`go-tpm`、`highwayhash`、`jwt/v2`、`testify`、`yaml`、`x/time`）。原因是 `nats-server` 是根模块的直接 require，MVS 要读它的 `go.mod` 参与版本选择；图修剪不会把它写进消费者的 `go.mod`。
+2. **只拆 `internal/natstest` 不够。** 根目录仍有 10 个测试文件直接 import `github.com/nats-io/nats-server/v2/server` 来设置 `MaxPayload`、`MaxSubs` 或 ACL 用户：`acl_test.go`、`credit_test.go`、`pool_test.go`、`reconnect_test.go`、`server_boundary_test.go`、`server_pool_test.go`、`single_shot_test.go`、`size_test.go`、`stream_budget_test.go`、`unary_publish_test.go`。要真正去掉 require，`natstest` 必须先隐藏 `*server.Server` 与 `*server.Options`（不透明句柄 + 选项结构 + ACL 用户模型），再改这 10 个文件；这是纯测试重构，不改协议与 API。
+3. **两种拆分机制都有硬代价。** 嵌套模块 + `go.work`：`go test ./...`、`go vet ./...`、`golangci-lint run ./...`（v2.15.0）在 workspace 下都通过（双模块探针验证），但 `go mod tidy` 在根模块无法解析嵌套模块——tidy 不读 workspace 的模块，按 import 路径去网络找并 404；根模块从此不能跑 tidy。改成根 `go.mod` `require` + `replace` 本地路径：tidy 能跑，但会把 `nats-server` 重新记为 `// indirect`（双模块探针复现），E4 的目标落空；而且 `replace` 会留在发布出去的 `go.mod` 里（虽被下游忽略）。
+4. **ADR-052 已否决过 `go.work`**，理由是「把多模块构建状态与证据树耦合」。本次没有出现推翻该理由的新事实：收益仍只是消费者 `go list -m all` 的条目数，代价是主模块失去 tidy。
+
+**决策**：保持现状。`internal/natstest` 与 `internal/testgate` 留在主模块；不提交 `go.work`；根 `go.mod` 继续把 `nats-server` 作为测试依赖直接 require。`R-P2-12` 关闭：E4 的 `example/`/OTel 部分已由 ADR-052 完成，`natstest` 部分按本条维持。
+
+**证据**：消费者探针（`go.mod`/`go.sum` 各 0 条 `nats-server`、`go list -m all` 24 条、build 通过）；workspace 探针（test/vet/lint 通过，tidy 404）；`require`+`replace` 探针（tidy 后 `nats-server // indirect` 回到根 `go.mod`）；上面 10 个测试文件的直接 import 清单。
+
+**已否决**：`go.work` + 嵌套 `natstest`/`testgate`（主模块失去 `go mod tidy`，且推翻 ADR-052 的裁决）；`require` + `replace`（tidy 把 `nats-server` 记回 `// indirect`，收益归零）；把测试改成外部包再搬到子目录（79/80 个测试文件是 `package connectnats`，需要未导出访问）。
+
+**后果与复查条件**：消费者的 `go.mod`、`go.sum` 与构建产物本来就不含 `nats-server`，唯一可见差别是 `go list -m all` 的图。若将来 Go 让 `go mod tidy` 感知 workspace，或这 10 个文件因别的原因改成统一通过 `natstest` 配置，重开本条；验收标准是消费者 `go list -m all` 里 `nats-server` 消失，且根模块仍能 tidy。
+
+---
+
+## ADR-066 测试文件不按主题合并，重量级用例继续用环境变量跳过
+
+**背景**：外部评审 E8 指出根目录约 100 个文件、约 60 个 `_test.go`，建议按主题合并测试，并把 soak/cluster/bench 用 build tag 或子目录隔离。1.0 后重新核对现状与代价。
+
+**事实**（2026-12-11）：
+
+- 根目录 112 个 `.go`：80 个 `_test.go`、24,949 行，32 个非测试文件；377 个顶层 `Test*`。
+- 79/80 个测试文件是 `package connectnats`（只有 `example_test.go` 是 `connectnats_test`），依赖未导出字段与函数；Go 要求同包测试与包同目录，搬到子目录就必须导出内部实现。
+- 重量级用例默认不跑：`TestSoak` 在 `CONNECTNATS_SOAK_DURATION` 未设时 `t.Skip`；`TestCluster*` 在 `CONNECTNATS_CLUSTER_URL` 未设时 `t.Skip`（只有 `CONNECTNATS_REQUIRE_CLUSTER=1` 才把跳过变成失败）；benchmark 只有带 `-bench` 才执行。实测 `go test -run '^(TestSoak|TestCluster.*)$' -v .` 只打印 SKIP；`go test -run '^$' ./...`（含编译）6.26 s。
+- 61 个测试文件名被 `docs/` 引用，其中 29 个出现在 `docs/decisions.md`。ADR 只追加，按行号引用测试的审计链不能事后改；合并这些文件会让引用指向不存在的路径。
+- 把 80 个文件按主题并成十几个，单个文件会到 1,500–2,500 行，`git blame` 与 review 的粒度变粗；收益只是目录里少几个文件，默认测试的编译与运行成本不变。
+
+**决策**：保持「一个行为领域一个测试文件」的划分，不做主题合并；不给 soak/cluster/bench 加 build tag，也不搬到子目录。长用例继续用环境变量自跳过（默认可见、可编译、可 `-list`），nightly 用同一批测试名跑。`R-P2-15` 关闭。
+
+**证据**：文件/行数/测试数统计；默认跳过实测；编译时间 6.26 s；docs 引用统计（61 个文件、29 个在 `decisions.md`）。
+
+**已否决**：按主题合并（blame/review 粒度变粗，29 个 ADR 引用会断，收益只是文件数）；`//go:build soak` 一类 tag（默认 CI 不再编译，代码会腐烂；nightly 还要同步 tag，等于把「跳过」换成「隐藏」）；把测试搬到子目录（同包测试需要未导出访问，只为搬文件导出内部实现不划算）。
+
+**后果与复查条件**：根目录文件数不再作为缺陷指标；若默认 `go test ./...` 的编译时间显著上升（例如超过 30 s）或测试文件超过 120 个，再评估按主题拆分或合并。

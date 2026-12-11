@@ -75,10 +75,10 @@
 | R-P2-09 | 没有调用方身份，`Connect-Req-*` 身份 header 不可信 | 外部 S3 | README「已知限制」与 `production-deployment.md` §7 单列；不改代码 | 已修 |
 | R-P2-10 | Actions 用 tag 固定，`nats:2` 浮动 | 外部 E1 | Actions 固定到提交 SHA + Dependabot；镜像 digest 需访问镜像仓库，登记为发布清单已知问题 | 部分修 |
 | R-P2-11 | 缺 `SECURITY.md`、`dependabot.yml`、`CODEOWNERS` | 外部 E2 | 补前两项；`CODEOWNERS` 单人项目可免 | 已修 |
-| R-P2-12 | 根模块带测试/示例依赖（`nats-server`、`otel*`） | 外部 E4 | 1.0 后拆模块；先记 ADR | 1.0 后 |
+| R-P2-12 | 根模块带测试/示例依赖（`nats-server`、`otel*`） | 外部 E4 | E4 的 `example/`/OTel 部分已由 ADR-052 完成；`internal/natstest` 保留主模块，不引入 `go.work`（ADR-065、§13.12） | 已结（§13.12） |
 | R-P2-13 | 提交信息与注释用内部编号，脱离计划文档不可读 | 外部 E6 | 提交信息改为自描述标题（`docs:`/`fix:` + 说明），内部编号只放正文；注释引用改符号名或文档锚点（`dev-environment.md` §4） | 已修 |
 | R-P2-14 | 计划类文档与使用者文档混在 `docs/` | 外部 E7 | 新增 `docs/README.md` 索引（类型/状态/入口），不搬迁文件 | 已修 |
-| R-P2-15 | 根目录 60+ 测试文件 | 外部 E8 | 1.0 后按主题合并 + 重量级加 build tag | 1.0 后 |
+| R-P2-15 | 根目录 60+ 测试文件 | 外部 E8 | 不按主题合并、不加 build tag；长用例继续环境变量自跳过（ADR-066、§13.13） | 已结（§13.13） |
 | R-P2-16 | `Option` 的 0 值语义不一致（不限/关闭） | 外部 E9 | README「`0` 值语义」矩阵 + ADR-044；API 收敛留 v2.x | 已修 |
 | R-P2-17 | README 的「已冻结」口径与预览定位冲突 | 外部 E10 | 统一为「协议 v1 冻结、API 预览」；README/CHANGELOG/清单复核一致 | 已修 |
 | R-P2-18 | `end` 之后、ctx 取消前迟到帧未统一拦截 | 自查 | `handleInbound` 入口加 `endSent`/`terminating` 判定 + 计数 | 已修 |
@@ -763,3 +763,29 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 反向验证 | 改动后 profile 里 `validateInbox`/`headerList` 的 `strings.Split` 归零，`queueGroupFor` 不再出现在对象列表；`headerList` 剩下的 1/op 是返回给 `negotiateCompression` 的结果切片 |
 | 判据 | 四道门禁全绿 + `TestBenchmarkBudgets`；`TestValidateInbox` 的合法/非法用例与 `TestHeaderList` 的表未改，`CallInfo` 字段与校验规则未变 |
 | 边界 | 队列组只按注册服务缓存，不随流量增长；`CallInfo` 仍是每调用一个新对象（ADR-061）；不改协议、API、选项默认值 |
+
+### 13.12 测试依赖拆模块：`example/` 已拆，`natstest` 保留（2026-12-11）
+
+来源：外部评审 E4（`R-P2-12`）。ADR-052 拆 `example/` 时否决过 `internal/natstest` 与 `go.work`；这条用 1.0 后的消费者探针与 workspace 探针复核，确认否决仍然成立。
+
+| 项 | 内容 |
+|---|---|
+| 触发 | 评审要求把只被测试/示例使用的模块移出根 `go.mod`，别放大使用者的依赖图 |
+| 消费者现状 | 只 import 库的探针：`go.mod`/`go.sum` 各 0 条 `nats-server`，`go build` 通过；`go list -m all` 24 条，含 `nats-server` 及其链 |
+| 只拆 `natstest` 不够 | 10 个根目录测试文件直接 import `nats-server/v2/server` 设置 `MaxPayload`/`MaxSubs`/ACL 用户；要先去 require，必须先隐藏 `*server.Server`/`*server.Options` 再改这 10 个文件 |
+| 机制代价 | 嵌套模块 + `go.work`：test/vet/lint 通过，但根模块的 `go mod tidy` 无法解析嵌套模块（tidy 不读 workspace）；`require` + `replace`：tidy 把 `nats-server` 记回 `// indirect`，收益归零 |
+| 结论 | 保持现状，`R-P2-12` 关闭（ADR-065）；E4 的 `example/`/OTel 部分已由 ADR-052 完成 |
+| 复查条件 | Go 让 `go mod tidy` 感知 workspace，或这 10 个文件统一改走 `natstest` 配置；验收标准是消费者 `go list -m all` 里 `nats-server` 消失且根模块仍能 tidy |
+
+### 13.13 测试文件不合并、重量级用例不加 build tag（2026-12-11）
+
+来源：外部评审 E8（`R-P2-15`）。评审看到的是根目录文件数；这条核对「合并/加 tag」对默认测试与审计链的实际影响。
+
+| 项 | 内容 |
+|---|---|
+| 现状 | 根目录 112 个 `.go`：80 个 `_test.go`、24,949 行，32 个非测试文件；377 个顶层 `Test*` |
+| 默认成本 | `TestSoak`/`TestCluster*` 在环境变量未设时 `t.Skip`，benchmark 只在 `-bench` 时执行；`go test -run '^$' ./...`（含编译）6.26 s |
+| 合并不了的硬约束 | 79/80 个测试文件是 `package connectnats`，需要未导出访问，不能搬子目录；61 个测试文件名被 `docs/` 引用，其中 29 个在只追加的 `decisions.md` 里，合并会让审计引用失效 |
+| 合并的代价 | 80 个文件并成十几个会产生 1,500–2,500 行的大文件，`git blame`/review 粒度变粗；默认编译与运行成本不变 |
+| 结论 | 保持「一个行为领域一个测试文件」，不加 build tag；长用例继续环境变量自跳过（ADR-066），`R-P2-15` 关闭 |
+| 复查条件 | 默认 `go test ./...` 编译时间超过 30 s，或测试文件超过 120 个 |
