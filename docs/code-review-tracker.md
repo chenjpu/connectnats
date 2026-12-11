@@ -668,4 +668,14 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | `options.validate` | 全树最高复杂度 28。拆成 `validateSubjects` / `validateEncoding` / `validateBuffers` / `validateTimeouts`，分组顺序与原实现一致、错误文案逐字保留，`validate` 只剩四次调用（复杂度 4），删掉该函数的 `//nolint:gocyclo`。§13.1 里「分组会掩盖组合冲突」的 nolint 理由因此被推翻，但 §13.1 的记录不改 |
 | 现状 | `gocyclo` 6 个（`keepaliveLoop.step` 25、`unaryCall.Receive` 24、`dispatchUnary` 22、`Mount` 20、`handleReady` 18、`Service.dispatch` 16）；`funlen` 2 个（`Mount`、`dispatchUnary`）；`dupl` 0 |
 | 判据 | 四道门禁全绿；`TestBenchmarkBudgets` 通过（分配未变）；`options` 既有用例覆盖全部错误文案与检查顺序 |
-| 范围外 | 文档防漂移检查（ADR 编号、文档与 `trustlab` 规格的计数一致性）本轮不做；6 条 `//nolint` 仍是 §3.2 #6 的推迟拆分 |
+| 范围外 | 文档防漂移检查在 §13.5 落地（只做仓库内可判定的部分）；6 条 `//nolint` 仍是 §3.2 #6 的推迟拆分 |
+
+### 13.5 文档防漂移（`TestDocumentationConsistency`，2026-12-11）
+
+| 项 | 内容 |
+|---|---|
+| 现状 | 这一轮手工修过三类不一致：ADR 范围写错、文档里的计数与规格不符、`dupl`/`nolint` 的数字前后对不上。其中 ADR 编号与引用、相对链接、`CHANGELOG` 顺序是仓库自己能判定的，不需要外部规格 |
+| 改动 | 新增 `docs_consistency_test.go`，四个子用例：ADR 标题编号唯一、连续、递增；全仓库 `.go`/`.md`（跳过点目录）里的 `ADR-NNN` 引用都有对应标题；README 与 `docs/*.md` 的相对链接目标存在（跳过外链、页内锚点、代码块）；`CHANGELOG` 版本唯一、严格递减、日期不倒挂。CI 的 `test` job 在两条长步骤之前单独跑一次 |
+| 反向验证 | 逐条注入漂移后跑对应用例：把 `ADR-057` 改成 `ADR-056`、在 README 加一条不存在的 ADR 引用、加一个不存在的链接、把顶部版本改成重复的 `1.0.1`、把 `1.0.2` 改成 `1.0.0`——五条全部按预期失败，恢复后全过 |
+| 为什么不做计数比对 | gate/mutation/claim 的规格在 `trustlab` 仓库，`connectnats-go` 的 CI 看不到它；要查就得联网或复制一份规格，前者是 flake，后者是第二个真相源。这项留在 `trustlab` 侧，这里只做「仓库能自己回答」的部分 |
+| 不做 | 不解析中文散文；不校验 `§x.y` 小节号（章节会移动，误报成本高于收益）；不比对 tag（CI 默认浅克隆，取 tag 要额外 fetch） |

@@ -47,6 +47,8 @@ go test -count=1 -timeout 10m ./...
 
 分配预算是单独一条用例：`go test -run '^TestBenchmarkBudgets$' -count=1 .`。它断言三条热路径的 `allocs/op` 与 `B/op` 不超过 v1.0.2 的记录值，`ns/op` 只写日志（跨机器噪声大于要抓的漂移）。它在 `-race` 下自我跳过，因为竞态运行时的分配会计进同一个计数器，所以 CI 的 `test` job 在 `-race` 全量之前单独跑一次。
 
+文档也有一条机械检查：`go test -run '^TestDocumentationConsistency$' -count=1 .`，CI 的 `test` job 同样在长步骤之前单独跑。它只查仓库自己能回答的事——ADR 编号唯一、连续、递增，全仓库的 `ADR-NNN` 引用都有对应标题，README 与 `docs/` 的相对链接目标存在，`CHANGELOG` 的版本唯一、严格递减且日期不倒挂。它**不**比对 gate/mutation/claim 数与 `trustlab` 规格：规格在另一个仓库，这个比对属于 `trustlab` 的运行，放进这里只会变成跨仓库的 flake。
+
 `go test` 还会在每个包的 `TestMain` 里跑资源泄漏检查，失败时直接让该包红：
 
 - 根包用 `goleak` 查 goroutine 泄漏；每个流必须恰好释放 reader、keepalive 与订阅。
