@@ -789,3 +789,16 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 合并的代价 | 80 个文件并成十几个会产生 1,500–2,500 行的大文件，`git blame`/review 粒度变粗；默认编译与运行成本不变 |
 | 结论 | 保持「一个行为领域一个测试文件」，不加 build tag；长用例继续环境变量自跳过（ADR-066），`R-P2-15` 关闭 |
 | 复查条件 | 默认 `go test ./...` 编译时间超过 30 s，或测试文件超过 120 个 |
+
+### 13.14 每调用常量 header、procedure 缓存与请求体内嵌（2026-12-11）
+
+来源：1.0 后 profile 复核。ADR-064 之后 `BenchmarkUnary` 仍是 66 `allocs/op`，`setHeader` 与 `newServerUnaryCall` 的请求体分配仍排在分配列表里。
+
+| 项 | 内容 |
+|---|---|
+| 触发 | `alloc_objects`：`setHeader` 5.0/op（客户端 4 个常量 + 服务端响应 1 个）、服务端 `&streamMessage{}` 1.0/op |
+| 改动 | 版本号/布尔 "1"/帧名/stream-type 用包级只读切片；codec 与 coding 值在 `newOptions` 预建；`Transport.routeFor` 把 procedure 头值与 subject 同缓存；`setHeaderValue` 直写；`serverUnaryCall.requestData` 内嵌（ADR-067） |
+| 数据 | `BenchmarkUnary` 66 → 60 `allocs/op`、5317 → 5293–5302 B，预算 60 / 5330；`BidiPingPong` 43 → 42、2574 → 2547–2550，预算 42 / 2570；`BidiOpen` 164 → 145（观察项） |
+| 反向验证 | 改动后 `setHeader` 从 `alloc_objects` 前列消失；服务端构造的 `streamMessage` 项消失；open/ready 帧的常量值全部命中共享切片 |
+| 判据 | 四道门禁全绿 + `TestBenchmarkBudgets`；header 值与协议不变，失败的 procedure 仍不缓存，`subjectFor` 测试未改 |
+| 边界 | 共享切片只读（只允许整片赋值）；`ServerInfo` 仍每调用新建；不改协议、API、选项默认值 |

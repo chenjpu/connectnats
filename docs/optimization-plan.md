@@ -71,6 +71,7 @@
 | — | 每调用构造的两个 `sync.Once` 闭包对与一元派生 ctx（**已落地，ADR-061**） | ADR-060 的 alloc_space：两端构造各约 15% cum | `BenchmarkUnary` 77 → 70 `allocs/op`、5750 → 5449 B；新增 `BenchmarkBidiOpen` 169 → 164；服务端构造只归因未改 |
 | — | 入站队列排空后丢弃底层数组（**已落地，ADR-062**） | `BenchmarkBidiPingPong` 的 alloc profile：`admitLocked` 的 append 每次收帧 1 次分配 | `BenchmarkBidiPingPong` 46 → 44 `allocs/op`、2740 → 2580 B；不变量断言只改取值方式（`queuedLocked()`），语义未改 |
 | — | 每调用小字符串：`CallInfo.QueueGroup`、inbox 校验的 token 切片、编码列表的 `strings.Split`（**已落地，ADR-064**） | `BenchmarkUnary` 的 alloc profile：`queueGroupFor` 1/op + `validateInbox` 1.5/op + `headerList` 1/op | `BenchmarkUnary` 70 → 66 `allocs/op`、5454 → 5318 B；`CallInfo` 与校验规则不变，队列组在 `Mount` 时按服务算好 |
+| — | 每调用常量 header 值、procedure 缓存与请求体内嵌（**已落地，ADR-067**） | `BenchmarkUnary` 的 alloc profile：`setHeader` 5.0/op、服务端 `&streamMessage{}` 1.0/op | `BenchmarkUnary` 66 → 60 `allocs/op`、5317 → 5293–5302 B；`BidiPingPong` 43 → 42；共享切片只读，协议与 API 不变 |
 | — | #8 `callMetrics` | 随 `C8#6`（ADR-045）一起 | 不单独排期 |
 
 `#7` 不做，除非先有构造期并发终止的新用例；它的收益是负的（删的是正确代码）。

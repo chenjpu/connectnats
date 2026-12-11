@@ -377,23 +377,33 @@ func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (con
 	return stream, nil
 }
 
-// subjectFor returns the open subject for procedure, computing the mapping
-// once and reusing it on later calls. A generated client fixes the procedure
-// per RPC, so the cache is bounded by the application's method surface. A
-// transport driven with external names would otherwise grow without bound, so
-// admission stops at maxSubjectCache; past the limit the subject is recomputed
-// on every call. A procedure that fails validation is not cached, so an invalid
-// spec keeps reporting the same error rather than a stale entry.
-func (t *Transport) subjectFor(procedure string) (string, error) {
+// methodRoute is the immutable result of resolving one procedure: the open
+// subject and the pre-built Connect-Procedure value. Caching both together
+// keeps the header slice off the per-call path without a second lookup.
+//
+// A generated client fixes the procedure per RPC, so the cache is bounded by
+// the application's method surface. A transport driven with external names
+// would otherwise grow without bound, so admission stops at maxSubjectCache;
+// past the limit the subject is recomputed on every call.
+type methodRoute struct {
+	subject   string
+	procedure []string
+}
+
+// routeFor resolves a procedure to its open subject and procedure header value,
+// caching the pair. A procedure that fails validation is not cached, so an
+// invalid spec keeps reporting the same error rather than a stale entry.
+func (t *Transport) routeFor(procedure string) (methodRoute, error) {
 	if cached, ok := t.subjects.Load(procedure); ok {
-		if subject, ok := cached.(string); ok {
-			return subject, nil
+		if route, ok := cached.(methodRoute); ok {
+			return route, nil
 		}
 	}
 	subject, err := subjectForProcedure(t.opts.subjectPrefix, procedure)
 	if err != nil {
-		return "", err
+		return methodRoute{}, err
 	}
+	route := methodRoute{subject: subject, procedure: []string{procedure}}
 	// Admission is serialised so the map and the counter move together. The
 	// hit check above is lock-free; only a miss takes this path, and the entry
 	// is checked once more under the lock because another caller may have
@@ -401,17 +411,26 @@ func (t *Transport) subjectFor(procedure string) (string, error) {
 	t.subjectMu.Lock()
 	if cached, ok := t.subjects.Load(procedure); ok {
 		t.subjectMu.Unlock()
-		if existing, ok := cached.(string); ok {
+		if existing, ok := cached.(methodRoute); ok {
 			return existing, nil
 		}
-		return subject, nil
+		return route, nil
 	}
 	if t.subjectCount.Load() < maxSubjectCache {
-		t.subjects.Store(procedure, subject)
+		t.subjects.Store(procedure, route)
 		t.subjectCount.Add(1)
 	}
 	t.subjectMu.Unlock()
-	return subject, nil
+	return route, nil
+}
+
+// subjectFor returns the open subject of a procedure.
+func (t *Transport) subjectFor(procedure string) (string, error) {
+	route, err := t.routeFor(procedure)
+	if err != nil {
+		return "", err
+	}
+	return route.subject, nil
 }
 
 // SubscriptionCount returns the number of NATS subscriptions this transport

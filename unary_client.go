@@ -49,15 +49,18 @@ func cancelCallSubject(prefix, service, streamID string) string {
 // Send publishes the request once; Receive blocks until the single response is
 // delivered, the call's context ends, or the transport shuts the call down.
 type unaryCall struct {
-	t         *Transport
-	opts      *options
-	spec      connect.Spec
-	info      *connect.CallInfo
-	conn      *nats.Conn
-	streamID  string
-	subject   string
-	respInbox string
-	service   string
+	t        *Transport
+	opts     *options
+	spec     connect.Spec
+	info     *connect.CallInfo
+	conn     *nats.Conn
+	streamID string
+	subject  string
+	// procedureHeader is the pre-built Connect-Procedure value from the
+	// transport's route cache.
+	procedureHeader []string
+	respInbox       string
+	service         string
 
 	codec         connect.Codec
 	compressor    connect.Compressor
@@ -113,7 +116,7 @@ func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryC
 			)
 		}
 	}
-	subject, err := t.subjectFor(spec.Procedure)
+	route, err := t.routeFor(spec.Procedure)
 	if err != nil {
 		return nil, err
 	}
@@ -123,19 +126,20 @@ func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryC
 	service, _, _ := splitProcedure(spec.Procedure)
 	streamID := randomToken()
 	call := &unaryCall{
-		t:             t,
-		opts:          t.opts,
-		spec:          spec,
-		conn:          t.conn,
-		streamID:      streamID,
-		subject:       subject,
-		respInbox:     t.poolPrefix + streamID + "." + inboxResponseSuffix,
-		service:       service,
-		codec:         t.opts.codec(t.opts.sendCodec),
-		compressor:    t.opts.compressor(t.opts.sendCompression),
-		requestCoding: t.opts.sendCompression,
-		ctx:           ctx,
-		startedAt:     time.Now(),
+		t:               t,
+		opts:            t.opts,
+		spec:            spec,
+		conn:            t.conn,
+		streamID:        streamID,
+		subject:         route.subject,
+		procedureHeader: route.procedure,
+		respInbox:       t.poolPrefix + streamID + "." + inboxResponseSuffix,
+		service:         service,
+		codec:           t.opts.codec(t.opts.sendCodec),
+		compressor:      t.opts.compressor(t.opts.sendCompression),
+		requestCoding:   t.opts.sendCompression,
+		ctx:             ctx,
+		startedAt:       time.Now(),
 	}
 	call.wake = make(chan struct{})
 	if info, ok := connect.CallInfoForClientContext(ctx); ok && info != nil {
@@ -146,7 +150,7 @@ func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryC
 		info.ResponseEncoding = encodingIdentity
 		info.TransportInfo = &ClientInfo{
 			StreamID:        streamID,
-			RequestSubject:  subject,
+			RequestSubject:  route.subject,
 			ResponseSubject: call.respInbox,
 			ServerURL:       t.conn.ConnectedUrlRedacted(),
 		}
@@ -298,10 +302,10 @@ func (c *unaryCall) Send(msg any) error {
 	// Eight slots cover the protocol headers above plus the usual timeout,
 	// accept-encoding, and one or two metadata entries without a grow.
 	header := make(map[string][]string, 8)
-	setHeaderInt(header, headerProtocolVersion, protocolVersion)
-	setHeader(header, headerProcedure, c.spec.Procedure)
-	setHeader(header, headerCodec, c.opts.sendCodec)
-	setHeader(header, headerContentEncoding, c.requestCoding)
+	setHeaderValue(header, headerProtocolVersion, protocolVersionValue)
+	setHeaderValue(header, headerProcedure, c.procedureHeader)
+	setHeaderValue(header, headerCodec, c.opts.sendCodecValue)
+	setHeaderValue(header, headerContentEncoding, c.opts.codingValue(c.requestCoding))
 	if stats.CompressedSize > 0 {
 		setHeaderBool(header, headerCompressed, true)
 	}

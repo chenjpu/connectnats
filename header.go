@@ -53,6 +53,15 @@ const (
 // server-owned request inbox. Version 1.0.0 freezes this shape.
 const protocolVersion = 1
 
+// Shared one-element header values. Every value slice this package writes is
+// read-only: nats.go serializes a header synchronously and only reads the
+// strings, and a frame's header map is handed to one publish at a time. Reusing
+// these slices removes one allocation per constant-valued header.
+var (
+	headerValueTrue      = []string{"1"}
+	protocolVersionValue = []string{strconv.FormatInt(protocolVersion, 10)}
+)
+
 // errorf builds a *connect.Error with a formatted message. Wire-layer code
 // never wraps a cause: the peer only ever sees code and message.
 func errorf(code connect.Code, format string, args ...any) *connect.Error {
@@ -290,6 +299,13 @@ func setHeader(headers map[string][]string, key, value string) {
 	headers[canonical] = []string{value}
 }
 
+// setHeaderValue stores an already-canonical reserved header name with a
+// pre-built value slice. The caller must pass a slice that is never modified;
+// see the shared value block above.
+func setHeaderValue(headers map[string][]string, key string, values []string) {
+	headers[key] = values
+}
+
 // setHeaderInt stores a decimal value.
 func setHeaderInt(headers map[string][]string, key string, value int64) {
 	setHeader(headers, key, strconv.FormatInt(value, 10))
@@ -303,7 +319,7 @@ func setHeaderBool(headers map[string][]string, key string, value bool) {
 		delete(headers, key)
 		return
 	}
-	setHeader(headers, key, "1")
+	setHeaderValue(headers, key, headerValueTrue)
 }
 
 // setHeaderList stores the Connect-Accept-Encoding token list, dropping empties.

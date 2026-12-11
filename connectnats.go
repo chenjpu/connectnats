@@ -105,6 +105,18 @@ type options struct {
 	// when compression is disabled. nats.go serializes a header synchronously
 	// and only reads the values, so every publish can assign this one slice.
 	acceptEncoding []string
+	// sendCodecValue is the pre-built Connect-Codec value. The send codec is
+	// fixed at construction, so rebuilding the slice per request was garbage.
+	sendCodecValue []string
+	// codecValues maps every registered codec name to its pre-built
+	// Connect-Codec value. A stream answers the codec it negotiated from the
+	// open frame, so the name is per stream but always one of these. Read-only.
+	codecValues map[string][]string
+	// codingValues maps every registered content-coding name (and the identity
+	// coding) to its pre-built Connect-Content-Encoding value. The negotiated
+	// response coding is per request but always one of these names, so the
+	// lookup replaces a per-request slice allocation. Read-only.
+	codingValues map[string][]string
 	// callbackPanics counts panics recovered from user-supplied Metrics
 	// callbacks. It is internal on purpose: the log record is the operator
 	// interface, and 1.0 does not freeze a counter method.
@@ -140,10 +152,52 @@ func newOptions(opts []Option) (*options, error) {
 	}
 	settings.codecList = settings.buildCodecNames()
 	settings.compressionList = settings.buildCompressionNames()
+	settings.sendCodecValue = []string{settings.sendCodec}
+	settings.codecValues = buildNameValues(settings.codecList)
+	settings.codingValues = buildCodingValues(settings.compressionList)
 	if joined, ok := headerListValue(settings.compressionList); ok {
 		settings.acceptEncoding = []string{joined}
 	}
 	return settings, nil
+}
+
+// buildCodingValues pre-builds one value slice per content-coding name,
+// including identity. It is called once per options construction.
+func buildCodingValues(names []string) map[string][]string {
+	values := make(map[string][]string, len(names)+1)
+	values[encodingIdentity] = []string{encodingIdentity}
+	for _, name := range names {
+		values[name] = []string{name}
+	}
+	return values
+}
+
+// buildNameValues pre-builds one single-valued header slice per name. It is
+// called once per options construction.
+func buildNameValues(names []string) map[string][]string {
+	values := make(map[string][]string, len(names))
+	for _, name := range names {
+		values[name] = []string{name}
+	}
+	return values
+}
+
+// codecValue returns the shared Connect-Codec value for a registered codec.
+func (o *options) codecValue(name string) []string {
+	if values, ok := o.codecValues[name]; ok {
+		return values
+	}
+	return []string{name}
+}
+
+// codingValue returns the shared header value for a content coding. Every
+// coding reaching the wire comes from compressionList or is identity, so the
+// fallback is only for a value injected by a test or a future option.
+func (o *options) codingValue(coding string) []string {
+	if values, ok := o.codingValues[coding]; ok {
+		return values
+	}
+	return []string{coding}
 }
 
 // validate rejects option values and combinations that would otherwise surface

@@ -106,10 +106,15 @@ type serverUnaryCall struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu       sync.Mutex
-	request  *streamMessage
-	received bool
-	sent     bool
+	mu sync.Mutex
+	// requestData backs request; the pointer exists so Receive can drop the
+	// payload by clearing request while the struct itself stays reachable
+	// through the call. Pointing at a field of the same object adds no second
+	// allocation.
+	requestData streamMessage
+	request     *streamMessage
+	received    bool
+	sent        bool
 	// sending marks the single response publish as in flight. A concurrent
 	// abortWith records abortPending instead of publishing a second status.
 	sending      bool
@@ -202,15 +207,16 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 		ctx:            ctx,
 		cancel:         cancel,
 		startedAt:      time.Now(),
-		request: &streamMessage{
-			// nats.go gives every delivery its own Msg and a private copy of the
-			// payload, and documents that both may be retained after the callback
-			// returns, so the request can be decoded straight out of the message.
-			// Copying it here made a second full copy of every request body.
-			raw:        msg.Data,
-			compressed: singleHeaderValue(header, headerCompressed) == "1",
-		},
 	}
+	// nats.go gives every delivery its own Msg and a private copy of the
+	// payload, and documents that both may be retained after the callback
+	// returns, so the request can be decoded straight out of the message.
+	// Copying it here made a second full copy of every request body.
+	call.requestData = streamMessage{
+		raw:        msg.Data,
+		compressed: singleHeaderValue(header, headerCompressed) == "1",
+	}
+	call.request = &call.requestData
 	call.info = &connect.CallInfo{
 		Spec:             spec,
 		Protocol:         ProtocolName,
@@ -439,7 +445,7 @@ func (c *serverUnaryCall) Send(msg any) error {
 		return c.finishSend(err)
 	}
 	header := map[string][]string{}
-	setHeader(header, headerContentEncoding, c.responseCoding)
+	header[headerContentEncoding] = c.opts.codingValue(c.responseCoding)
 	if stats.CompressedSize > 0 {
 		setHeaderBool(header, headerCompressed, true)
 	}
@@ -449,7 +455,7 @@ func (c *serverUnaryCall) Send(msg any) error {
 		// The response body is mandatory; response metadata and trailers are
 		// not. Retry once without them so the caller still gets the message.
 		header = map[string][]string{}
-		setHeader(header, headerContentEncoding, c.responseCoding)
+		header[headerContentEncoding] = c.opts.codingValue(c.responseCoding)
 		if stats.CompressedSize > 0 {
 			setHeaderBool(header, headerCompressed, true)
 		}

@@ -66,10 +66,13 @@ type clientStream struct {
 	startedAt   time.Time
 	openLatency time.Duration
 
-	streamID  string
-	subject   string
-	reqInbox  string
-	respInbox string
+	streamID string
+	subject  string
+	// procedureHeader is the pre-built Connect-Procedure value from the
+	// transport's route cache.
+	procedureHeader []string
+	reqInbox        string
+	respInbox       string
 
 	codec        connect.Codec
 	compressor   connect.Compressor
@@ -159,7 +162,7 @@ type clientStream struct {
 // Transport before any goroutine starts, so a Transport closed in the meantime
 // rejects it instead of returning a call that can never be canceled.
 func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*clientStream, error) {
-	subject, err := t.subjectFor(spec.Procedure)
+	route, err := t.routeFor(spec.Procedure)
 	if err != nil {
 		return nil, err
 	}
@@ -175,13 +178,14 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		capacity = t.opts.readBuffer + controlSlack
 	}
 	stream := &clientStream{
-		conn:      t.conn,
-		transport: t,
-		opts:      t.opts,
-		spec:      spec,
-		startedAt: startedAt,
-		streamID:  streamID,
-		subject:   subject,
+		conn:            t.conn,
+		transport:       t,
+		opts:            t.opts,
+		spec:            spec,
+		startedAt:       startedAt,
+		streamID:        streamID,
+		subject:         route.subject,
+		procedureHeader: route.procedure,
 		// The request inbox is server-owned: it arrives in ready and is filled
 		// in by handleReady before any follow-up frame can be published.
 		reqInbox:       "",
@@ -581,12 +585,12 @@ func (s *clientStream) terminalIOErrorLocked() error {
 // mu and have checked that open has not been published yet.
 func (s *clientStream) publishOpenLocked(hasMessage bool, payload []byte, compressed bool) error {
 	frame := newFrame(frameOpen)
-	setHeaderInt(frame.header, headerProtocolVersion, protocolVersion)
+	setHeaderValue(frame.header, headerProtocolVersion, protocolVersionValue)
 	setHeader(frame.header, headerStream, s.streamID)
-	setHeader(frame.header, headerProcedure, s.spec.Procedure)
-	setHeader(frame.header, headerStreamType, streamTypeToken(s.spec.StreamType))
-	setHeader(frame.header, headerCodec, s.opts.sendCodec)
-	setHeader(frame.header, headerContentEncoding, s.requestCoding)
+	setHeaderValue(frame.header, headerProcedure, s.procedureHeader)
+	setHeaderValue(frame.header, headerStreamType, streamTypeHeaderValue(s.spec.StreamType))
+	setHeaderValue(frame.header, headerCodec, s.opts.sendCodecValue)
+	setHeaderValue(frame.header, headerContentEncoding, s.opts.codingValue(s.requestCoding))
 	setHeaderInt(frame.header, headerWindow, int64(s.recv.limit))
 	setHeaderBool(frame.header, headerHasMessage, hasMessage)
 	setHeaderBool(frame.header, headerCompressed, compressed)

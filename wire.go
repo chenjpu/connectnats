@@ -122,11 +122,33 @@ func (f *frame) boolean(key string) (bool, bool, error) {
 	return headerBool(f.header, key)
 }
 
+// frameKindValues holds the pre-built Connect-Frame value of every wire frame
+// kind. The set is closed (adding a name is a breaking change), and the header
+// map is read-only until the frame is published, so one slice per kind removes
+// an allocation from every outbound frame.
+var frameKindValues = map[frameKind][]string{
+	frameOpen:      {string(frameOpen)},
+	frameReady:     {string(frameReady)},
+	frameHeaders:   {string(frameHeaders)},
+	frameMsg:       {string(frameMsg)},
+	frameCloseSend: {string(frameCloseSend)},
+	frameEnd:       {string(frameEnd)},
+	frameCancel:    {string(frameCancel)},
+	frameCredit:    {string(frameCredit)},
+	framePing:      {string(framePing)},
+}
+
 // newFrame starts an outbound frame with Connect-Frame already set.
 func newFrame(kind frameKind) *frame {
+	values, ok := frameKindValues[kind]
+	if !ok {
+		// Not reachable from this package's call sites; keep the previous
+		// behaviour for a caller that passes an unrecognised kind.
+		values = []string{string(kind)}
+	}
 	return &frame{
 		kind:   kind,
-		header: map[string][]string{headerFrame: {string(kind)}},
+		header: map[string][]string{headerFrame: values},
 	}
 }
 
@@ -503,6 +525,21 @@ func streamTypeToken(streamType connect.StreamType) string {
 	default:
 		return "bidi"
 	}
+}
+
+// streamTypeHeaderValue is the shared Connect-Stream-Type value for a stream
+// type. streamTypeToken maps every value, including unknown ones, to one of the
+// four names, so the lookup cannot miss.
+func streamTypeHeaderValue(streamType connect.StreamType) []string {
+	return streamTypeValues[streamTypeToken(streamType)]
+}
+
+// streamTypeValues holds one read-only header slice per wire name.
+var streamTypeValues = map[string][]string{
+	"unary":  {"unary"},
+	"server": {"server"},
+	"client": {"client"},
+	"bidi":   {"bidi"},
 }
 
 func containsString(haystack []string, needle string) bool {

@@ -2155,3 +2155,36 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **已否决**：按主题合并（blame/review 粒度变粗，29 个 ADR 引用会断，收益只是文件数）；`//go:build soak` 一类 tag（默认 CI 不再编译，代码会腐烂；nightly 还要同步 tag，等于把「跳过」换成「隐藏」）；把测试搬到子目录（同包测试需要未导出访问，只为搬文件导出内部实现不划算）。
 
 **后果与复查条件**：根目录文件数不再作为缺陷指标；若默认 `go test ./...` 的编译时间显著上升（例如超过 30 s）或测试文件超过 120 个，再评估按主题拆分或合并。
+
+---
+
+## ADR-067 常量 header 值共享，procedure 与 subject 同缓存，服务端请求体内嵌
+
+**背景**：ADR-064 之后 `BenchmarkUnary` 仍是 66 `allocs/op`。对 20,000 次调用做 `-memprofile -memprofilerate=1` 归因，库侧还能动的固定开销集中在两处：`setHeader` **5.0/op**（客户端 4 个常量值 + 服务端响应 1 个），服务端 `newServerUnaryCall` 里单独分配的 `&streamMessage{}` **1.0/op**。`acceptEncoding` 从 1.0.2 起就是共享只读切片，其余常量值仍在每个请求上重建。
+
+**事实**（2026-12-11，WSL2 linux/amd64，Go 1.27.4）：
+
+1. `setHeader` 的 5 次分配合计 80 B/op，对应 `unary_client.go` 的 `Connect-Protocol-Version`、`Connect-Procedure`、`Connect-Codec`、`Connect-Content-Encoding` 与 `unary_server.go` 的 `Connect-Content-Encoding`。前三个中，版本号是全局常量，codec 与请求 coding 在 `options` 构造后不变；响应 coding 每请求协商，但取值为 `compressionList` 里的一项或 identity。
+2. 共享切片的安全性有两条依据：nats.go 的 `Msg.encodeHeaders` 只遍历写入、`headerSize` 只读，随后 `publish` 在返回前用 `nc.bw.appendBufs(mh, hdr, data, _CRLF_BYTES_)` 拷贝；本库早在 `acceptEncoding` 上依赖同一行为，且 header map 每次发布都是新构造的，不会跨调用复用。
+3. 流的 open/ready 帧同样每帧重建 `Connect-Frame` 的 `[]string{kind}` 与若干常量值；`streamTypeToken` 的输出是固定四个字符串之一。
+4. `serverUnaryCall.request` 是构造期单独分配的 `*streamMessage`，只用于承载 `msg.Data` 与 `compressed`；`Receive` 把它置 nil 以尽快释放请求载荷。
+
+**决策**：
+
+1. **常量值全局共享**：`protocolVersionValue`、`headerValueTrue`、`frameKindValues`（九种帧）、`streamTypeValues`（四个名字）为包级只读切片；`options` 增加 `sendCodecValue`、`codecValues`、`codingValues`，在 `newOptions` 里一次建好。`setHeaderBool(true)` 直接写 `headerValueTrue`。
+2. **procedure 与 subject 同缓存**：`Transport.subjects` 的缓存值由 `string` 改为 `methodRoute{subject, procedure}`，`routeFor` 一次返回两者；`unaryCall` 与 `clientStream` 各存一份 `procedureHeader`，发布时直接赋给 `Connect-Procedure`。缓存上界与失败不缓存的行为不变，`subjectFor` 保留为只取 subject 的薄包装，测试不改。
+3. **新增 `setHeaderValue`**：把已规范化的保留名与只读值切片直接写入 map，跳过 `canonicalHeaderName` 的重复校验；键仍是本文件里的常量，`setHeader` 的程序员错误检查留给动态键。
+4. **请求体内嵌**：`serverUnaryCall` 增加 `requestData streamMessage` 字段，`request` 指针指向它；`Receive` 仍然把指针置 nil 来丢弃载荷，`call.request == nil` 的既有断言与「零消息」分支语义不变，构造期少一次独立分配。
+
+**证据**：
+
+- `BenchmarkUnary`：**66 → 60** `allocs/op`，5317 → **5293–5302 B/op**（`20000x`，三次）；`TestBenchmarkBudgets` 收窄到 **60 / 5330 B**。
+- `BenchmarkBidiPingPong`：43 → **42** `allocs/op`，2574 → 2547–2550 B；预算收窄到 **42 / 2570 B**。
+- `BenchmarkBidiOpen`（观察项，不进预算）：164 → **145** `allocs/op`，约 14.2 → 13.8 kB/op；open/ready 两帧的常量值与帧名都命中共享切片。
+- 归因复核：改动后 `setHeader` 不再出现在 `alloc_objects` 前列；服务端构造的 `streamMessage` 项消失。
+
+**已否决**：把 procedure 值放进独立的全局/transport map（`routeFor` 已有有界缓存，第二次查表只为省 1 个 16 B 切片不划算）；把 `ServerInfo` 内嵌进调用对象（`CallInfo.TransportInfo` 是 handler 可见指针，会把整个调用连同请求载荷延长到用户丢弃 CallInfo 为止，ADR-061 的边界不变）；给 `setHeader` 增加共享值参数（动态键仍要走校验，两个函数比一个多分支清楚）。
+
+**后果与复查条件**：共享切片是只读约定——只允许整片赋值，不允许 `append` 或原地改元素；违反会污染后续帧，且现有测试只在极端场景下才可能发现。若将来需要 per-call 可变 header 值，必须重新分配而不是复用。收益与机器无关；`ns/op` 只记录不断言。
+
+**修正**：ADR-060「已否决 `sync.Pool` 复用编码缓冲」只针对缓冲池化，本条不涉及；编码缓冲仍是每次新建。
