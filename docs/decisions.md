@@ -2318,3 +2318,29 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - `design.md` §8.4 与 `v0.2-gap-analysis.md` §9.4 中「没有可用的外部环境」的结论按新证据改写，旧句保留日期，不改写历史判断。
 
 **后果与复查条件**：代理是单进程环回，40ms 是注入值而不是测量值，不能当容量或 SLA 数字；断链在客户端边缘，不等于集群分区。若 nightly 出现 flake，先检查 20s 恢复窗口在共享 runner 上是否过紧：只允许放宽等待上限，不放宽「在途调用必须结束、路由必须释放、链路恢复后必须可用」三条断言。route 切换与真实跨机器 WAN 仍按原计划（`TestRouteLoss…`）待补。
+
+---
+
+## ADR-072 关闭 `latch`/`pump` 的独立重构：8 处 `chan + Once` 复算为净增行数
+
+**背景**：`optimization-plan.md` §2 #1 与 §3.2 顺序 3 把 `latch`（`chan struct{} + sync.Once` 的固定搭配）与 `pump` 骨架登记为「1.0 冻结后第一个功能批次之前」的可选重构，收益按评审估为约 40 行，验收是「不新增不变量例外」。开工前先按当前树复算行数与胶水成本，结论与原估相反。
+
+**事实**：2026-12-11，`main` `c1a5a17`。
+
+1. 当前共有 8 处同类组合：`clientStream.settled`/`settledOnce`、`clientStream.finished`/`finishOnce`、`frameQueue.overflow`/`closeOnce`、`Service.poolGone`/`poolGoneOnce`、`Service.drained`/`drainedOnce`、`Transport.poolGone`/`poolGoneOnce`、`Transport.drained`/`drainedOnce`、`unaryCall.wake`/`wakeOnce`。每处换成一个 `latch` 字段只省一个 chan 字段，合计 −8 行。
+2. `latch` 本体（结构体、构造、`open`、`done` 与说明为什么零值不可用的注释）约 30 行；8 处初始化（`make(chan struct{})` → `newLatch()`）、关闭（`once.Do(close)` → `open()`）与读取（`<-ch` → `<-done()`）各自行数不变。净增约 22 行。
+3. `pump` 不能只靠参数收容两端：客户端读循环在 `finished` 与 `queue.overflow` 上终止，服务端读循环在 `ctx.Done()` 与 `queue.overflow` 上终止，终止策略不同。共用骨架要么传 5 个参数，要么把策略搬进回调，读一遍要看两处——与 `poolSub`（ADR-059、`R-P2-04`）是同一笔账：胶水成本大于行数收益。
+
+**决定**：
+
+1. 不做独立重构批次。计划里的「收益约 40 行」保留原文与日期，由本条更正为净增约 22 行。
+2. 开工条件改为「下次真正修改某条终止路径时顺带」，与 #6 拆长函数同一条规则；`settled`/`finished` 的 `Once` 语义、`cleanup` 的 `claimed` 重入守卫、构造期守卫均不动，不新增不变量例外。
+3. `optimization-plan.md` §2 #1 与 §3.2 顺序 3 标注「已关闭（ADR-072）」并写入复算；本轮不产生代码、API、线协议或选项默认值变化。
+
+**已否决**：
+
+- 把 `latch` 做成零值可用以省掉构造：需要 mutex/cond 或懒建 chan，等待方会与创建方竞态，行数更多且更难读。
+- 只替换 8 处中的一部分（如只做 `settled`/`finished`）：类型收益摊不薄，留下「有的地方用 latch、有的地方用 chan」的半途状态，后续改动更容易出错。
+- 共用 `pump` 但用回调传终止策略：胶水成本不小于行数收益，且把两端不同的终止语义藏进闭包（ADR-059 已对 `poolSub` 作过同样判断）。
+
+**后果与复查条件**：这是一条「不做」的裁决，没有代码改动，行为与对外契约不变。若同类组合在后续功能里明显增多（足以摊薄类型本体），或某条终止路径本来就要重写，按当时的实际行数重新复算再决定；不在本条上追加例外。

@@ -30,7 +30,7 @@
 
 | # | 建议 | 判定 | 理由与边界 |
 |---|---|---|---|
-| 1 | 抽 `inbox` + `latch` | 1.0 后（可选） | `inbox` 已由 `frameQueue` 覆盖；`latch` 与 `pump` 是纯去重，行为不变，收益约 40 行。`settled`/`finished` 保留 `Once` 是有意的（重入安全由 `cleanup` 的 `claimed` 局部标志保证） |
+| 1 | 抽 `inbox` + `latch` | **已关闭（ADR-072）** | `inbox` 已由 `frameQueue` 覆盖；`latch` 与 `pump` 原估收益约 40 行，2026-12-11 按当前树复算为**净增约 22 行**（8 处各 −1 字段，`latch` 本体约 +30 行），`pump` 两端终止策略不同、胶水成本不小于收益。改为「下次真正修改某条终止路径时顺带」。`settled`/`finished` 保留 `Once` 是有意的（重入安全由 `cleanup` 的 `claimed` 局部标志保证），不因此改变 |
 | 2 | 共享 `flowCore` | **已落地（ADR-048，实验期提前执行）** | ADR-039 曾否决「一个大 flow 结构体」，ADR-048 只 supersede 它的所有权条款：拆成 `recvFlow`/`sendFlow` 两个单方向结构，**不**合并 `handleInbound`/`receiveOne`（两端终止语义不同）。`awaitCredit`/`stampOutstandingCredit`/`frameQueue` 的共享保持不变 |
 | 3 | 一元与帧式共用信封校验 | **1.0 前** | 输入边界是 1.0 明写的安全承诺，而这两条路径各有一份校验：E 批加 `Connect-Window`/`Connect-Timeout-Ms` 上限时就改了两处，漂移真实发生过。前置是先写「同一 header map 在两条路径产生同一错误码与文案」的表驱动测试，再合并 |
 | 4 | 客户端终止收敛为 `terminateLocked` | **1.0 前（已落地，P18-J）** | 四条终止入口（`Close`、`abort`、ctx、opening 宽限）各自重复 sticky 语义与队列清空，新增一条入口就可能绕过 CI-3/CI-4。只抽公共前缀（置终止态、快照 pending、清空、广播），三个尾部策略保留；不变量 CI-1…CI-4 已把语义钉住，重构才有「不改变行为」的机器证据 |
@@ -63,7 +63,7 @@
 
 | 顺序 | 内容 | 硬触发 | 验收 |
 |---|---|---|---|
-| 3 | #1 `latch`/`pump` | 1.0 冻结后第一个功能批次之前 | 收益约 40 行；不新增不变量例外 |
+| 3 | #1 `latch`/`pump`（**已关闭，ADR-072**） | 复算为负收益（见下方），开工条件改为「下次真正修改某条终止路径时顺带」 | 净增约 22 行；`pump` 胶水成本不小于行数收益；不新增不变量例外 |
 | 4 | #5 `poolSub`（**已关闭，ADR-059**） | 原并入 `R-P2-04`：那次要重写 `runPool`，胶水成本才为零。实测 `Dropped()` 不在 profile 前列（mutex 0.00006%、CPU 0 样本），重写前提不成立，详见台账 §13.7；只有真实部署 profile 里 `Dropped` 进入前列时才重开 | 重开时按单点重写验收：丢包检测只有一处；`pool_test.go` 不改断言 |
 | 5 | #6 拆长函数 | 只在该函数本来就要改时顺带 | 圈复杂度下降可复算；不减行 |
 | 6 | #2 `recvFlow`/`sendFlow`（**已落地，ADR-048**） | 新增 ADR supersede ADR-039，且 #3/#4 已落地 | credit 语义只有一份实现；两端变异各自仍有锚点；`flow_test.go`/`credit_test.go` 不改断言 |
@@ -77,6 +77,8 @@
 | — | #8 `callMetrics` | 随 `C8#6`（ADR-045）一起 | 不单独排期 |
 
 `#7` 不做，除非先有构造期并发终止的新用例；它的收益是负的（删的是正确代码）。
+
+`#1` 的复算（2026-12-11，未开工）：`latch` 在当前树上是**净增约 22 行**，不是净减 40。8 处 `chan struct{} + sync.Once` 各少一个字段（`settled`、`finished`、`frameQueue.overflow`、`Service.poolGone`/`drained`、`Transport.poolGone`/`drained`、一元 `wake`，共 −8 行），新增的 `latch` 类型、构造与三个方法与注释约 30 行；初始化、关闭与读取三处的行数不变（`make(chan)` → `newLatch()`、`once.Do(close)` → `open()`、`<-ch` → `<-done()`）。`pump` 要同时收容客户端读循环（`finished` + overflow → `abort`）与服务端读循环（`ctx.Done()` + overflow → `terminate`），两条终止策略不同，要么传 5 个参数、要么把策略搬进回调；这与 `poolSub`（R-P2-05）是同一笔账：胶水成本大于行数收益。因此本项不独立开工，等下一次真正修改某条终止路径时顺带处理；`settled`/`finished` 的 `Once` 语义不因此改变。
 
 步 6 的落地记录：`flow.go` 新增 `recvFlow`/`sendFlow` 及 11 个记账方法，两端各自迁移，`clientStream` 59 → 49、`serverStream` 45 → 38 字段（客户端 12 个旧字段并成 2 个、服务端 9 个并成 2 个；提案估的 45 → 39 多算了一个），净减约 40 行。不变量断言逐字未改（只跟了 8 行字段路径），`flow_test.go`/`credit_test.go` 断言 0 改动；5 条受影响变异重写并逐条手杀，另 2 条（`stream-ended-callback-may-close`、`opening-slot-early-release`）未受影响；`trustlab check` 仍是 27 gate / 39 mutation / 25 claim。默认与夜间证据推迟到下一次冻结提交统一重跑（见 ADR-048「实验期的节奏裁定」）。
 
