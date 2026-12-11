@@ -184,8 +184,8 @@ func TestShutdownKeepsEstablishedStreamReason(t *testing.T) {
 		{
 			name: "deadline_end",
 			establish: func(stream *serverStream) {
-				// timeout publishes the end frame; cancel mirrors the context
-				// ending that watchContext observes in production.
+				// timeout publishes the end frame; cancel mirrors a context
+				// ending that the call observes in production.
 				stream.timeout()
 				stream.cancel()
 			},

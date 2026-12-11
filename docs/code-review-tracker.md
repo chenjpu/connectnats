@@ -66,7 +66,7 @@
 |---|---|---|---|---|
 | R-P2-01 | `Transport.Close` 可能无限等待；`poolRejection` 同类型旧错误会误判；丢包检测只在下一消息到达时；`NewTransport` flush 忽略调用方 ctx；双状态来源与注释矛盾 | 外部 C7 | 文档写明 `Close` 无超时、慢消费者爆炸半径与单连接口径；`poolRejection`/丢包检测/`NewTransportContext` 留 1.0 后（ADR-045） | 部分修 |
 | R-P2-02 | 流控逻辑两端复制、`clientStream` 状态机分散、长函数 | 外部 C8 | 已抽出 `awaitCredit`（`stall.go`）、`recvWindow.stampOutstandingCredit`（`flow.go`）、`frameQueue`（`frame_queue.go`）三处机械重复；方向记账进一步收进 `recvFlow`/`sendFlow`（ADR-048，P18-N）；`sendLocked`/`receiveOne`/`handleInbound` 的对偶状态机刻意保留（ADR-039）；终止入口已收敛为 `terminateLocked`（ADR-047 #4，P18-J），长函数与其余结构项留 1.0 后 | 部分修 |
-| R-P2-03 | 每次一元调用多一个 `watchContext` goroutine | 外部 P1 | 1.0 后可换 `context.AfterFunc`，先基准 | 1.0 后 |
+| R-P2-03 | 每次一元调用多一个 `watchContext` goroutine | 外部 P1 | 一元客户端改 `wake` 通道 + `select { <-wake; <-ctx.Done() }`，等待期间零 goroutine（32 在途调用 96 → 64）；机制不是 `context.AfterFunc`，理由见 ADR-058；流式两条仍保留 watcher | 已修（ADR-058） |
 | R-P2-04 | `runPool` 每条消息读 `Dropped()`（订阅锁争用） | 外部 P2 | 先 profile 证明，未证明前不改；真要改这个循环时，同批做 `optimization-plan.md` §3.2 的 #5（实测净减约 15 行，不单独开工） | 1.0 后 |
 | R-P2-05 | 单连接吞吐瓶颈更可能是 nats.go 读协程，而非 `runPool` | 外部 P3 | 文档补「一个 Transport = 一条连接 + 一个读协程」+ 慢消费者共享池队列的爆炸半径；饱和基准见 `transport_bench_test.go` | 已修 |
 | R-P2-06 | 每帧 header 分配可再省约 3 次 | 外部 P4 | 微优化，1.0 后 | 1.0 后 |
@@ -433,9 +433,9 @@
 
 ### P18-G 1.0 后（登记，不阻塞）
 
-`C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P1` `context.AfterFunc`、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
+`C6` 锁分离、`C8` 流控结构抽取与状态机收敛、`P4` header 分配、`P8` 缓冲池化、`E4` 测试依赖拆模块、`E8` 测试文件整理、`E9` Option API 收敛、`C7` 的 `Close` 超时与 `NewTransportContext`。
 
-ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#3）提到 1.0 前（见 `optimization-plan.md` §3.1），两项均已落地（P18-I、P18-J）；`#2` 方向记账也已落地（P18-N，ADR-048，实验期提前执行）；本节其余项仍为 1.0 后。
+ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#3）提到 1.0 前（见 `optimization-plan.md` §3.1），两项均已落地（P18-I、P18-J）；`#2` 方向记账也已落地（P18-N，ADR-048，实验期提前执行）；ADR-045 的 `P1` `context.AfterFunc` 行已兑现（一元调用，机制改为 `wake` 通道，ADR-058，台账 §13.6），流式两条的 watcher 仍按 ADR-058 决策 4 保留。本节其余项仍为 1.0 后。
 
 每项在 `decisions.md` 记一条「为什么现在不做 + 触发条件」，避免被误读为遗漏。
 
@@ -679,3 +679,17 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | 反向验证 | 逐条注入漂移后跑对应用例：把 `ADR-057` 改成 `ADR-056`、在 README 加一条不存在的 ADR 引用、加一个不存在的链接、把顶部版本改成重复的 `1.0.1`、把 `1.0.2` 改成 `1.0.0`——五条全部按预期失败，恢复后全过 |
 | 为什么不做计数比对 | gate/mutation/claim 的规格在 `trustlab` 仓库，`connectnats-go` 的 CI 看不到它；要查就得联网或复制一份规格，前者是 flake，后者是第二个真相源。这项留在 `trustlab` 侧，这里只做「仓库能自己回答」的部分 |
 | 不做 | 不解析中文散文；不校验 `§x.y` 小节号（章节会移动，误报成本高于收益）；不比对 tag（CI 默认浅克隆，取 tag 要额外 fetch） |
+
+### 13.6 一元调用的等待不再常驻 goroutine（2026-12-11）
+
+来源：ADR-045 的 `context.AfterFunc` 行（外部 P1 / `R-P2-03`）。§13.1–§13.5 是质量门禁，这条是门禁落定后第一个动生产路径的维护项。
+
+| 项 | 内容 |
+|---|---|
+| 触发 | ADR-045 要求「基准证明每调用一个 goroutine 的成本可测」。`TestUnaryInFlightGoroutines` 先在旧实现上量出数字：32 个在途一元调用（caller + handler 已占 64）多出 96 个 goroutine，即每次调用 3 个 |
+| 改动 | `unaryCall` 的 `sync.Cond` 换成 `wake chan struct{}` + `wakeOnce`；`Receive` 在 `select { <-wake; <-ctx.Done() }` 上等，醒来后自己检查 `ctx.Err()`；删除 `watchContext`。响应校验抽成 `decodeResponse`，`funlen` 不新增 `//nolint` |
+| 为什么不是 `AfterFunc` | 实测 `AfterFunc` 版本把 `BenchmarkUnary` 从 78 抬到 82 `allocs/op`、5900 → 6106 B；回调在 ctx 取消时新起 goroutine，而 `cleanup` 正是先 `cancel()`，正常完成的调用也会触发一次，必须再加 `stop()` 记账（ADR-058「已否决」） |
+| 数据 | goroutine：96 → 64（连续 5 次同值，上限 72）；分配：78 → 77 `allocs/op`、5900 → 5735 B，`bench_budget_test.go` 随之收窄到 77 / 5800 B（§13.2 的记录值不再代表当前树）；`gocyclo` 仍是 6 条（`unaryCall.Receive` 24 出榜、`decodeResponse` 16 进榜），`funlen` 仍是 2 条 |
+| 判据 | 四道门禁全绿 + `TestBenchmarkBudgets` + 新增 `TestUnaryInFlightGoroutines`；`TestUnarySecondResponseIsCounted` 的裸 `unaryCall` 只装 `wake` |
+| 范围外 | 流式两条 `watchContext` 保留：ctx 结束可能发生在两次 `Send`/`Receive` 之间，只有常驻 watcher 能推进终止；一元在 ctx 结束且调用方不 `Receive`/`Close` 时不再自愈，见 ADR-058「做不到的部分」 |
+| 不记录 | 不给 `ns/op` 断言：loopback 基准的注释已说明单次采样证明不了时间差，收益落在 goroutine 数与分配数上 |

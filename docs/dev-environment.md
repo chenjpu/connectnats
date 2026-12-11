@@ -45,7 +45,7 @@ go test -count=1 -timeout 10m ./...
 
 棘轮只管库本身：`example/` 与 `tools/` 是独立的子模块，但 CI 用同一份配置跑它们，所以配置里按路径单独排除这两类 linter（其它 linter 照旧）。示例的 `run` 是一路 `if err != nil` 的线性脚本，分析器是单遍 AST 遍历，为分数拆开只会更难读。在 `example/` 或 `tools/` 里跑 `golangci-lint run ./...` 也走这份配置，路径前缀分别是 `example/`、`tools/`。
 
-分配预算是单独一条用例：`go test -run '^TestBenchmarkBudgets$' -count=1 .`。它断言三条热路径的 `allocs/op` 与 `B/op` 不超过 v1.0.2 的记录值，`ns/op` 只写日志（跨机器噪声大于要抓的漂移）。它在 `-race` 下自我跳过，因为竞态运行时的分配会计进同一个计数器，所以 CI 的 `test` job 在 `-race` 全量之前单独跑一次。
+分配预算是单独一条用例：`go test -run '^TestBenchmarkBudgets$' -count=1 .`。它断言三条热路径的 `allocs/op` 与 `B/op` 不超过当前树的记录值（1.0.2 时为 `ParseFrame` 1 / 48 B、`Unary` 78 / 5900 B、`BidiPingPong` 46 / 2790 B；ADR-058 之后 `Unary` 收窄为 77 / 5800 B），`ns/op` 只写日志（跨机器噪声大于要抓的漂移）。它在 `-race` 下自我跳过，因为竞态运行时的分配会计进同一个计数器，所以 CI 的 `test` job 在 `-race` 全量之前单独跑一次。收益型改动把上限调低是这条用例的一部分：不收窄就等于把省下来的分配又还回去。
 
 文档也有一条机械检查：`go test -run '^TestDocumentationConsistency$' -count=1 .`，CI 的 `test` job 同样在长步骤之前单独跑。它只查仓库自己能回答的事——ADR 编号唯一、连续、递增，全仓库的 `ADR-NNN` 引用都有对应标题，README 与 `docs/` 的相对链接目标存在，`CHANGELOG` 的版本唯一、严格递减且日期不倒挂。它**不**比对 gate/mutation/claim 数与 `trustlab` 规格：规格在另一个仓库，这个比对属于 `trustlab` 的运行，放进这里只会变成跨仓库的 flake。
 

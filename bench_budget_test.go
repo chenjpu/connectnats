@@ -3,7 +3,7 @@ package connectnats
 import "testing"
 
 // benchBudget is the allocation ceiling for one hot path. Values are what this
-// harness reports on the v1.0.2 tree (linux/amd64): a change that adds an
+// harness reports on the current tree (linux/amd64): a change that adds an
 // allocation to a per-call path fails here instead of shipping as a quiet
 // regression.
 //
@@ -34,7 +34,7 @@ func TestBenchmarkBudgets(t *testing.T) {
 		// Parsing one frame is the only pure-CPU hot path in the tree.
 		{name: "BenchmarkParseFrame", fn: BenchmarkParseFrame, allocs: 1, bytes: 48},
 		// A full unary call: two NATS messages, both ends in this process.
-		{name: "BenchmarkUnary", fn: BenchmarkUnary, allocs: 78, bytes: 5900},
+		{name: "BenchmarkUnary", fn: BenchmarkUnary, allocs: 77, bytes: 5800},
 		// One bidi round trip on an already-open stream.
 		{name: "BenchmarkBidiPingPong", fn: BenchmarkBidiPingPong, allocs: 46, bytes: 2790},
 	}

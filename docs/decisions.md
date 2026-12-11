@@ -1940,3 +1940,23 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **已否决**：一次把剩下 6 个函数都拆了（每个都有独立的「为什么拆开更差」理由，混在一批里无法逐条复核，且会掩盖行为变化）；`dupl` 压到 80/60；把 `godox` 关键字放宽到默认全量（`BUG`/`HACK` 常出现在解释「为什么不这么做」的注释里，会误报）；把四组校验做成表驱动（错误文案与顺序会变成数据，读起来离原逻辑更远）；为这批开 1.0.3。
 
 **后果**：`.golangci.yml` 的注释、`dev-environment.md` §2、台账 §13.1/§13.4 与 `optimization-plan.md` §3.2 同步为 6 个 `//nolint`；ADR-039 的「后果」项已兑现，ADR-039 其余裁决不变。
+
+---
+
+## ADR-058 一元调用不再常驻等待 goroutine：`wake` 通道取代 `sync.Cond`（兑现 ADR-045 的 `context.AfterFunc` 行）
+
+**背景**：ADR-045 把「`context.AfterFunc` 替代 `watchContext`」登记为 1.0 后，触发条件是「基准证明每调用一个 goroutine 的成本可测，且 Go 版本下限允许」。成本此前只是估计（外部评审给的量级是亚微秒到约 1 µs）；真正限制机制选择的是另一半：`unaryCall.Receive` 在 `sync.Cond` 上等待，条件变量无法被 `ctx.Done()` 唤醒，所以旧实现必须为每次调用常驻一个 goroutine 去 `<-ctx.Done()`。
+
+**决策**：
+
+1. **用 `wake chan struct{}` + `wakeOnce` 表达「状态变了」**：`deliver`、`abort`、`Close` 在改完状态后关闭它；`Receive` 在 `select { <-wake; <-ctx.Done() }` 上等，醒来后自己检查 `ctx.Err()` 并走 `onContextDone`。等待期间零 goroutine；通道分配与原来的 `sync.Cond` 分配对等，因此这不是「用分配换 goroutine」。
+2. **删除 `unaryCall.watchContext`**：一元调用的等待点就是 `Receive`，它自己就能观察 ctx 结束。`cleanup` 不需要 `stop()` 记账，成功路径上也不会因为 `cleanup` 里的 `cancel()` 触发一次多余的回调。
+3. **响应校验从 `Receive` 抽成 `decodeResponse`**：只为了让 `Receive` 回到 `funlen` 的 60 条语句以内（不需要给 `Receive` 新加 `//nolint`）。`//nolint:gocyclo` 随之从 `Receive`（24）移到 `decodeResponse`（16），全树仍是 6 条，理由仍是「每条分支对应一种响应形态」。
+4. **流式两条路径保留 `watchContext`**：帧式流的 ctx 结束可能发生在应用两次 `Send`/`Receive` 之间，甚至应用根本不在等待，只有常驻 watcher 能把终止推进到线上；一元调用没有这个窗口（`CallUnary` 的顺序是 `Send` → `CloseSend` → `Receive` → `Close`）。
+5. **不发版本**：不改线协议、Go API 与选项默认值。
+
+**证据**：新增 `TestUnaryInFlightGoroutines`（32 个在途调用，`caller` + handler 占 64 个 goroutine）：旧实现多出 96 个（= 3×32，含每调用一个 watcher），修复后连续 5 次运行都是 64；上限设为 72，留 8 个调度余量，超出的部分只可能来自 watcher 或泄漏。`BenchmarkUnary` 78 → 77 `allocs/op`、5900 → 5735 B（去掉 `sync.Cond` 与 `go` 的 method value，新增一个 `wake` 通道，净 −1；字节差来自 Cond 结构体与闭包），`bench_budget_test.go` 的记录值随之收窄到 77 / 5800 B，`TestBenchmarkBudgets` 通过。四道门禁：`gofmt -l .` 无输出、`go vet ./...`、`golangci-lint run ./...` 0 issue、`go test -race -count=1 ./...` 通过。
+
+**做不到的部分**：一元调用在 ctx 结束、且调用方既不 `Receive` 也不 `Close` 时，资源不再由库自己释放（旧 watcher 会）；`CallUnary` 有 `defer stream.Close()` 兜底，直接拿 `ClientStream` 的调用方按 connect 的契约本来就要在读完后或放弃时 `Close`，`Transport.Close` 也仍会 abort 全部在途调用。`ns/op` 没有作为验收项：本机 loopback 的这段基准本身就写明「单次采样证明不了时间差」，收益只落在 goroutine 计数与分配数上。
+
+**已否决**：外部建议的 `context.AfterFunc`。实测它把 `BenchmarkUnary` 从 78 抬到 82 `allocs/op`、5900 → 6106 B——每次调用要登记 `afterFuncCtx` 与 `stop` 闭包，而且回调在 ctx 取消时新起 goroutine，`cleanup` 的 `cancel()` 会让成功调用也触发一次，必须再加 `stop()` 记账才能避免；等于用热路径上的 4 次分配换一个异常路径的自愈。保留 `sync.Cond` 只换 watcher 的形式（Cond 不能被 ctx 唤醒，最后还是要一个 goroutine 或轮询）。顺手把流式两条 watcher 也换掉（见决策 4，没有同等的量化收益）。为这批开 1.0.3。

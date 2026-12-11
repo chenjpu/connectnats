@@ -67,6 +67,7 @@
 | 4 | #5 `poolSub` | **已并入 `R-P2-04`**（`runPool` 每条消息读一次 `Dropped()`）；那次要重写循环，胶水成本才为零。不单独开工 | 丢包检测单点化；`pool_test.go` 不改断言 |
 | 5 | #6 拆长函数 | 只在该函数本来就要改时顺带 | 圈复杂度下降可复算；不减行 |
 | 6 | #2 `recvFlow`/`sendFlow`（**已落地，ADR-048**） | 新增 ADR supersede ADR-039，且 #3/#4 已落地 | credit 语义只有一份实现；两端变异各自仍有锚点；`flow_test.go`/`credit_test.go` 不改断言 |
+| — | 一元 `watchContext` → `wake` 通道（**已落地，ADR-058**） | ADR-045 的触发：每调用一个 goroutine 的成本可测 | 32 在途调用 96 → 64 goroutine；`BenchmarkUnary` 78 → 77 `allocs/op`、5735 B；流式两条 watcher 按 ADR-058 保留 |
 | — | #8 `callMetrics` | 随 `C8#6`（ADR-045）一起 | 不单独排期 |
 
 `#7` 不做，除非先有构造期并发终止的新用例；它的收益是负的（删的是正确代码）。

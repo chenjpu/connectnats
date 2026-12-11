@@ -18,7 +18,6 @@ import (
 	"context"
 	"log/slog"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -216,7 +215,7 @@ func TestUnaryStatusRetriesWithoutMetadataOnMaxPayload(t *testing.T) {
 func TestUnarySecondResponseIsCounted(t *testing.T) {
 	t.Parallel()
 	call := &unaryCall{}
-	call.cond = sync.NewCond(&call.mu)
+	call.wake = make(chan struct{})
 
 	first := &nats.Msg{Data: []byte("one")}
 	call.deliver(first)

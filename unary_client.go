@@ -66,8 +66,12 @@ type unaryCall struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu   sync.Mutex
-	cond *sync.Cond
+	mu sync.Mutex
+	// wake is closed once when a response arrives or the call becomes terminal,
+	// so a waiting Receive can select on it together with ctx.Done. A condition
+	// variable cannot be woken by a context ending without a goroutine per call.
+	wake     chan struct{}
+	wakeOnce sync.Once
 
 	sent        bool
 	cancelSent  bool
@@ -130,7 +134,7 @@ func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryC
 		requestCoding: t.opts.sendCompression,
 		startedAt:     time.Now(),
 	}
-	call.cond = sync.NewCond(&call.mu)
+	call.wake = make(chan struct{})
 	call.ctx, call.cancel = context.WithCancel(ctx)
 	var slotOnce sync.Once
 	call.releaseSlot = func() { slotOnce.Do(t.releaseSlot) }
@@ -168,7 +172,6 @@ func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryC
 		}
 	}()
 	t.opts.streamStartedFromConstructor(call.metricsInfo())
-	go call.watchContext()
 	constructed = true
 	return call, nil
 }
@@ -220,6 +223,12 @@ func (c *unaryCall) outcome() *connect.Error {
 // id returns the token the transport routes this call's responses by.
 func (c *unaryCall) id() string { return c.streamID }
 
+// signalLocked wakes a Receive that is waiting for a response or a terminal
+// state. mu must be held and the state it announces must already be visible.
+func (c *unaryCall) signalLocked() {
+	c.wakeOnce.Do(func() { close(c.wake) })
+}
+
 // deliver records the one response message of the call. It runs on the pool
 // subscription callback, so it only stores the message and wakes Receive.
 func (c *unaryCall) deliver(msg *nats.Msg) {
@@ -232,7 +241,7 @@ func (c *unaryCall) deliver(msg *nats.Msg) {
 			c.received = true
 		}
 	}
-	c.cond.Broadcast()
+	c.signalLocked()
 	c.mu.Unlock()
 }
 
@@ -244,7 +253,7 @@ func (c *unaryCall) abort(err error) {
 		c.terminal = true
 		c.terminalErr = err
 	}
-	c.cond.Broadcast()
+	c.signalLocked()
 	c.mu.Unlock()
 	// A frame stream tells the peer it is giving up when the transport aborts
 	// it; a single-message unary call has no frame channel, so it publishes the
@@ -337,8 +346,6 @@ func (c *unaryCall) Send(msg any) error {
 // Receive reads the single response message. It blocks until the response
 // arrives, the call's context ends, or the transport aborts the call, and it
 // returns io.EOF for a call that was released without a response.
-//
-//nolint:gocyclo // one branch per response shape; a split repeats the settle-and-report path.
 func (c *unaryCall) Receive(msg any) (retErr error) {
 	// Record the outcome for Metrics before cleanup runs: CallUnary calls Close
 	// immediately after Receive, and Close must not turn a server status into a
@@ -360,12 +367,21 @@ func (c *unaryCall) Receive(msg any) (retErr error) {
 		return io.EOF
 	}
 	for !c.received && !c.terminal {
-		if err := c.ctx.Err(); err != nil {
-			c.mu.Unlock()
-			c.onContextDone()
-			return contextError(err)
+		c.mu.Unlock()
+		select {
+		case <-c.wake:
+		case <-c.ctx.Done():
 		}
-		c.cond.Wait()
+		c.mu.Lock()
+		// A response that arrived together with the cancellation wins: the peer
+		// produced an answer, so report it instead of a local cancel.
+		if !c.received && !c.terminal {
+			if err := c.ctx.Err(); err != nil {
+				c.mu.Unlock()
+				c.onContextDone()
+				return contextError(err)
+			}
+		}
 	}
 	if !c.received {
 		err := c.terminalErr
@@ -378,13 +394,17 @@ func (c *unaryCall) Receive(msg any) (retErr error) {
 	raw := c.inbound
 	c.consumed = true
 	c.mu.Unlock()
+	return c.decodeResponse(raw, msg)
+}
 
-	// Everything below validates the one response. A failure ends the call
-	// locally without publishing a cancel: the peer already produced its single
-	// response, so there is nothing left to stop, and publishCancel skips a call
-	// that received a message anyway. The frame path cancels because a rejected
-	// frame can still have a live handler behind it.
-	//
+// decodeResponse validates and decodes the one response message. A failure ends
+// the call locally without publishing a cancel: the peer already produced its
+// single response, so there is nothing left to stop, and publishCancel skips a
+// call that received a message anyway. The frame path cancels because a
+// rejected frame can still have a live handler behind it.
+//
+//nolint:gocyclo // one branch per response shape; splitting it would repeat the header validation.
+func (c *unaryCall) decodeResponse(raw *nats.Msg, msg any) error {
 	// A NATS status message carries Status instead of Connect-Error-Code. It is
 	// how a publish with no subscribers reports itself.
 	if status := raw.Header.Get(natsStatusHeader); status != "" {
@@ -480,7 +500,7 @@ func (c *unaryCall) Close() error {
 		c.terminal = true
 		c.terminalErr = contextError(context.Canceled)
 	}
-	c.cond.Broadcast()
+	c.signalLocked()
 	c.mu.Unlock()
 	if !alreadyTerminal {
 		c.publishCancel()
@@ -489,15 +509,10 @@ func (c *unaryCall) Close() error {
 	return nil
 }
 
-// watchContext ends the call when its context ends, publishing cancellation
-// once and releasing the response-inbox route.
-func (c *unaryCall) watchContext() {
-	<-c.ctx.Done()
-	c.onContextDone()
-}
-
-// onContextDone is the terminal path shared by watchContext and a Receive that
-// observes the context ending while it waits.
+// onContextDone is the terminal path taken when the context ends while Receive
+// is waiting: it publishes the best-effort cancel, marks the call terminal, and
+// releases its route and slot. Receive reaches it directly, so no per-call
+// goroutine is needed to notice the context ending.
 func (c *unaryCall) onContextDone() {
 	c.publishCancel()
 	c.mu.Lock()
@@ -505,7 +520,7 @@ func (c *unaryCall) onContextDone() {
 		c.terminal = true
 		c.terminalErr = contextError(c.ctx.Err())
 	}
-	c.cond.Broadcast()
+	c.signalLocked()
 	c.mu.Unlock()
 	c.cleanup()
 }
