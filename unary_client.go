@@ -288,8 +288,13 @@ func (c *unaryCall) Send(msg any) error {
 	}
 	c.mu.Unlock()
 
-	payload, stats, err := encodeMessage(
+	buffer := acquireEncodeBuffer()
+	// The buffer holds the payload until PublishMsg has copied it, so it is
+	// released on every return path by the deferred call.
+	defer releaseEncodeBuffer(buffer)
+	payload, stats, err := encodeMessageInto(
 		c.ctx,
+		buffer,
 		c.codec,
 		c.compressor,
 		c.opts.compressMinBytes,

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"sync"
 
 	"connectrpc.com/connect/v2"
 )
@@ -89,6 +90,41 @@ func decompressMessage(
 	return streamMessage{data: data, size: len(data), compressedSize: size, decoded: true}, nil
 }
 
+// encodeBufferPool recycles the marshal buffers of single-message unary calls.
+// A frame stream keeps its buffer because an outbound frame's payload can wait
+// in the outbox until the peer grants credit; a unary call publishes once, and
+// nats.go copies the payload into its write buffer before PublishMsg returns,
+// so the buffer is reusable as soon as that call returns.
+var encodeBufferPool = sync.Pool{
+	New: func() any { return new(bytes.Buffer) },
+}
+
+// encodeBufferPoolMax caps the capacity kept in the pool. A larger buffer goes
+// to the garbage collector instead of pinning a big allocation on every P for
+// the life of the process.
+const encodeBufferPoolMax = 64 << 10
+
+// acquireEncodeBuffer takes a marshal buffer from the pool.
+func acquireEncodeBuffer() *bytes.Buffer {
+	buffer, ok := encodeBufferPool.Get().(*bytes.Buffer)
+	if !ok {
+		// The pool's New returns *bytes.Buffer, so this branch is unreachable;
+		// a fresh buffer keeps a nil from ever reaching the encoder.
+		return new(bytes.Buffer)
+	}
+	return buffer
+}
+
+// releaseEncodeBuffer returns buffer to the pool. The caller must have finished
+// publishing any payload that aliases it.
+func releaseEncodeBuffer(buffer *bytes.Buffer) {
+	if buffer.Cap() > encodeBufferPoolMax {
+		return
+	}
+	buffer.Reset()
+	encodeBufferPool.Put(buffer)
+}
+
 // encodeMessage encodes and optionally compresses one outbound message. The size
 // limit applies to the bytes that actually go on the wire, matching connect's
 // sendMaxBytes: an uncompressed payload is compared directly, a compressed one
@@ -100,8 +136,22 @@ func encodeMessage(
 	compressMinBytes, sendMaxBytes int,
 	msg any,
 ) ([]byte, connect.MessageStats, error) {
-	var buffer bytes.Buffer
-	if err := codec.MarshalWrite(ctx, &buffer, msg); err != nil {
+	return encodeMessageInto(ctx, new(bytes.Buffer), codec, compressor, compressMinBytes, sendMaxBytes, msg)
+}
+
+// encodeMessageInto is encodeMessage with the marshal buffer supplied by the
+// caller. When the returned payload aliases buffer, the caller must keep buffer
+// alive until the payload has been published; when it is a compressed copy,
+// buffer is free as soon as this returns.
+func encodeMessageInto(
+	ctx context.Context,
+	buffer *bytes.Buffer,
+	codec connect.Codec,
+	compressor connect.Compressor,
+	compressMinBytes, sendMaxBytes int,
+	msg any,
+) ([]byte, connect.MessageStats, error) {
+	if err := codec.MarshalWrite(ctx, buffer, msg); err != nil {
 		return nil, connect.MessageStats{}, errorf(connect.CodeInternal, "marshal message: %v", err).WithCause(err)
 	}
 	size := buffer.Len()

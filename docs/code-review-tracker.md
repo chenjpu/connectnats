@@ -750,6 +750,7 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 唯一双向都赢的改法 | 每流复用一张 header map + 值切片（约 -6 allocs/op、-96 B/op），但依赖 nats.go v1.56.0 `PublishMsg` 在返回前序列化 header 这一未导出行为；ADR-060 已以同一理由拒绝池化 encode 缓冲区 |
 | 结论 | 保持现状，`R-P2-06` 关闭；预算 44 / 2650 不动（ADR-062） |
 | 范围外 | `FormatInt` 要省只能引入 `unsafe.String`；`bytes.NewReader`/`encodeMessage` 已在 ADR-060 裁决；benchmark 前十仍是 nats.go 的读/解码路径 |
+| 后续 | `encodeMessage` 的缓冲池化已对一元调用重开（ADR-069，§13.16）；帧流仍按本条结论每消息新建 |
 
 ### 13.11 每调用的小字符串改为查表或单遍扫描（2026-12-11）
 
@@ -815,3 +816,16 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 反向验证 | `ns/op` 仍在 116–138k 同分布；`registry_ceiling`/`registry_injection`/`termination_matrix`/`unary_collision`/`shutdown_residue` 的计数断言换成锁内读取，语义未改 |
 | 判据 | 四道门禁全绿 + 全量 `-race` + `TestBenchmarkBudgets`；锁序固定 `mu → routesMu`，无反向嵌套 |
 | 边界 | `subjects` 与 `poolRoutes` 继续用 `sync.Map`；不改协议、API、选项默认值 |
+
+### 13.16 一元调用复用编码缓冲（2026-12-11）
+
+来源：ADR-068 之后的 alloc profile。构造、header、路由表都清掉后，`encodeMessage` 的 `bytes.Buffer` 成为库侧最后一项每调用固定分配。
+
+| 项 | 内容 |
+|---|---|
+| 触发 | 客户端与服务端各一次 `bytes.Buffer` 逃逸 + 一次 `grow`，合计 4.0/op |
+| 改动 | 拆出 `encodeMessageInto(buffer, …)`；一元两处从 `sync.Pool` 取缓冲、`PublishMsg` 返回后归还；池上限 64 KiB；帧流仍每消息新建（ADR-069） |
+| 数据 | `BenchmarkUnary` 56 → 52 `allocs/op`、5166 → 4941–4950 B，预算 52 / 5000；`BidiPingPong` 仍 42 / 2548–2550；`BidiOpen` 143（ADR-068 带来，与本条无关） |
+| 反向验证 | 全量 `-race` 通过；池化缓冲在 `PublishMsg` 返回前不跨 goroutine 可见 |
+| 判据 | 四道门禁全绿 + `TestBenchmarkBudgets`；协议、API、选项默认值不变 |
+| 边界 | payload 只在 `PublishMsg` 返回前有效，这是一元的硬前提；若一元发送改走异步队列必须撤销本条。ADR-060 对帧流的结论仍有效 |

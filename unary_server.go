@@ -433,8 +433,13 @@ func (c *serverUnaryCall) Send(msg any) error {
 	c.sending = true
 	c.mu.Unlock()
 
-	payload, stats, err := encodeMessage(
+	buffer := acquireEncodeBuffer()
+	// The payload stays valid across the max-payload retry below; the buffer
+	// is released when Send returns, after every publish has copied it.
+	defer releaseEncodeBuffer(buffer)
+	payload, stats, err := encodeMessageInto(
 		c.ctx,
+		buffer,
 		c.codec,
 		c.compressor,
 		c.opts.compressMinBytes,

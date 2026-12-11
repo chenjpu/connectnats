@@ -2218,3 +2218,42 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **已否决**：把 `routes` 分片（键空间是并发调用数，分片只会多一层间接与更多锁）；让 `dispatch` 读 `streams`（争用 `mu`，见事实 2）；把 string 键预装箱存进调用对象（读路径仍要 entry 节点，且给每个调用多加一个字）；对 `cancelRoutes` 单独加一把锁（`unaryLive` 与它必须同时变动，共用 `mu` 更简单）。
 
 **后果与复查条件**：demux 每条响应多一次 `RLock`/`RUnlock`（两个原子操作），换掉每调用两次堆分配；如果真实部署里并发 attach 很高、`routesMu` 出现可测争用，再评估分片或回到 `sync.Map`。不改协议、API、选项默认值。
+
+---
+
+## ADR-069 一元调用复用编码缓冲：`PublishMsg` 返回即归还（supersede ADR-060 决策 1 与「已否决」第一条）
+
+**背景**：ADR-068 之后 `BenchmarkUnary` 为 56 `allocs/op`。`alloc_objects` 里剩下的库侧固定开销是 `encodeMessage` 的 `bytes.Buffer`：客户端与服务端各一次，每次一个逃逸的 `Buffer` 结构体加一次 `grow`，合计 **4.0/op**。ADR-060 决策 1 明确否决过「池化 `encodeMessage` 的 `bytes.Buffer`」，理由是「缓冲区最终以 `[]byte` 交给 `PublishMsg`，池化等于把刚交出去的内存放回共享池」。这条把该前提按当前 nats.go 与当前发送路径重新核对。
+
+**事实**（2026-12-11，WSL2 linux/amd64，Go 1.27.4；nats.go v1.56.0）：
+
+1. `nats.go:4885 publish` 在返回前执行 `nc.bw.appendBufs(mh, hdr, data, _CRLF_BYTES_)`，把 header 与 payload 拷进写缓冲；`PublishMsg` 返回后调用方不再持有 `data`。ADR-067 已按同一行为共享 header 值切片，本轮把结论用到 payload 上。
+2. 一元调用只发布一次：客户端 `Send` 一次、服务端 `Send` 一次（服务端在 `ErrMaxPayload` 时重发一次 header，payload 不变）。发布返回即可回收，回收点唯一且可判定。
+3. 帧流不能照搬：`client_stream.go` 的 `outboundFrame.payload` 要等到窗口 credit 才发布，回收点跨 goroutine、不可判定。ADR-060 对这条路径的结论仍然成立。
+4. `sync.Pool` 在每次 GC 清空私有/共享槽，池不会无限增长；再加 64 KiB 容量上限，避免单条大消息把大块内存钉在 P 上直到进程结束。
+
+**决策**：
+
+1. **拆出 `encodeMessageInto(buffer, …)`**：`encodeMessage` 保留原签名，内部新建 `bytes.Buffer` 后调用它；帧流的两个调用点不改。
+2. **一元两处走池**：`unaryCall.Send` 与 `serverUnaryCall.Send` 从 `encodeBufferPool` 取 `*bytes.Buffer`，用 `defer releaseEncodeBuffer(buffer)` 在 `PublishMsg`（含重试）全部返回后归还。压缩路径的 marshal 缓冲在压缩完成后已不被 payload 引用，但仍在函数返回时归还，保证只有一条回收路径。
+3. **上限与形状**：`releaseEncodeBuffer` 对 `Cap() > 64 KiB` 的缓冲直接丢弃，不 `Reset` 不入池；入池前 `Reset`，保留容量。
+4. **只改一元**：`clientStream.encode` 与 `serverStream.marshalMessage` 继续每消息新建。
+
+**证据**：
+
+- `BenchmarkUnary`：**56 → 52** `allocs/op`，5166 → **4941–4950 B/op**（`20000x`，三次）；预算收窄到 **52 / 5000 B**。
+- `BenchmarkBidiPingPong`：不变，42 / 2548–2550 B（流式仍每消息新建，符合 ADR-060 对帧流的结论）。
+- `BenchmarkBidiOpen`（观察项）：143，与本轮无关——它不经过一元发送，143 是 ADR-068 路由表改动带来的（在 `1c97240` 上复测即为 143）。
+- 全量 `go test -race -count=1 ./...` 通过：池化缓冲在 `PublishMsg` 返回前不可见给其他 goroutine，race 检测器未报告复用。
+
+**被 supersede 的旧记录**（ADR-060 原文不改，仅在此标注作废范围）：
+
+- 决策 1「不池化 `encodeMessage` 的 `bytes.Buffer`」——对一元调用作废，对帧流仍有效。
+- 决策 3 末尾「重开时的形状是每流 scratch（不跨流复用、不交给 nats.go），而不是全局 `sync.Pool`」——对一元调用作废：事实 1 推翻了「交给 nats.go 就不能复用」的前提。
+- 「已否决」第一条「为 `encodeMessage` 引入 `sync.Pool`（交出去的切片与池的生命周期冲突）」——对一元调用作废；对帧流仍成立。
+- ADR-067 末尾「编码缓冲仍是每次新建」——对一元调用作废，对帧流仍成立。
+- ADR-064「边界」里「`encodeMessage` 的缓冲已在 ADR-060 裁决」——指向的裁决已按本条对一元调用改写。
+
+**已否决**：给帧流也池化（回收点不可判定，ADR-060 的生命周期风险在这一路径上仍然真实）；把压缩缓冲也入池（压缩是显式 opt-in，当前 profile 里不在前列，收益不抵一份所有权约定）；在 `encodeMessageInto` 内部归还（压缩与非压缩的回收时机不同，函数内归还等于让调用方拿到已失效的 payload）；无上限池（大消息会把大块内存钉在 P 上）。
+
+**后果与复查条件**：一元调用的 payload 只保证在 `PublishMsg` 返回前有效——这是本条的硬前提。若将来一元发送改走异步队列、或换成不保证同步拷贝的客户端，必须先撤销本条。池化只省分配，不改协议、API、选项默认值；`ns/op` 只记录不断言。
