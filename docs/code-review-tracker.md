@@ -632,3 +632,14 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | 命中 | `gocyclo` 7 个：`options.validate` 28、`keepaliveLoop.step` 25、`unaryCall.Receive` 24、`dispatchUnary` 22、`Mount` 20、`handleReady` 18、`Service.dispatch` 16；`funlen` 2 个：`Mount` 71 语句、`dispatchUnary` 112 行 |
 | 处置 | 每个函数在声明上带 `//nolint:<linter> // 理由`，理由写「为什么拆开更差」；不新增无理由的 `//nolint`。拆分仍按 `optimization-plan.md` §3.2 #6，只在改到该函数时顺带做 |
 | 判据 | 新增函数超限直接失败；删一条 `//nolint` 必须是真拆小了，不是调阈值 |
+
+### 13.2 分配预算（`TestBenchmarkBudgets`）
+
+| 项 | 内容 |
+|---|---|
+| 现状 | `trustlab` 的 `bench` 门禁是 `observe: true`，只要求退出码 0 且输出含 `ns/op`；nightly 的 Cluster 基准只跑不比。**在此之前没有任何一项会因为性能变差而失败** |
+| 改动 | 新增 `bench_budget_test.go`：用 `testing.Benchmark` 跑三条热路径，断言 `allocs/op` 与 `B/op` 不超过记录值；`ns/op` 只写日志 |
+| 记录值 | `BenchmarkParseFrame` 1 / 48 B；`BenchmarkUnary` 78 / ≤5900 B；`BenchmarkBidiPingPong` 46 / ≤2790 B（本机 linux/amd64，两个平台同值） |
+| 为什么只判分配 | 分配数跨机器确定，+1 就是失败；时间的噪声大于要抓的漂移，松到不 flake 的上限抓不到值得修的回归 |
+| 跳过 | `-race` 下跳过（竞态运行时把自己的分配算进同一计数器），因此 CI 的 `test` job 在 `-race` 全量之前单独跑一次 |
+| 剩余 | `trustlab` 的 `bench` 仍是观测项，尚未并成 fail-fast 门禁；时间维度的回归仍靠人工看 nightly 数字 |

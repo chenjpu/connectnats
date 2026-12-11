@@ -32,6 +32,10 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      # Allocation counts are deterministic across machines, so they gate;
+      # ns/op is only logged. Runs before the -race suite because the race
+      # runtime allocates into the same counters.
+      - run: go test -run '^TestBenchmarkBudgets$' -count=1 -v .
       - run: go test -race -count=1 -timeout=20m ./...
 
       # The test binary's TestMain already fails on leaked in-process servers,
