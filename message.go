@@ -118,11 +118,18 @@ func acquireEncodeBuffer() *bytes.Buffer {
 // releaseEncodeBuffer returns buffer to the pool. The caller must have finished
 // publishing any payload that aliases it.
 func releaseEncodeBuffer(buffer *bytes.Buffer) {
-	if buffer.Cap() > encodeBufferPoolMax {
+	if !encodeBufferKeepable(buffer) {
 		return
 	}
 	buffer.Reset()
 	encodeBufferPool.Put(buffer)
+}
+
+// encodeBufferKeepable reports whether a released buffer is small enough to
+// pool. A larger one is left to the garbage collector so one big message
+// cannot pin its backing array on every P for the life of the process.
+func encodeBufferKeepable(buffer *bytes.Buffer) bool {
+	return buffer.Cap() <= encodeBufferPoolMax
 }
 
 // encodeMessage encodes and optionally compresses one outbound message. The size

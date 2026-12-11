@@ -1,6 +1,9 @@
 package connectnats
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 // benchBudget is the allocation ceiling for one hot path. Values are what this
 // harness reports on the current tree (linux/amd64): a change that adds an
@@ -29,6 +32,12 @@ type benchBudget struct {
 func TestBenchmarkBudgets(t *testing.T) {
 	if raceEnabled {
 		t.Skip("allocation counts include the race runtime; run without -race")
+	}
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+		// The recorded values are this harness on linux/amd64. Other
+		// platforms allocate differently, so the ceiling would fail on a
+		// correct tree; CI still gates the recorded platform.
+		t.Skipf("budgets were recorded on linux/amd64; this is %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
 	budgets := []benchBudget{
 		// Parsing one frame is the only pure-CPU hot path in the tree.
