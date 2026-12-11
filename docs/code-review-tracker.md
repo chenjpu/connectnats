@@ -627,7 +627,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 
 | 项 | 内容 |
 |---|---|
-| 现状 | `.golangci.yml` 启用了 `gocyclo` 却没配 `min-complexity`，实际用默认 30；`funlen` 只出现在 `exclusions` 里，从未进 `enable`。两条对生产代码都是空转：按外部的近似口径数到 9 个函数 ≥15，`golangci-lint` 仍是 0 issue |
+| 现状 | `.golangci.yml` 启用了 `gocyclo` 却没配 `min-complexity`，实际用默认 30；`funlen` 只出现在 `exclusions` 里，从未进 `enable`。两条对生产代码都是空转：外部按近似口径数到 9 个函数 ≥15，实测 7 个（见下行），而 `golangci-lint` 一直是 0 issue |
 | 改动 | `gocyclo.min-complexity: 15`；启用 `funlen`（100 行 / 60 语句），测试文件沿用既有排除规则 |
 | 命中 | `gocyclo` 7 个：`options.validate` 28、`keepaliveLoop.step` 25、`unaryCall.Receive` 24、`dispatchUnary` 22、`Mount` 20、`handleReady` 18、`Service.dispatch` 16；`funlen` 2 个：`Mount` 71 语句、`dispatchUnary` 112 行 |
 | 处置 | 每个函数在声明上带 `//nolint:<linter> // 理由`，理由写「为什么拆开更差」；不新增无理由的 `//nolint`。拆分仍按 `optimization-plan.md` §3.2 #6，只在改到该函数时顺带做 |
