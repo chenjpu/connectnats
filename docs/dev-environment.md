@@ -125,6 +125,16 @@ wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/e/Opensource/rpc-labs/connectnats-go/tool
 
 验证（2026-12-02）：修复后在 WSL2 Ubuntu 上连续跑 3 次 `go test -race -count=1 -timeout 20m ./...`，全部通过（主包 2.954s / 2.674s / 2.628s），无 data race 报告。
 
+### 5.2 WAN 与客户端断链
+
+`wan_test.go` 的两条用例默认 `t.Skip`，因为它们经环回代理注入至少 40ms 的 RTT 并主动切断客户端链路，比默认套件慢、也更依赖时序。夜间由 `nightly` 的 `wan` job 以 `-race` 运行；改到传输层终止路径或代理本身时，本地手动跑：
+
+```powershell
+wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/e/Opensource/rpc-labs/connectnats-go && export CONNECTNATS_WAN=1 CGO_ENABLED=1 GOMODCACHE=/mnt/d/go-tpl/pkg/mod && go test -race -count=1 -run "^(TestWANLatencyKeepsCallsCorrect|TestPartitionEndsInflightCallAndRecovers)$" .'
+```
+
+走 leaf 链路的 `TestLeafNodeCrossesInterestAndStreams` 不受门控，随 `./...` 一起跑；代理自身的延迟、Cut/Restore 与 Close 由 `internal/natstest/proxy_test.go` 在默认套件里直接覆盖，不需要开这个门。
+
 
 ## 6. 本机 NATS 与手工探针
 

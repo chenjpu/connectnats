@@ -23,10 +23,11 @@ import (
 	"time"
 )
 
-// WANDelay is the one-way delay the WAN tests inject: 20 ms each way is a 40 ms
-// round trip, roughly an inter-region link. It is slow enough that a credit
-// round trip dominates a small stream, and short enough to keep the suite
-// quick.
+// WANDelay is the one-way delay the WAN tests inject: 20 ms each way is at
+// least a 40 ms round trip, roughly an inter-region link. The delay is applied
+// per forwarded chunk, so a request split across several writes pays it more
+// than once. It is slow enough that a credit round trip dominates a small
+// stream, and short enough to keep the suite quick.
 const WANDelay = 20 * time.Millisecond
 
 // Proxy is a loopback TCP proxy in front of a NATS server. It exists for tests
@@ -108,7 +109,8 @@ func (p *Proxy) Restore() {
 
 // Close stops the proxy and closes every connection. It waits for the accept
 // loop and the per-connection goroutines, so a test that returns right after
-// cleanup has no proxy goroutine left behind.
+// cleanup has no proxy goroutine left behind. It is idempotent: a test that
+// calls it explicitly still gets a safe second call from its cleanup.
 func (p *Proxy) Close() {
 	_ = p.listener.Close()
 	p.mu.Lock()
@@ -200,8 +202,15 @@ func (p *Proxy) pipe(dst, src net.Conn) {
 			if delay > 0 {
 				time.Sleep(delay)
 			}
-			if _, writeErr := dst.Write(buffer[:n]); writeErr != nil {
-				return
+			// io.Writer may accept less than len(chunk) with no error; loop so
+			// a short write does not silently drop the rest of the chunk.
+			chunk := buffer[:n]
+			for len(chunk) > 0 {
+				written, writeErr := dst.Write(chunk)
+				if writeErr != nil {
+					return
+				}
+				chunk = chunk[written:]
 			}
 		}
 		if err != nil {

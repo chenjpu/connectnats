@@ -165,7 +165,10 @@ func TestWANLatencyKeepsCallsCorrect(t *testing.T) {
 // handler is running, then restores it. The contract under test is bounded
 // failure, not a specific code: the call must end (no goroutine stuck on a
 // socket that will never answer), the route must be released, and a new call
-// must work once the link is back without restarting the transport.
+// must work once the link is back without restarting the transport. The bound
+// comes from the caller's deadline: a silently cut TCP connection is not
+// detected faster than the NATS keepalive, so this test does not claim
+// transport-level detection.
 func TestPartitionEndsInflightCallAndRecovers(t *testing.T) {
 	requireWAN(t)
 	blockProcedure := "/bench.wan.v1.Block/Hold"

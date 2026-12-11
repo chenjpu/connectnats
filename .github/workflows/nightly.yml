@@ -7,9 +7,9 @@ name: nightly
 # secret. The soak job runs an in-process NATS server and needs no deployment.
 #
 # The wan job adds the failure shapes the cluster cannot: a loopback TCP proxy
-# injects a 40 ms round trip and a hard cut at the client edge, and the leaf test
-# (which also runs in ci) starts a hub and a leaf node in process. That is
-# emulation, not a real cross-machine WAN, and the cut is at the client, not a
+# injects at least a 40 ms round trip and a hard cut at the client edge, and the
+# leaf test (which also runs in ci) starts a hub and a leaf node in process. That
+# is emulation, not a real cross-machine WAN, and the cut is at the client, not a
 # split between NATS servers; both limits are recorded in ADR-071.
 
 on:
