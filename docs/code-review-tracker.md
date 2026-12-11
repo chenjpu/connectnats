@@ -650,7 +650,7 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | 项 | 内容 |
 |---|---|
 | 现状 | `R-P1-04`（外部 C6）在 1.0 里登记为「1.0 后」，裁决见 ADR-055。此前只有静态判断：帧式两侧的 `Send` 都在 `mu` 内调用 `publishLocked` → `conn.PublishMsg`。nats.go 平时只把消息追加进 32 KiB 写缓冲，锁通常只持有几微秒；缓冲满或 socket 写不动时，写系统调用发生在调用方 goroutine，也就是这条持锁的 goroutine。一元路径不同：`serverUnaryCall.Send` 在发布前解锁（ADR-041 的 `sending` 守卫要求），所以本条只针对帧式流 |
-| 探针 | `lock_scope_test.go` 两条：`TestPublishHoldsStreamLockAcrossSocketWrite` 用 `net.Pipe` 假 broker 完成握手后不再读，32 KiB 响应配 `nats.FlusherTimeout(400ms)`，发布线程持锁、另一线程测 `s.mu` 的等待；`TestStalledPublishStopsTheReader` 在同一窗口里把一帧 ping 交给 `handleInbound`，验证 reader 连第一道 `late()` 都过不去 |
+| 探针 | `lock_scope_test.go` 两条：`TestPublishHoldsStreamLockAcrossSocketWrite` 用 `net.Pipe` 假 broker 完成握手后不再读，32 KiB 响应配 `nats.FlusherTimeout(400ms)`，发布线程持锁、另一线程测 `s.mu` 的等待；`TestStalledPublishStopsTheReader` 在同一窗口里把一帧 ping 交给 `handleInbound`，验证 reader 连第一道 `late()` 都过不去。机制 A/B 另见 ADR-056（`go test -tags c6proto -run TestWriterPrototypeUnblocksReader -v .`，默认不编译） |
 | 数据 | 发布在锁内阻塞 400 ms（即写超时本身），并发 `Lock` 等了约 350 ms；同一窗口里一帧 ping 在 reader 里也等了约 350 ms。默认 `FlusherTimeout` 是 1 分钟，最坏窗口同量级 |
 | 结论 | 不改变 1.0.2 的行为，也不进 1.0.3：只在「对端不读且写缓冲已满」时出现，且有写超时兜底。但「一个慢消费端拖住同一条流的 `Receive`、`Close`、指标快照，并让 reader 停住」现在有数字，不再只是推断 |
 | 触发 | 按 ADR-055（supersede ADR-045 的 C6 行）：真实部署里出现「同进程一个慢消费者让同条流其它操作停顿」的 pprof/trace 证据，**且**原型证明修复能改善它。单机合成停顿不算满足 |
