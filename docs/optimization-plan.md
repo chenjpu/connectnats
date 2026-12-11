@@ -86,6 +86,7 @@
 | `StreamMetrics.PublishFailures` | 有人需要按调用聚合「终态没送达」，或 WARN 日志无法接入告警 | 只在 `StreamEnded` 非零，与 `DroppedMessages` 同口径；不新增回调；不改 wire | 候选 |
 | `WithShutdownGrace`（排空） | 有使用方在滚动升级中观察到「已摘流量仍有 Canceled」 | 先写 ADR supersede ADR-042：定义流与一元各自的排空边界（at-most-once、无 resume），再谈选项 | 候选，ADR-042 不反转 |
 | `Transport.Close` 超时 | 无 | `Transport.Shutdown(ctx)` 已是带预算的版本，`Close` 保持无限等待并写进文档 | 已有，不新增 |
+| `C6` 锁外发布（每流写协程或 in-flight 守卫） | 真实部署里「同进程一个慢消费者让同条流其它操作停顿」的 pprof/trace 证据，且原型证明修复能改善（ADR-055 supersede ADR-045 的 `C6` 行）；单机合成停顿不算满足 | 一条慢连接不再让 `Receive`/`Close`/指标等待 reader；`seq` 顺序与「`end` 最后」不变；`TestPublishHoldsStreamLockAcrossSocketWrite` 与 `TestStalledPublishStopsTheReader` 反转 | 候选 |
 
 明确不做：把 `duplicateResponses` 与 `lateFrames` 暴露到 `Metrics`。前者是防御性计数，不是契约；后者属于池级、无法归属到单流，暴露后会被当成承诺。
 

@@ -1861,3 +1861,33 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **已否决**：为拒绝路径保留 message 而丢弃 code（code 是调用方唯一可编程的信号）；把降级做成循环（每次只少一个字段，收益有限）；把这条路径做成「只记 WARN、不算契约」（与 ADR-053 的口径冲突：拒绝本身就是终态）。
 
 **后果**：1.0.2 是兼容补丁，不改线协议、Go API 或默认值；1.0.0/1.0.1/1.0.2 可混用。服务端四条对端可见的终态发布路径（`end` 帧、一元状态、一元成功响应、一元拒绝）现在都带一次降级重试。
+
+---
+
+## ADR-055 锁外发布留到 1.1：先把窗口与代价变成可复现的数字（C6）
+
+**背景**：外部评审 C6（台账 `R-P1-04`）指出网络 I/O 在流状态锁内。ADR-039 第 3 条在 1.0 前否决拆 `sendMu`/`mu`；ADR-045 把 C6 登记为「1.0 后」，触发条件是「出现背压尾延迟的真实测量（跨机器或网关），且 `readLoop` 阻塞可复现」。当时只有静态判断，没有数字，因此也无法判断修复值不值。现在有两条用例，默认配置下可跑：
+
+| 用例 | 钉住的事实 | 本机实测 |
+|---|---|---|
+| `TestPublishHoldsStreamLockAcrossSocketWrite` | 32 KiB 响应写满 nats.go 的写缓冲后，写系统调用发生在持 `mu` 的 goroutine 里 | 持锁 400 ms（即 `FlusherTimeout`），并发 `Lock` 等约 350 ms |
+| `TestStalledPublishStopsTheReader` | 同一时刻交给 reader 的下一帧连 `late()` 都过不去，因为它的第一步就要 `mu` | 一帧 ping 在 reader 里等了约 350 ms，直到那次发布结束 |
+
+这两个数字都等于写超时，不是固定开销：正常路径上 `PublishMsg` 只把消息追加进 32 KiB 写缓冲、不碰 socket，锁只持有一次缓冲追加的时间。窗口只在「对端不读且缓冲已满」时打开；默认 `FlusherTimeout` 为 1 分钟，最坏窗口与之同量级。一元路径不同：`serverUnaryCall.Send` 在发布前解锁（ADR-041 的 `sending` 守卫要求），所以本条只针对帧式流。
+
+**决策**：
+
+1. **1.0.x 与 1.1 的第一个批次都不修**，C6 留在 `optimization-plan.md` §3.3 的候选表里。今天的数据来自单机合成阻塞（`net.Pipe` 另一端停止读取），不是真实部署的尾延迟测量，ADR-045 的触发没有成立；「reader 停住」在单机可以复现，但那是本用例自己构造的场景。
+2. **触发收窄**（supersede ADR-045 的 `C6` 行，不放宽）：出现真实部署里「同进程内一个慢消费者让同一条流的其它操作停顿」的 pprof/trace 证据，**并且**原型证明修复能改善它。后半条是新增的：把发布挪出去会改变 `seq` 顺序与「`end` 是最后一帧」，没有 A/B 就不该承担这个风险。
+3. **修法只有两条，都要求独立批次**：
+   - **每流写协程**：`Send` 入有界队列，写协程串行发布，`end` 排在队尾。它一次解决顺序与阻塞两件事，代价是每条流多一个 goroutine 与一个队列，`StreamTracker`、`WithMaxConcurrentCalls`、`WithSendStallTimeout` 的语义都要重新写清楚。
+   - **推广 ADR-041 的 in-flight 守卫**：发布前在锁内标记，终止帧排队等它完成。它不改 goroutine 数量，但 `seq` 提交、credit 记账、`headersFlushed` 三处后置逻辑要在两端各写一遍对偶版本，仍是两份实现。
+4. **不把调小 `FlusherTimeout` 当修复**：那只是缩短窗口，写不动时锁仍被持有，而调小会让正常慢链路误报。
+
+**证据**：`TestPublishHoldsStreamLockAcrossSocketWrite`、`TestStalledPublishStopsTheReader`，裸跑与 `-race` 各 3 次通过（竞态运行时只放大耗时，不改变「谁在等锁」）。前一版只有 `mu` 探针，本 ADR 补的 reader 用例才是 C6 说的问题本身。
+
+**做不到的部分**：没有跨机器、网关或真实 broker 的尾延迟数据；没有写协程原型，因此「修复能改善」在触发成立前无法证明；两条用例断言的是当前行为，修复后必须反转而不是删除；队列填满后的 `DataLoss` 连锁只由既有队列用例覆盖，本批没有再复现一次。
+
+**已否决**：在 1.0.x 里把 `PublishMsg` 直接挪到锁外（两条并发 `Send` 会把 `seq` 发布成乱序，`end` 也可能插在数据帧中间）；用无界异步队列换掉阻塞（把背压换成内存失控，`WithSendStallTimeout` 同时失去意义）；只测小载荷（小响应根本不碰 socket，测不出窗口）。
+
+**后果**：C6 在 1.1 候选表里带着两条用例、两条修法与收窄后的触发；`design.md` §7.6 与台账 §13.3 引用本条。1.0.x 行为不变。
