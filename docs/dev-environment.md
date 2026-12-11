@@ -49,6 +49,8 @@ go test -count=1 -timeout 10m ./...
 
 需要判断「某处加锁或分配是不是热点」时，用同一条基准同时取两份 profile：`go test -run '^$' -bench '^BenchmarkUnaryParallel$' -benchtime 3s -mutexprofile m.out -cpuprofile c.out .`，再 `go tool pprof -top -focus=<符号名> m.out`（或 `c.out`）。`Dropped()` 与 `metricsInfo` 两条挂账就是用这条命令关闭的，数字与边界见台账 §13.7。
 
+判断「分发串行点有没有饱和」用 `go test -run '^$' -bench '^BenchmarkBidiConcurrentStreams$' -benchtime 2s -count 1 .`（加 `-cpuprofile c.out` 取 profile）。它不改预算、不进常规门禁，数字与结论见 ADR-070。
+
 文档也有一条机械检查：`go test -run '^TestDocumentationConsistency$' -count=1 .`，CI 的 `test` job 同样在长步骤之前单独跑。它只查仓库自己能回答的事——ADR 编号唯一、连续、递增，全仓库的 `ADR-NNN` 引用都有对应标题，README 与 `docs/` 的相对链接目标存在，`CHANGELOG` 的版本唯一、严格递减且日期不倒挂。它**不**比对 gate/mutation/claim 数与 `trustlab` 规格：规格在另一个仓库，这个比对属于 `trustlab` 的运行，放进这里只会变成跨仓库的 flake。
 
 `go test` 还会在每个包的 `TestMain` 里跑资源泄漏检查，失败时直接让该包红：

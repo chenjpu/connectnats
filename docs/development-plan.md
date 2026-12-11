@@ -562,6 +562,8 @@ go test -run Example ./...        # 文档示例可编译
 - 分片会把每实例订阅数乘以 N，必须与 `max_subscriptions` 预算一起验收，保持“订阅足迹与并发无关”。
 - 任何方案不得破坏同流内顺序、取消路由与 `Dropped`→`DataLoss` 语义。
 
+2026-12-11 的记录：第一条约束已落地。`BenchmarkBidiConcurrentStreams`（`transport_bench_test.go`）从 1 条流到 32 条流，聚合吞吐 11.7k → 82.5k `msgs/s` 仍随并发增长（64 条约 105k），16 条流时两个单 goroutine demux 合计约 2.1% CPU 样本，syscall 与进程内 broker 占大头；因此按 `design.md` §8.6 与 ADR-070 暂不分片，复评触发条件不变。基准只回答「有没有饱和点」，不设时间预算。
+
 ### 19.8 代码评审问题跟踪（V2-P18，2026-12-06）
 
 来源：`code-review-external.md`、`code-review-self-implementation.md`、`code-review-self-crosscheck.md` 三份评审合并后的 P0/P1/P2。台账、锚点、测试与验收细则见 [code-review-tracker.md](code-review-tracker.md)；本节只登记批次与状态，避免两处口径分叉。

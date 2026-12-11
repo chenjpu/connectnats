@@ -778,7 +778,7 @@ handler 返回 → 发 `end` → 从实例池移除该调用的路由。客户�
 - 两个池的 channel 容量是 `max(readBuffer, minPoolQueue)`。demux 跟不上时 nats.go 按慢消费者丢弃，随后由 `Dropped()` 判 `DataLoss`，不会静默积压。
 - 一元响应和流式的 `Send` 都直接 publish，不经过池；它们共享的只有 nats.go 的连接写锁与同一条 TCP 连接。nats.go 的 `readLoop` 也是每连接一个，属于上游，不在本库的优化范围（除非改用多连接）。两者在流锁上的行为不同：一元路径在发布前解锁（ADR-041 的单响应守卫），帧式路径的 `Send` 则整段持 `mu`。nats.go 写缓冲是 32 KiB，通常 `PublishMsg` 只是往里追加；缓冲满或 socket 写不动时，写系统调用发生在调用方 goroutine，于是这条锁最多持到 `FlusherTimeout`（默认 1 分钟），同流的 `Receive`、`Close` 与指标快照都在等它，同一时刻到达的下一帧也停在 reader 的第一步（`late()` 要同一把锁）。`TestPublishHoldsStreamLockAcrossSocketWrite` 与 `TestStalledPublishStopsTheReader` 把窗口钉成数字（32 KiB 响应 + 400 ms 写超时：持锁 400 ms，并发 `Lock` 与 reader 各等约 350 ms），缩小它属于 1.1 候选，见 `code-review-tracker.md` §13.3 与 ADR-055/056。
 
-现状（本机 loopback、进程内 broker，只用于回归对比）：24 并发一元约 7–8µs/op；已开流 bidi 单次往返约 85µs，两端各经过一次 demux。稳态 CPU profile 的样本主要落在调度等待与 NATS 收发解析，`runPool` 未进入显著项。这个量级下三个串行点都不是瓶颈；**单 goroutine 的饱和点尚未测得**，因此只登记方向，不把它记成已发生的问题。
+现状（本机 loopback、进程内 broker，只用于回归对比）：24 并发一元约 7–8µs/op；已开流 bidi 单次往返约 85µs，两端各经过一次 demux。`BenchmarkBidiConcurrentStreams` 把饱和点测到了 32 条流：1/2/4/8/16/32 条分别约 11.7k / 19.5k / 28.0k / 39.5k / 57.2k / 82.5k `msgs/s`，曲线仍随并发上升；16 条流时 `Transport.runPool` 与 `Service.runPool` 合计约 2.1% CPU 样本，syscall 与进程内 broker 才是大头（ADR-070）。这个量级下三个串行点都不是瓶颈，**饱和点尚未在 64 条流（约 105k `msgs/s`）之前出现**，因此只登记方向，不把它记成已发生的问题。
 
 触发条件（满足任一再评估分片，裁决见 `decisions.md`「分发串行点登记」）：
 
@@ -793,7 +793,7 @@ handler 返回 → 发 `end` → 从实例池移除该调用的路由。客户�
 3. 服务订阅按 procedure 哈希拆成 N 条。只有 open/一元请求量证明它才是瓶颈时才做；它把“每服务 1 条”变成“每服务 N 条”。
 4. 退回每流订阅（Q5a/Q5b 之前）。订阅足迹随并发增长，已被否决，除非方向 2 不可行。
 
-做任何分片前必须先有能测到饱和的基准（多流并发 + CPU profile），并保持：同流内顺序、取消路由、`Dropped`→`DataLoss` 语义、订阅数预算；`-race` 全绿。
+做任何分片前必须先有能测到饱和的基准（多流并发 + CPU profile），并保持：同流内顺序、取消路由、`Dropped`→`DataLoss` 语义、订阅数预算；`-race` 全绿。该基准已补（`BenchmarkBidiConcurrentStreams`，ADR-070）：32 条流内吞吐仍随并发增长，两个 demux 合计约 2.1% CPU 样本，因此暂不分片。
 
 ---
 

@@ -2257,3 +2257,32 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **已否决**：给帧流也池化（回收点不可判定，ADR-060 的生命周期风险在这一路径上仍然真实）；把压缩缓冲也入池（压缩是显式 opt-in，当前 profile 里不在前列，收益不抵一份所有权约定）；在 `encodeMessageInto` 内部归还（压缩与非压缩的回收时机不同，函数内归还等于让调用方拿到已失效的 payload）；无上限池（大消息会把大块内存钉在 P 上）。
 
 **后果与复查条件**：一元调用的 payload 只保证在 `PublishMsg` 返回前有效——这是本条的硬前提。若将来一元发送改走异步队列、或换成不保证同步拷贝的客户端，必须先撤销本条。池化只省分配，不改协议、API、选项默认值；`ns/op` 只记录不断言。
+
+---
+
+## ADR-070 分发串行点的饱和基准：32 条流下吞吐仍随并发增长，暂不分片
+
+**背景**：`design.md` §8.6 把三处单 goroutine 分发点登记为已知限制：每服务订阅回调、每实例请求池 demux（`Service.runPool`）、每 Transport 响应池 demux（`Transport.runPool`）。同一节写明「做任何分片前必须先有能测到饱和的基准（多流并发 + CPU profile）」；`development-plan.md` §19.7 也只登记了方向。此前只有单流 bidi 往返（约 85µs）和「`runPool` 未进入显著项」的定性描述，没有多流曲线，因此无法回答「单 goroutine 是否已经是上限」。
+
+**事实**：2026-12-11，WSL2 linux/amd64，Go 1.27.4，24 个逻辑核，进程内 nats-server v2.15.3。新基准 `BenchmarkBidiConcurrentStreams`（`transport_bench_test.go`）先打开 N 条 bidi 流并各预热一次，再把 `b.N` 轮往返分摊到各流，报告聚合 `msgs/s`；打开握手与首帧在计时之外，所以测的是稳态分发。
+
+**证据**：
+
+- `-benchtime 2s -count 1`：1/2/4/8/16/32 条流分别为 **11 735 / 19 503 / 27 969 / 39 528 / 57 220 / 82 495 `msgs/s`**，每翻倍约 1.4–1.7 倍，32 条流仍未见平台；分配从 43 降到 40 `allocs/op`，2.6–3.0 KiB/op。
+- 追加一次 64 条流：约 **104 652 `msgs/s`**，仍高于 32 条，曲线没有在该点翻转。
+- 16 条流、3 s、`-cpuprofile`：`Transport.runPool` 1.11%、`Service.runPool` 1.01%，两个单 goroutine 合计约 **2.1%** 样本；`linux.Syscall6` 32.0%、进程内 nats-server 的 goroutine 23.6%。两个 demux 都没有进入前十。
+- 这些数字只回答「有没有可测的饱和点」，不进分配预算，也不做 CI 断言：`msgs/s` 跨机器、跨 broker 形态都会漂移。
+
+**决定**：
+
+1. 保留 `BenchmarkBidiConcurrentStreams` 作为 §8.6 的前置基准，默认不跑（基准本来就不进 `go test ./...` 的时间），复现命令写在基准注释与 `dev-environment.md` 的基准清单里。
+2. **暂不分片**：三处单 goroutine demux 保持现状；本轮不动 `runPool`、`dispatchPool`、服务订阅结构。
+3. 复评触发条件沿用 `design.md` §8.6，并把它当作硬前提：真实部署的 pprof/trace 里某个 demux 进入前列（>10% CPU）**且**吞吐随流数停止增长；或池出现 `Dropped() > 0` 而 handler 与 broker 都不忙；或 p99 随流数上升但单流 RTT 不变。满足任一条再按 §8.6 的候选 1→2 顺序评估分片，并保持同流内顺序、取消路由、`Dropped`→`DataLoss` 语义与订阅数预算。
+
+**已否决**：
+
+- 用本基准的绝对 `msgs/s` 做预算或 CI 断言（与 ADR-058 的「只对稳定项设上限」一致；时间类数字在共享 runner 上只会制造 flake）。
+- 现在就按哈希或 token 前缀分片（没有饱和证据；每实例订阅数 ×N 与 `max_subscriptions` 预算冲突，收益不抵一份新 ADR）。
+- 用单流 `ns/op` 推断 demux 饱和（单流 85–89µs 由往返延迟主导，测不到分发吞吐）。
+
+**后果与复查条件**：基准是进程内 broker，客户端、服务端与 nats-server 共享一个 Go 运行时，syscall 与调度占比与真实部署不同；它只能用于相对判断「有没有饱和点」，不能当容量数字。若真实部署证据推翻本条，按 §8.6 的候选顺序重开，并在新 ADR 里注明 supersede 本条的「暂不分片」。

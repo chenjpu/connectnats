@@ -22,6 +22,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -343,6 +345,106 @@ func BenchmarkBidiPingPong(b *testing.B) {
 	}
 	b.StopTimer()
 	_ = stream.Close()
+}
+
+// BenchmarkBidiConcurrentStreams measures one ping-pong on each of N streams
+// that are already open, so every message crosses the service-side demuxes:
+// the method subscription, the per-instance request pool, and the per-stream
+// delivery queue. The msgs/s metric is the aggregate rate; a plateau as streams
+// grow is the signal that a single demux goroutine, not the streams, sets the
+// ceiling.
+//
+// It does not cover the client response-pool demux, which only unary calls use
+// (a stream has its own inbox subscription); BenchmarkUnaryParallel covers that
+// side. Neither benchmark is gated: they exist to answer whether sharding a
+// demux has a measurable target, which is the precondition in
+// docs/development-plan.md §19.7.
+//
+// The CPU profile is the other half of that answer:
+//
+//	go test -run '^$' -bench '^BenchmarkBidiConcurrentStreams$' -benchtime=5s \
+//	    -cpuprofile cpu.out .
+//	go tool pprof -top -nodecount=20 cpu.out
+func BenchmarkBidiConcurrentStreams(b *testing.B) {
+	for _, count := range []int{1, 2, 4, 8, 16, 32} {
+		b.Run(fmt.Sprintf("streams=%d", count), func(b *testing.B) {
+			conn, _ := natstest.RunServer(b)
+			server := connect.NewServer()
+			server.Register(connect.Method{
+				Spec:    bidiSpec(),
+				Handler: bidiEchoHandler,
+			})
+			service, err := Mount(conn, server)
+			if err != nil {
+				b.Fatalf("Mount: %v", err)
+			}
+			b.Cleanup(func() {
+				if err := service.Shutdown(context.Background()); err != nil {
+					b.Errorf("Shutdown: %v", err)
+				}
+			})
+			transport, err := NewTransport(conn)
+			if err != nil {
+				b.Fatalf("NewTransport: %v", err)
+			}
+			client := connect.NewClient(transport)
+
+			// Open and warm every stream before the timer starts: the open
+			// handshake and the first message are per-stream setup, not the
+			// multiplexing cost this benchmark measures.
+			streams := make([]connect.ClientStream, count)
+			for i := range streams {
+				stream, err := client.CallClientStream(context.Background(), bidiSpec())
+				if err != nil {
+					b.Fatalf("CallClientStream %d: %v", i, err)
+				}
+				streams[i] = stream
+				var warm wrapperspb.Int32Value
+				if err := stream.Send(&wrapperspb.Int32Value{Value: 1}); err != nil {
+					b.Fatalf("warmup Send %d: %v", i, err)
+				}
+				if err := stream.Receive(&warm); err != nil {
+					b.Fatalf("warmup Receive %d: %v", i, err)
+				}
+			}
+
+			// b.N iterations are shared across the streams. That keeps the
+			// reported ns/op comparable between counts: each iteration is still
+			// one round trip, and the framework's growth of b.N does not
+			// multiply the per-stream work.
+			var remaining atomic.Int64
+			remaining.Store(int64(b.N))
+			var failed atomic.Bool
+			b.ReportAllocs()
+			b.ResetTimer()
+			var group sync.WaitGroup
+			for i := range streams {
+				group.Add(1)
+				go func(stream connect.ClientStream) {
+					defer group.Done()
+					var res wrapperspb.Int32Value
+					for remaining.Add(-1) >= 0 && !failed.Load() {
+						if err := stream.Send(&wrapperspb.Int32Value{Value: 1}); err != nil {
+							failed.Store(true)
+							b.Errorf("Send: %v", err)
+							return
+						}
+						if err := stream.Receive(&res); err != nil {
+							failed.Store(true)
+							b.Errorf("Receive: %v", err)
+							return
+						}
+					}
+				}(streams[i])
+			}
+			group.Wait()
+			b.StopTimer()
+			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "msgs/s")
+			for _, stream := range streams {
+				_ = stream.Close()
+			}
+		})
+	}
 }
 
 // BenchmarkBidiOpen measures a cold bidi call: the open handshake, one
