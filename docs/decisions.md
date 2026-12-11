@@ -2057,3 +2057,29 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **代价与边界**：数组在流存活期间保留到其高水位，而峰值本来就分配过同样大小；终止时 `clearLocked` 照旧置 nil。有限窗口下高水位受窗口约束，`WithWindow(0)` 下受对端发送量与字节预算约束（与改动前一致）。压实只在队列已满且存在空槽时发生，成本按释放这些槽的 pop 摊销。
 
 **已否决**：`copy` 式弹出（每次 pop 移动整个队列，O(n²)）；预分配固定容量后继续从前端切片（每个 pop 仍烧掉一个槽，只是把分配摊薄）；用 `sync.Pool` 复用数组（ADR-060 的生命周期结论同样适用）；真正的环形缓冲（要取模索引与溢出策略，收益不抵复杂度）。
+
+---
+
+## ADR-063 每帧 header 的值数组不做（`R-P2-06` 按 profile 关闭）
+
+**背景**：外部评审 P4 估计「发送一帧的 header 分配里，每个值各一个 `[]string{value}`；在 `frame` 里放一个 `[4]string`，让各值切同一块数组，一帧省约 3 次分配」。ADR-062 之后重新量一次发送侧，确认它到底省多少、代价在哪。
+
+**实测**（`BenchmarkBidiPingPong`，20,000 次往返；本机 linux/amd64，WSL2，进程内 nats-server）：
+
+- `setHeader` **80,034 个对象（4/op，每个发出帧 2 个）**，行就是 `headers[canonical] = []string{value}`，每处 16 B。
+- `newFrame` **40,014 个对象（2/op，每个发出帧 1 个）**，行是 `map[string][]string{headerFrame: {string(kind)}}`。
+- `strconv.FormatInt` 23,088 个对象（1.15/op）。
+- 接收侧每帧的 `parseFrame` 是 2/op，但它分配的是 `*frame` 本身（收到的 header map 由 nats.go 提供，`canonicalizeHeaders` 在已规范时原样返回）。
+- `frame` 为 **48 B**（size class 48）。
+
+**三种改法与代价**：
+
+1. **帧内嵌 `[4]string` + `used int`**（评审原提案）：`frame` 48 → **120 B**。发送侧每个帧的 3 个值切片（48 B）被数组替代，但帧本身多 72 B，净 **+24 B/帧**；接收侧同样多 72 B，且没有任何收益。按每次往返 2 发 2 收算，净 **+192 B/op、约 -6 allocs/op**——字节变差。
+2. **帧内放 `*[4]string`**：`frame` 48 → **64 B**（+16 B/帧，4 帧/往返 = +64 B/op）；数组 64 B/帧替换 3 个切片 48 B/帧（+32 B/op），合计 **+96 B/op、-4 allocs/op**。仍然是用字节换对象数。
+3. **每流复用一张 header map + 一个值切片**（唯一双向都赢的改法）：省 `setHeader` 4 次 + `newFrame` 2 次，约 **-6 allocs/op、-96 B/op**。nats.go v1.56.0 的 `PublishMsg` 在返回前把 header 序列化进池化的 buffer（`nats.go:4813-4832` 的注释写明「copies the headers into the writer's buffer before returning」），今天复用是安全的；但这让每条发送路径的正确性依赖一个未导出的实现细节，而且 ADR-060 已经以同一理由拒绝把 encode 缓冲区池化。这个交换不做。
+
+**决策**：保持每帧一张 header map、每个值一个 16 B 切片；`R-P2-06` 关闭，不再单独立项。`TestBenchmarkBudgets` 的 44 / 2650 不动（ADR-062 已收窄）。
+
+**边界**：`strconv.FormatInt` 的 1.15/op 要省只能借 `unsafe.String` 把栈上格式化的结果当 string 用，不为 1 次小分配引入 unsafe；`bytes.NewReader` 与 `encodeMessage` 的缓冲已在 ADR-060 裁决。benchmark 的对象数前十仍以 nats.go 的 `readMIMEHeader`/`processMsg`/`DecodeHeadersMsg` 为主，本仓库的每帧分配已经只剩必要的帧对象与协议值。
+
+**已否决**：把 `[4]string` 嵌进 `frame`（接收侧白付 72 B/帧）；用指针数组换分配数（字节仍变差）；每流复用 header map（依赖 nats.go 的序列化时机）；为 `FormatInt` 引入 `unsafe.String`。

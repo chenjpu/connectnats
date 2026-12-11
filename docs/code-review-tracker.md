@@ -69,7 +69,7 @@
 | R-P2-03 | 每次一元调用多一个 `watchContext` goroutine | 外部 P1 | 一元客户端改 `wake` 通道 + `select { <-wake; <-ctx.Done() }`，等待期间零 goroutine（32 在途调用 96 → 64）；机制不是 `context.AfterFunc`，理由见 ADR-058；流式两条仍保留 watcher | 已修（ADR-058） |
 | R-P2-04 | `runPool` 每条消息读 `Dropped()`（订阅锁争用） | 外部 P2 | 不修（profile 证伪，ADR-059）：`Dropped` 0.12 ms / 197 s delay（0.00006%）、CPU 0 样本；`#5 poolSub` 同批关闭 | 不修（§13.7） |
 | R-P2-05 | 单连接吞吐瓶颈更可能是 nats.go 读协程，而非 `runPool` | 外部 P3 | 文档补「一个 Transport = 一条连接 + 一个读协程」+ 慢消费者共享池队列的爆炸半径；饱和基准见 `transport_bench_test.go` | 已修 |
-| R-P2-06 | 每帧 header 分配可再省约 3 次 | 外部 P4 | 微优化，1.0 后 | 1.0 后 |
+| R-P2-06 | 每帧 header 分配可再省约 3 次 | 外部 P4 | 实测 `setHeader` 4/op + `newFrame` 2/op + `FormatInt` 1.15/op；任何帧内值数组都让接收侧的 `frame` 从 48 B 涨到 120 B（2 帧/往返），字节是负收益；每流复用 header map 又要依赖 nats.go 的序列化时机。按 ADR-059/060 口径关闭（ADR-063、§13.10） | 已结（§13.10） |
 | R-P2-07 | 默认内存上界偏大（1024×16×1 MiB ≈ 16 GiB） | 外部 P7 | `Mount` 在 `≥1 GiB` 时打 WARN；不改默认值（ADR-044） | 已修 |
 | R-P2-08 | 编码/解压缓冲未池化；压缩项已被证伪 | 外部 P8 | 不修（分配 profile 未证明，ADR-060）：无压缩路径 `encodeMessage` 占 3.71%（第 9），identity 解压 0 分配；池化会把交给 `PublishMsg` 的切片放进共享池 | 不修（§13.7） |
 | R-P2-09 | 没有调用方身份，`Connect-Req-*` 身份 header 不可信 | 外部 S3 | README「已知限制」与 `production-deployment.md` §7 单列；不改代码 | 已修 |
@@ -736,3 +736,16 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 反向验证 | 把 `queueLocked` 换回直接 append，新用例 `TestRecvFlowCompactsInsteadOfGrowing` 失败在 153 个槽；恢复后通过。128 次深度 1 的收发后数组不超过 4 个槽 |
 | 判据 | 四道门禁全绿 + `TestBenchmarkBudgets`；`received-dequeued == queuedLocked()` 等不变量断言未改，只改了取队列深度的表达式 |
 | 边界 | 数组保留到流的高水位（峰值本来就要分配），终止时 `clearLocked` 置 nil；不引入环形缓冲，不改窗口/预算语义 |
+
+### 13.10 每帧 header 值数组按 profile 关闭（2026-12-11）
+
+来源：外部评审 P4（`R-P2-06`）。§13.8/§13.9 是「能省就省」，这条是「量完发现省不下来」——与 §13.7 的 `Dropped()` 同类，先归因再裁决。
+
+| 项 | 内容 |
+|---|---|
+| 触发 | 评审估计一帧的 header 值切片可合成一个 `[4]string`，每帧省约 3 次分配 |
+| 归因 | `BenchmarkBidiPingPong` 20,000 次往返：`setHeader` 80,034 个对象（4/op）、`newFrame` 40,014（2/op）、`FormatInt` 23,088（1.15/op）；接收侧 `parseFrame` 2/op 分配的是 `*frame` 本身 |
+| 代价 | `frame` 48 B；嵌 `[4]string` 后 120 B，接收侧每帧白付 72 B，按 2 发 2 收算净 **+192 B/op、约 -6 allocs/op**；换成 `*[4]string` 仍 +96 B/op、-4 allocs/op |
+| 唯一双向都赢的改法 | 每流复用一张 header map + 值切片（约 -6 allocs/op、-96 B/op），但依赖 nats.go v1.56.0 `PublishMsg` 在返回前序列化 header 这一未导出行为；ADR-060 已以同一理由拒绝池化 encode 缓冲区 |
+| 结论 | 保持现状，`R-P2-06` 关闭；预算 44 / 2650 不动（ADR-062） |
+| 范围外 | `FormatInt` 要省只能引入 `unsafe.String`；`bytes.NewReader`/`encodeMessage` 已在 ADR-060 裁决；benchmark 前十仍是 nats.go 的读/解码路径 |
