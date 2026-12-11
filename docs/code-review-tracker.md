@@ -67,7 +67,7 @@
 | R-P2-01 | `Transport.Close` 可能无限等待；`poolRejection` 同类型旧错误会误判；丢包检测只在下一消息到达时；`NewTransport` flush 忽略调用方 ctx；双状态来源与注释矛盾 | 外部 C7 | 文档写明 `Close` 无超时、慢消费者爆炸半径与单连接口径；`poolRejection`/丢包检测/`NewTransportContext` 留 1.0 后（ADR-045） | 部分修 |
 | R-P2-02 | 流控逻辑两端复制、`clientStream` 状态机分散、长函数 | 外部 C8 | 已抽出 `awaitCredit`（`stall.go`）、`recvWindow.stampOutstandingCredit`（`flow.go`）、`frameQueue`（`frame_queue.go`）三处机械重复；方向记账进一步收进 `recvFlow`/`sendFlow`（ADR-048，P18-N）；`sendLocked`/`receiveOne`/`handleInbound` 的对偶状态机刻意保留（ADR-039）；终止入口已收敛为 `terminateLocked`（ADR-047 #4，P18-J），长函数与其余结构项留 1.0 后 | 部分修 |
 | R-P2-03 | 每次一元调用多一个 `watchContext` goroutine | 外部 P1 | 一元客户端改 `wake` 通道 + `select { <-wake; <-ctx.Done() }`，等待期间零 goroutine（32 在途调用 96 → 64）；机制不是 `context.AfterFunc`，理由见 ADR-058；流式两条仍保留 watcher | 已修（ADR-058） |
-| R-P2-04 | `runPool` 每条消息读 `Dropped()`（订阅锁争用） | 外部 P2 | 先 profile 证明，未证明前不改；真要改这个循环时，同批做 `optimization-plan.md` §3.2 的 #5（实测净减约 15 行，不单独开工） | 1.0 后 |
+| R-P2-04 | `runPool` 每条消息读 `Dropped()`（订阅锁争用） | 外部 P2 | 不修（profile 证伪，ADR-059）：`Dropped` 0.12 ms / 197 s delay（0.00006%）、CPU 0 样本；`#5 poolSub` 同批关闭 | 不修（§13.7） |
 | R-P2-05 | 单连接吞吐瓶颈更可能是 nats.go 读协程，而非 `runPool` | 外部 P3 | 文档补「一个 Transport = 一条连接 + 一个读协程」+ 慢消费者共享池队列的爆炸半径；饱和基准见 `transport_bench_test.go` | 已修 |
 | R-P2-06 | 每帧 header 分配可再省约 3 次 | 外部 P4 | 微优化，1.0 后 | 1.0 后 |
 | R-P2-07 | 默认内存上界偏大（1024×16×1 MiB ≈ 16 GiB） | 外部 P7 | `Mount` 在 `≥1 GiB` 时打 WARN；不改默认值（ADR-044） | 已修 |
@@ -85,7 +85,7 @@
 | R-P2-19 | 终结帧发布失败被静默吞掉，无日志 | 自查 | 记 WARN + 计数；不改返回语义；P18-E 覆盖 `finalize`/`abortWith`/`timeout`，F2 补齐空闲超时路径 | 已修 |
 | R-P2-20 | `WithReadBuffer` 文档称「仅 `WithWindow(0)` 生效」，实际无条件影响池队列容量 | 自查 | 修 `connectnats.go` 注释与 README：池队列下限 256，有限窗口时每流队列仍随窗口 | 已修 |
 | R-P2-21 | 陈旧注释：`M6 adds the timer`、`reader 退订` | 自查 | 改注释：keepalive 指向 `keepalive.go`，`design.md` §5.5 改为「停止收帧并清理路由」 | 已修 |
-| R-P2-22 | `Service.isClosed()` 每次 dispatch 取 `service.mu`；`metricsInfo()` 在判空之前求值 | 外部 C8#5/#6 | `closed` 改 `atomic.Bool`（本轮已做）；指标惰性构造涉及 8 处调用点、收益仅每次调用一次加锁，继续挂账 | 部分修 |
+| R-P2-22 | `Service.isClosed()` 每次 dispatch 取 `service.mu`；`metricsInfo()` 在判空之前求值 | 外部 C8#5/#6 | `closed` 改 `atomic.Bool`（1.0 已交付）；`metricsInfo` 惰性构造按 profile 关闭：CPU 累计 0.02 s / 19.57 s（0.1%），不进热点（ADR-059） | 已结（§13.7） |
 
 ### 2.4 不采纳 / 已证伪
 
@@ -693,3 +693,16 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 | 判据 | 四道门禁全绿 + `TestBenchmarkBudgets` + 新增 `TestUnaryInFlightGoroutines`；`TestUnarySecondResponseIsCounted` 的裸 `unaryCall` 只装 `wake` |
 | 范围外 | 流式两条 `watchContext` 保留：ctx 结束可能发生在两次 `Send`/`Receive` 之间，只有常驻 watcher 能推进终止；一元在 ctx 结束且调用方不 `Receive`/`Close` 时不再自愈，见 ADR-058「做不到的部分」 |
 | 不记录 | 不给 `ns/op` 断言：loopback 基准的注释已说明单次采样证明不了时间差，收益落在 goroutine 数与分配数上 |
+
+### 13.7 两条 1.0 后候选项的 profile 裁决（2026-12-11）
+
+ADR-045 里有两条的触发条件本身就是「profile 证明」。这一节把测量补上，两条都关闭（ADR-059），没有代码改动。
+
+| 项 | 内容 |
+|---|---|
+| 口径 | `BenchmarkUnaryParallel`（i7-13700F，WSL2，进程内 nats-server，loopback）：3 s、320,137 次调用、11,002 ns/op，同时压服务端请求池与客户端响应池 |
+| `R-P2-04` `Dropped()` | mutex profile 合计 197.48 s delay：`(*Subscription).Dropped` 0.12 ms（0.00006%）、`runPool` 整个循环 2.94 ms（0.0015%，其中 1.43 ms 是 `signalLocked` 的 `closechan`）；延迟大头是进程内 nats-server 自己的锁（95.37% 在 inline `sync.(*Mutex).Unlock`）。CPU profile：`Dropped` 0 个样本。结论：不降频、不重写 `runPool`，`optimization-plan.md` §3.2 的 `#5 poolSub` 一并关闭 |
+| `C8#6` `metricsInfo` | CPU 累计 0.02 s / 19.57 s（0.1%），其中 `Service.SubscriptionCount` 0.02 s；距热点差两个数量级。`closed` 原子化已在 1.0 交付，这一半保持每次调用构造 |
+| 复现 | `go test -run '^$' -bench '^BenchmarkUnaryParallel$' -benchtime 3s -mutexprofile m.out -cpuprofile c.out .`；`go tool pprof -top -focus=Dropped m.out`、`-focus=metricsInfo c.out` |
+| 为什么不是降频 | 每 N 条或定时器检查会把丢包检测从「每条消息前」变成「最多晚 N 条」，代价没有测量支持；真要改就按 `#5` 单点重写。理由见 ADR-059「已否决」 |
+| 边界 | 单机 loopback，交叉验证需要部署侧 profile；mutex profile 只记等锁时间，所以同时看了 CPU profile。慢消费者压满池队列属于 C6，有独立探针 |

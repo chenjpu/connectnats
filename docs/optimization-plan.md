@@ -34,10 +34,10 @@
 | 2 | 共享 `flowCore` | **已落地（ADR-048，实验期提前执行）** | ADR-039 曾否决「一个大 flow 结构体」，ADR-048 只 supersede 它的所有权条款：拆成 `recvFlow`/`sendFlow` 两个单方向结构，**不**合并 `handleInbound`/`receiveOne`（两端终止语义不同）。`awaitCredit`/`stampOutstandingCredit`/`frameQueue` 的共享保持不变 |
 | 3 | 一元与帧式共用信封校验 | **1.0 前** | 输入边界是 1.0 明写的安全承诺，而这两条路径各有一份校验：E 批加 `Connect-Window`/`Connect-Timeout-Ms` 上限时就改了两处，漂移真实发生过。前置是先写「同一 header map 在两条路径产生同一错误码与文案」的表驱动测试，再合并 |
 | 4 | 客户端终止收敛为 `terminateLocked` | **1.0 前（已落地，P18-J）** | 四条终止入口（`Close`、`abort`、ctx、opening 宽限）各自重复 sticky 语义与队列清空，新增一条入口就可能绕过 CI-3/CI-4。只抽公共前缀（置终止态、快照 pending、清空、广播），三个尾部策略保留；不变量 CI-1…CI-4 已把语义钉住，重构才有「不改变行为」的机器证据 |
-| 5 | 响应池抽 `poolSub` | **否决（2026-12-09 实测），并入 `R-P2-04`** | 原判「相似度 0.98/0.95、收益约 50 行」把两段原文全算成收益，没算替换用的胶水。实测：`runPool` 一对 42 行、4 处差异（`poolDone` 接收者、`poolGone` 分支的 `abortAll` vs `closePool`、`DataLoss` 文案、投递方法名），`flushShutdown` 一对 20 行、1 处差异（`IsClosed`）；按 8 参数钩子重写净减约 15 行，代价是两端终止语义被搬进 lambda，读一遍要看两处。`openPoolSubscription`/`subscribePool`/`nextPoolDrop` 已共用，`poolSub` 结构体本身属跨端共享大结构体（ADR-048 保留的 ADR-039 条款），为 15 行再开一条 ADR 不划算 |
+| 5 | 响应池抽 `poolSub` | **否决（2026-12-09 实测），并入 `R-P2-04`** | 原判「相似度 0.98/0.95、收益约 50 行」把两段原文全算成收益，没算替换用的胶水。实测：`runPool` 一对 42 行、4 处差异（`poolDone` 接收者、`poolGone` 分支的 `abortAll` vs `closePool`、`DataLoss` 文案、投递方法名），`flushShutdown` 一对 20 行、1 处差异（`IsClosed`）；按 8 参数钩子重写净减约 15 行，代价是两端终止语义被搬进 lambda，读一遍要看两处。`openPoolSubscription`/`subscribePool`/`nextPoolDrop` 已共用，`poolSub` 结构体本身属跨端共享大结构体（ADR-048 保留的 ADR-039 条款），为 15 行再开一条 ADR 不划算。`R-P2-04` 的 profile 结论（ADR-059）已把此行的重开前提一并关掉 |
 | 6 | 拆长函数 | 1.0 后（最低优先） | 不减行、不改行为；只在正好要改这几个函数时顺带做。`unary_server.go` 有 7 条变异锚点，独立为「拆函数」批次不划算 |
 | 7 | 删 `armed`/`cleanupPending` | **否决** | 这两个字段是「`attach` 之后、`StreamStarted`/保活/goroutine 启动之前就有人 `Close`/`Shutdown`」窗口的守卫；`metrics-panic-*` 与 `opening-slot-early-release` 变异正打在这里。要动必须先有构造期并发终止的新测试，收益为负 |
-| 8 | 抽 `callMetrics` | 并入既有项 | 与 ADR-045 的 `C8#6`（指标参数惰性构造，8 处调用点）是同一件事，不新开条目 |
+| 8 | 抽 `callMetrics` | 并入既有项（**已关闭**） | 与 ADR-045 的 `C8#6`（指标参数惰性构造，8 处调用点）是同一件事，不新开条目；`C8#6` 已按 profile 关闭（ADR-059） |
 
 ## 3. 执行顺序与硬触发
 
@@ -64,7 +64,7 @@
 | 顺序 | 内容 | 硬触发 | 验收 |
 |---|---|---|---|
 | 3 | #1 `latch`/`pump` | 1.0 冻结后第一个功能批次之前 | 收益约 40 行；不新增不变量例外 |
-| 4 | #5 `poolSub` | **已并入 `R-P2-04`**（`runPool` 每条消息读一次 `Dropped()`）；那次要重写循环，胶水成本才为零。不单独开工 | 丢包检测单点化；`pool_test.go` 不改断言 |
+| 4 | #5 `poolSub`（**已关闭，ADR-059**） | 原并入 `R-P2-04`：那次要重写 `runPool`，胶水成本才为零。实测 `Dropped()` 不在 profile 前列（mutex 0.00006%、CPU 0 样本），重写前提不成立，详见台账 §13.7；只有真实部署 profile 里 `Dropped` 进入前列时才重开 | 重开时按单点重写验收：丢包检测只有一处；`pool_test.go` 不改断言 |
 | 5 | #6 拆长函数 | 只在该函数本来就要改时顺带 | 圈复杂度下降可复算；不减行 |
 | 6 | #2 `recvFlow`/`sendFlow`（**已落地，ADR-048**） | 新增 ADR supersede ADR-039，且 #3/#4 已落地 | credit 语义只有一份实现；两端变异各自仍有锚点；`flow_test.go`/`credit_test.go` 不改断言 |
 | — | 一元 `watchContext` → `wake` 通道（**已落地，ADR-058**） | ADR-045 的触发：每调用一个 goroutine 的成本可测 | 32 在途调用 96 → 64 goroutine；`BenchmarkUnary` 78 → 77 `allocs/op`、5735 B；流式两条 watcher 按 ADR-058 保留 |

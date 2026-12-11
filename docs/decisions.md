@@ -1960,3 +1960,26 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **做不到的部分**：一元调用在 ctx 结束、且调用方既不 `Receive` 也不 `Close` 时，资源不再由库自己释放（旧 watcher 会）；`CallUnary` 有 `defer stream.Close()` 兜底，直接拿 `ClientStream` 的调用方按 connect 的契约本来就要在读完后或放弃时 `Close`，`Transport.Close` 也仍会 abort 全部在途调用。`ns/op` 没有作为验收项：本机 loopback 的这段基准本身就写明「单次采样证明不了时间差」，收益只落在 goroutine 计数与分配数上。
 
 **已否决**：外部建议的 `context.AfterFunc`。实测它把 `BenchmarkUnary` 从 78 抬到 82 `allocs/op`、5900 → 6106 B——每次调用要登记 `afterFuncCtx` 与 `stop` 闭包，而且回调在 ctx 取消时新起 goroutine，`cleanup` 的 `cancel()` 会让成功调用也触发一次，必须再加 `stop()` 记账才能避免；等于用热路径上的 4 次分配换一个异常路径的自愈。保留 `sync.Cond` 只换 watcher 的形式（Cond 不能被 ctx 唤醒，最后还是要一个 goroutine 或轮询）。顺手把流式两条 watcher 也换掉（见决策 4，没有同等的量化收益）。为这批开 1.0.3。
+
+---
+
+## ADR-059 两条 1.0 后候选项按 profile 关闭：`Dropped()` 检查与 `metricsInfo` 惰性构造（supersede ADR-045 的两行）
+
+**背景**：ADR-045 给这两项各写了一个可测量的触发条件——`Dropped()` 检查降频要「profile 证明订阅锁争用来自这里」，`C8#6` 的 `metricsInfo` 惰性构造要「profile 显示每次调用的加锁进入热点，当前仅每次调用一次」。触发条件一直没测，两项就以「1.0 后」的名义挂着，既不能开工也说不清为什么不关。
+
+**决策**：
+
+1. **`R-P2-04` 关闭，不改代码**：`runPool` 每条消息读一次 `sub.Dropped()`，但同一条订阅的锁在 nats.go 侧只做一次非阻塞 `select` 发送或慢消费者判定，本身极短；本机把两个池都打满也量不出争用（见证据）。因此不做降频、不重写 `runPool`，`optimization-plan.md` §3.2 的 `#5 poolSub` 也随之一并关闭——它的前提就是这次重写。
+2. **`C8#6` 的剩余半边关闭**：`metricsInfo` 保持每次调用构造。`Service.closed` 原子化已在 1.0 交付（`R-P2-22` 的前半），本 ADR 只关掉「惰性构造」这一半，没有代码改动。
+3. **触发条件换成「一条可复现的命令 + 当前数字」**：只有真实部署的 mutex/CPU profile 里这两项进入前列时才重开，重开时按 §3.2 `#5` 的做法一次改到位，不做局部降频。
+4. **不发版本**：本条不改代码、不改文档承诺，只换台账状态。
+
+**证据**：`BenchmarkUnaryParallel-24`（i7-13700F，WSL2，进程内 nats-server，loopback，3 s，320,137 次调用，11,002 ns/op）同时压到服务端请求池与客户端响应池：
+
+- mutex profile（`-mutexprofile`，delay 合计 197.48 s）：`(*Subscription).Dropped` 累计 **0.12 ms**（0.00006%），`runPool` 整个循环 **2.94 ms**（0.0015%），其中 1.43 ms 还是 `unaryCall.signalLocked` 的 `closechan`。延迟大头是进程内 nats-server 自己的锁与 inline 的 `sync.(*Mutex).Unlock`（95.37%），不是池循环。
+- CPU profile（`-cpuprofile`，19.57 s 样本）：`Dropped` **0 个样本**；`metricsInfo` 累计 **0.02 s**（0.1%），其中 `Service.SubscriptionCount` 0.02 s（0.2% cum）。两者都进不了热点。
+- 复现：`go test -run '^$' -bench '^BenchmarkUnaryParallel$' -benchtime 3s -mutexprofile m.out -cpuprofile c.out .`，再 `go tool pprof -top -focus=Dropped m.out` / `-focus=metricsInfo c.out`。
+
+**做不到的部分**：这是单机 loopback；交叉验证需要部署侧的 profile，本机拿不到。mutex profile 只记「等锁」的时间，不记无争用锁的 CPU 成本——所以同时看了 CPU profile，两者都没把这两项排进热点。慢消费者把池队列压满的场景属于 C6（ADR-055/056），有独立探针，不在本条结论里。
+
+**已否决**：按「每 N 条」或定时器给 `Dropped()` 降频。那会把丢包检测的语义从「每条消息前」变成「最多晚 N 条或一个周期」，而这个代价没有任何测量支持；真出现争用时正确做法是 §3.2 `#5` 的单点重写（丢包检测只留一处），不是带陈旧的计数器跑。把 `metricsInfo` 改成惰性构造只为省一次加锁（外部评审也承认「当前仅每次调用一次」），在没有 profile 支持时只是增加状态。
