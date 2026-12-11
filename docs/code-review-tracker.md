@@ -86,6 +86,7 @@
 | R-P2-20 | `WithReadBuffer` 文档称「仅 `WithWindow(0)` 生效」，实际无条件影响池队列容量 | 自查 | 修 `connectnats.go` 注释与 README：池队列下限 256，有限窗口时每流队列仍随窗口 | 已修 |
 | R-P2-21 | 陈旧注释：`M6 adds the timer`、`reader 退订` | 自查 | 改注释：keepalive 指向 `keepalive.go`，`design.md` §5.5 改为「停止收帧并清理路由」 | 已修 |
 | R-P2-22 | `Service.isClosed()` 每次 dispatch 取 `service.mu`；`metricsInfo()` 在判空之前求值 | 外部 C8#5/#6 | `closed` 改 `atomic.Bool`（1.0 已交付）；`metricsInfo` 惰性构造按 profile 关闭：CPU 累计 0.02 s / 19.57 s（0.1%），不进热点（ADR-059） | 已结（§13.7） |
+| R-P2-23 | 每次调用的构造分配（两端各约 15% cum） | 自查（ADR-060 遗留） | 两个 `sync.Once` + 闭包对改为字段 + 方法；一元删掉派生 ctx 与 `cancel`，`cleanup` 直接关 `wake`。`BenchmarkUnary` 77 → 70 `allocs/op`，新增 `BenchmarkBidiOpen` 169 → 164（ADR-061） | 已修（§13.8） |
 
 ### 2.4 不采纳 / 已证伪
 
@@ -707,3 +708,17 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 复现 | `go test -run '^$' -bench '^BenchmarkUnaryParallel$' -benchtime 3s -mutexprofile m.out -cpuprofile c.out .`；`go tool pprof -top -focus=Dropped m.out`、`-focus=metricsInfo c.out`。分配：`-benchtime 20000x -memprofile m.out -memprofilerate=1`，`go tool pprof -sample_index=alloc_space -top m.out` |
 | 为什么不是降频 | 每 N 条或定时器检查会把丢包检测从「每条消息前」变成「最多晚 N 条」，代价没有测量支持；真要改就按 `#5` 单点重写。理由见 ADR-059「已否决」 |
 | 边界 | 单机 loopback，交叉验证需要部署侧 profile；mutex profile 只记等锁时间，所以同时看了 CPU profile。慢消费者压满池队列属于 C6，有独立探针 |
+
+### 13.8 每次调用的构造只留必要对象（2026-12-11）
+
+来源：ADR-060「做不到的部分」点名的那条（`R-P2-23`）。这是 profile 归因的直接产物，改动只碰构造路径，不碰线协议与终止语义。
+
+| 项 | 内容 |
+|---|---|
+| 触发 | `BenchmarkUnaryParallel` 的 alloc_space 里 `newUnaryCall` 15.95%、`newServerUnaryCall` 15.44% cum，仅次于 nats.go 的 `readMIMEHeader` |
+| 改动 | `unaryCall`/`clientStream` 的两个 `sync.Once` + 闭包对改为结构体字段 + 方法（每次构造省 4 次分配，结构体仍是 336 B / 688 B，size class 不变）；一元删掉派生 ctx 与 `cancel`，`cleanup` 在锁内关 `wake` 作为唯一唤醒信号；流式保留派生 ctx，服务端构造不动（ADR-061） |
+| 数据 | `BenchmarkUnary` 77 → 70 `allocs/op`、5735–5750 → 5449–5494 B/op，预算收窄到 70 / 5500；新增 `BenchmarkBidiOpen`（冷 bidi：open + 一次往返 + close）169–170 → 164 `allocs/op`、约 14.8 → 14.2 kB/op；`BenchmarkBidiPingPong` 46 不变（它不构造流） |
+| 逐行归因 | `alloc_objects`（20,000 次调用）：`context.WithCancel` 40,002（2/次）、`slotOnce` 15,340、`releaseSlot` 闭包 20,001、`detachOnce` 19,990、`detach` 闭包 20,001 是全部收益；`&unaryCall{}` 20,001、`respInbox` 20,001、`wake` 20,001、`ClientInfo` 20,002、`ConnectedUrlRedacted` 20,082、`attach` 46,120 全部保留 |
+| 判据 | 四道门禁全绿 + `TestBenchmarkBudgets`；`TestUnaryInFlightGoroutines` 仍是 64，构造期没有新增 goroutine |
+| 范围外 | 服务端 `CallInfo`/`ServerInfo`（metadata 方向校验与 handler 状态）与 handler ctx 保持；`ServerURL` 不缓存（重连后必须报新地址）；流式保留派生 ctx |
+| 不记录 | `BenchmarkBidiOpen` 不进分配预算：`-benchtime` 非整除时 `allocs/op` 会差 1（建流与 setup 的摊销），做成断言就是 flaky |

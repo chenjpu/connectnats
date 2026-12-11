@@ -274,6 +274,24 @@ func BenchmarkInboxBarrier(b *testing.B) {
 	}
 }
 
+// bidiEchoHandler echoes every bidi request until the peer closes the request
+// direction. It is shared by the warm and cold bidi benchmarks.
+func bidiEchoHandler(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	for {
+		var req wrapperspb.Int32Value
+		err := stream.Receive(&req)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := stream.Send(&wrapperspb.Int32Value{Value: req.Value}); err != nil {
+			return err
+		}
+	}
+}
+
 // BenchmarkBidiPingPong measures one request/response exchange on an already
 // open bidi stream. It excludes the unary open barrier, so ns/op here is the
 // steady-state round trip: Send publishes, the handler echoes, Receive wakes.
@@ -281,22 +299,8 @@ func BenchmarkBidiPingPong(b *testing.B) {
 	conn, _ := natstest.RunServer(b)
 	server := connect.NewServer()
 	server.Register(connect.Method{
-		Spec: bidiSpec(),
-		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
-			for {
-				var req wrapperspb.Int32Value
-				err := stream.Receive(&req)
-				if errors.Is(err, io.EOF) {
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				if err := stream.Send(&wrapperspb.Int32Value{Value: req.Value}); err != nil {
-					return err
-				}
-			}
-		},
+		Spec:    bidiSpec(),
+		Handler: bidiEchoHandler,
 	})
 	service, err := Mount(conn, server)
 	if err != nil {
@@ -339,6 +343,49 @@ func BenchmarkBidiPingPong(b *testing.B) {
 	}
 	b.StopTimer()
 	_ = stream.Close()
+}
+
+// BenchmarkBidiOpen measures a cold bidi call: the open handshake, one
+// request/response exchange, and the close. BidiPingPong deliberately excludes
+// the open, so this is where per-call construction shows up.
+func BenchmarkBidiOpen(b *testing.B) {
+	conn, _ := natstest.RunServer(b)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec:    bidiSpec(),
+		Handler: bidiEchoHandler,
+	})
+	service, err := Mount(conn, server)
+	if err != nil {
+		b.Fatalf("Mount: %v", err)
+	}
+	b.Cleanup(func() {
+		if err := service.Shutdown(context.Background()); err != nil {
+			b.Errorf("Shutdown: %v", err)
+		}
+	})
+	transport, err := NewTransport(conn)
+	if err != nil {
+		b.Fatalf("NewTransport: %v", err)
+	}
+	client := connect.NewClient(transport)
+	req := &wrapperspb.Int32Value{Value: 1}
+	var res wrapperspb.Int32Value
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		stream, err := client.CallClientStream(context.Background(), bidiSpec())
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := stream.Send(req); err != nil {
+			b.Fatal(err)
+		}
+		if err := stream.Receive(&res); err != nil {
+			b.Fatal(err)
+		}
+		_ = stream.Close()
+	}
 }
 
 // The external-server benchmarks below run against a nats-server in another

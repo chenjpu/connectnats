@@ -2002,3 +2002,34 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **做不到的部分**：这份 profile 只覆盖默认（identity）路径，压缩路径的缓冲区没有被测；也没有跨机器数据——但分配数与机器无关，这一条不受影响。更值得做的分配优化是每次调用的构造分配（两端各约 15%），它不是本行登记的项，需要单独测量与 ADR。
 
 **已否决**：为 `encodeMessage` 引入 `sync.Pool`（交出去的切片与池的生命周期冲突，收益 2%）；用固定大小的栈上数组替代 `bytes.Buffer`（`max_payload` 可到 1 MiB，栈上放不下，逃逸分析也会把它搬到堆上）；把 `bytes.NewReader` 换成自定义 reader（省 1.6%，但为 1 次分配引入一个新类型，收益与维护面不成比例）。
+
+---
+
+## ADR-061 每次调用的构造只留必要对象：`sync.Once` 字段与一元不派生 ctx（supersede ADR-060「做不到的部分」）
+
+**背景**：ADR-060 的 alloc_space 里，两端构造的 cum 排在第二、第三——`newUnaryCall` 15.95%、`newServerUnaryCall` 15.44%。ADR-060 自己写着「更值得做的分配优化是每次调用的构造分配（两端各约 15%），它不是本行登记的项，需要单独测量与 ADR」。这一条把该项补上。
+
+**决策**：
+
+1. **两个 `sync.Once` + 闭包对改成结构体字段 + 方法**。`unaryCall` 与 `clientStream` 为了让 `releaseSlot`/`detach` 幂等，都在构造里先 `var once sync.Once` 再赋一个闭包；两个 `once` 逃逸到堆、两个闭包各分配一次，每次调用/每条流 4 个对象。改成 `slotOnce`/`detachOnce` 字段 + 方法后为 0（`clientStream` 复用已有的 `transport` 字段）。两者都只是释放动作，不引入新状态；结构体大小不变（`unaryCall` 336 B，`clientStream` 688 B，仍在原来的 size class）。
+2. **一元不再派生 ctx**。派生 ctx 是 `sync.Cond` 时代给 `watchContext` 用的；现在每个终止路径都先落 `terminal` 再 `signalLocked`，`cleanup` 自己关 `wake` 就足以唤醒等待中的 `Receive`。`unaryCall.ctx` 直接用调用方的 ctx，删掉 `cancel` 字段。唯一的行为变化是：`Send` 里阻塞的自定义 codec 不再看到本地取消（调用方 ctx 仍是上界）；标准 codec 都在内存 buffer 上，不阻塞。
+3. **流式保留派生 ctx**。`clientStream` 的 reader 与排队帧依赖它，`cleanup` 也靠它叫停仍在跑的 `Send`/`Receive`。
+4. **服务端构造不动**。`CallInfo`/`ServerInfo` 是 handler 可见的每调用状态，而 metadata 的方向校验（N11）就在把它拷进去的同一遍循环里；惰性化会把校验推迟。handler ctx 必须能被 `cleanup` 取消，`WithCancel`/`WithTimeout` 保留。
+5. **`ServerURL` 继续每次 `ConnectedUrlRedacted()`**。缓存会在重连后报告旧地址，redaction 又不能省（URL 里可能有凭据）；代价 31 B/次，记为必要成本。
+6. **不发版本**：无 API、线协议、选项默认值变化。
+
+**证据**（本机 linux/amd64，i7-13700F，WSL2，进程内 nats-server，loopback）：
+
+- 逐行归因（`-memprofile -memprofilerate=1`，20,000 次一元调用，`alloc_objects`）：`context.WithCancel` **40,002**（2/次）、`slotOnce` **15,340**、`releaseSlot` 闭包 **20,001**、`detachOnce` **19,990**、`detach` 闭包 **20,001**——这五项是全部收益。保留的是每调用状态：`&unaryCall{}` 20,001、`respInbox` 拼接 20,001、`wake` 20,001、`ClientInfo` 20,002、`ConnectedUrlRedacted` 20,082、`attach` 46,120。
+- `BenchmarkUnary`：**77 → 70** `allocs/op`，**5735–5750 → 5449–5494 B/op**；`TestBenchmarkBudgets` 收窄到 **70 / 5500 B**。
+- 新增 `BenchmarkBidiOpen`（冷 bidi：open + 一次往返 + close；`BidiPingPong` 明确不含 open）：**169–170 → 164** `allocs/op`，约 **14.8 → 14.2 kB/op**，连续 5 次 164。`BenchmarkBidiPingPong` 仍是 46（它不构造流）。
+- 复现：`go test -run '^$' -bench '^(BenchmarkUnary|BenchmarkBidiOpen)$' -count 3 .`；分配归因用 `-benchtime 20000x -memprofile m.out -memprofilerate=1` 与 `go tool pprof -sample_index=alloc_objects -list=newUnaryCall m.out`。
+
+**做不到的部分**：
+
+- 剩下的是必要的每调用状态，不是开销：结构体本身、响应 inbox 字符串、`wake` 通道（1 次分配）、`ClientInfo`、服务端 `CallInfo`/`ServerInfo`、handler ctx。再压就要拆结构体（多一次间接）或把「通道关闭」与「ctx 结束」两种终止信号合并，本批不做。
+- 服务端构造（15.44%）只做了归因，没有减少；行级对象都是被后续代码引用的状态。
+- `BenchmarkBidiOpen` 不进 `TestBenchmarkBudgets`：`-benchtime` 不是整除（如 200x）时 `allocs/op` 会少 1（构造与 setup 的摊销），做成断言就是 flaky；它作为观察基准记录数字。
+- 单机 loopback；分配数与机器无关，`ns/op` 不作断言。
+
+**已否决**：用 `sync.Pool` 复用 `unaryCall`（它持有 `nats.Msg`、通道与调用方 ctx，跨 goroutine 的回收点不可判定，这正是 ADR-060 拒绝池化的同一类风险）；在 `Transport` 上缓存 `ServerURL`；把服务端的 `CallInfo` 改成惰性构造；保留一元派生 ctx 只为与流式「对称」。

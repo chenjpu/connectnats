@@ -132,15 +132,15 @@ type clientStream struct {
 	finishOnce      sync.Once
 	cleanupOnce     sync.Once
 	openingStopOnce sync.Once
-	// releaseSlot returns this stream's Transport concurrency slot. It runs as
-	// soon as the call is terminated locally, which can be before cleanup: a
-	// cancel during the opening handshake must not hold a slot for the grace
-	// period.
-	releaseSlot func()
-	// detach removes this stream from the Transport's live set and routing
-	// table. cleanup calls it exactly once, after the grace period when the
-	// call ended during the handshake.
-	detach func()
+	// slotOnce guards releaseSlot: it returns this stream's Transport
+	// concurrency slot as soon as the call is terminated locally, which can be
+	// before cleanup. A cancel during the opening handshake must not hold a slot
+	// for the grace period.
+	slotOnce sync.Once
+	// detachOnce guards detach: it removes this stream from the Transport's
+	// live set and routing table. cleanup calls it exactly once, after the
+	// grace period when the call ended during the handshake.
+	detachOnce sync.Once
 	// armed enables cleanup. Close can abort a stream while its constructor is
 	// still starting the reader; cleanup then defers until arm, so no goroutine
 	// or subscription is created after the release.
@@ -197,14 +197,6 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 	}
 	stream.cond = sync.NewCond(&stream.mu)
 	stream.ctx, stream.cancel = context.WithCancel(ctx)
-	var slotOnce sync.Once
-	stream.releaseSlot = func() {
-		slotOnce.Do(t.releaseSlot)
-	}
-	var detachOnce sync.Once
-	stream.detach = func() {
-		detachOnce.Do(func() { t.detach(stream) })
-	}
 	if info, ok := connect.CallInfoForClientContext(ctx); ok && info != nil {
 		info.Spec = spec
 		info.Protocol = ProtocolName
@@ -1163,9 +1155,7 @@ func (s *clientStream) onContextDone() {
 // ResourceExhausted even though nothing is in flight.
 func (s *clientStream) stopInOpening() {
 	s.openingStopOnce.Do(func() {
-		if s.releaseSlot != nil {
-			s.releaseSlot()
-		}
+		s.releaseSlot()
 		go func() {
 			timer := time.NewTimer(s.openingGracePeriod())
 			defer timer.Stop()
@@ -1223,12 +1213,8 @@ func (s *clientStream) cleanup() {
 		claimed = true
 		s.cancel()
 		s.stopReader()
-		if s.releaseSlot != nil {
-			s.releaseSlot()
-		}
-		if s.detach != nil {
-			s.detach()
-		}
+		s.releaseSlot()
+		s.detach()
 	})
 	if !claimed {
 		return
@@ -1240,6 +1226,12 @@ func (s *clientStream) cleanup() {
 	info.ReconnectFailure = reconnectFailure(s.conn, outcome)
 	s.opts.streamEnded(info, outcome)
 }
+
+// releaseSlot returns this stream's transport concurrency slot at most once.
+func (s *clientStream) releaseSlot() { s.slotOnce.Do(s.transport.releaseSlot) }
+
+// detach removes this stream from the transport's live set at most once.
+func (s *clientStream) detach() { s.detachOnce.Do(func() { s.transport.detach(s) }) }
 
 // arm enables cleanup and runs a release that was requested while the stream
 // was still being constructed.

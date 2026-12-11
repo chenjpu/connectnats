@@ -63,8 +63,10 @@ type unaryCall struct {
 	compressor    connect.Compressor
 	requestCoding string
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	// ctx is the caller's context. The call does not derive one: every place
+	// that needs to end the call already sets terminal state and closes wake,
+	// which is what a waiting Receive selects on.
+	ctx context.Context
 
 	mu sync.Mutex
 	// wake is closed once when a response arrives or the call becomes terminal,
@@ -88,8 +90,8 @@ type unaryCall struct {
 	duplicateResponses atomic.Int64
 
 	startedAt   time.Time
-	releaseSlot func()
-	detach      func()
+	slotOnce    sync.Once
+	detachOnce  sync.Once
 	cleanupOnce sync.Once
 }
 
@@ -132,14 +134,10 @@ func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryC
 		codec:         t.opts.codec(t.opts.sendCodec),
 		compressor:    t.opts.compressor(t.opts.sendCompression),
 		requestCoding: t.opts.sendCompression,
+		ctx:           ctx,
 		startedAt:     time.Now(),
 	}
 	call.wake = make(chan struct{})
-	call.ctx, call.cancel = context.WithCancel(ctx)
-	var slotOnce sync.Once
-	call.releaseSlot = func() { slotOnce.Do(t.releaseSlot) }
-	var detachOnce sync.Once
-	call.detach = func() { detachOnce.Do(func() { t.detach(call) }) }
 	if info, ok := connect.CallInfoForClientContext(ctx); ok && info != nil {
 		info.Spec = spec
 		info.Protocol = ProtocolName
@@ -155,7 +153,6 @@ func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryC
 		call.info = info
 	}
 	if err := t.attach(call); err != nil {
-		call.cancel()
 		t.abandon()
 		return nil, err
 	}
@@ -539,13 +536,24 @@ func (c *unaryCall) publishCancel() {
 	_ = c.conn.Publish(cancelCallSubject(c.opts.subjectPrefix, c.service, c.streamID), nil)
 }
 
-// cleanup releases the call exactly once: the context, the response-inbox
-// route, and the transport's concurrency slot.
+// releaseSlot returns the transport concurrency slot at most once.
+func (c *unaryCall) releaseSlot() { c.slotOnce.Do(c.t.releaseSlot) }
+
+// detach removes the call from the transport's live set at most once.
+func (c *unaryCall) detach() { c.detachOnce.Do(func() { c.t.detach(c) }) }
+
+// cleanup releases the call exactly once: the response-inbox route, the
+// transport's concurrency slot, and any Receive still waiting for an answer.
 func (c *unaryCall) cleanup() {
 	claimed := false
 	c.cleanupOnce.Do(func() {
 		claimed = true
-		c.cancel()
+		// Every path into cleanup makes the terminal state visible first. The
+		// call has no derived context to cancel, so closing wake is what turns
+		// that state into a prompt return for a Receive on another goroutine.
+		c.mu.Lock()
+		c.signalLocked()
+		c.mu.Unlock()
 		c.releaseSlot()
 		c.detach()
 	})
