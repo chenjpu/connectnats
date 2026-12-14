@@ -875,7 +875,8 @@ func TestUnaryTimeoutAboveLimitIsRejected(t *testing.T) {
 
 // TestUnaryReceiveClearsRequestPayload is E-5: Receive releases the request
 // payload as soon as it takes it, so a large single message is not kept alive
-// through the call's remaining lifetime.
+// through the call's remaining lifetime. It drives a real call, so it covers the
+// pointer and the inline requestData field together (ADR-075).
 func TestUnaryReceiveClearsRequestPayload(t *testing.T) {
 	t.Parallel()
 	var cleared atomic.Bool
@@ -891,7 +892,7 @@ func TestUnaryReceiveClearsRequestPayload(t *testing.T) {
 			if !ok {
 				return errorf(connect.CodeInternal, "unexpected stream type %T", stream)
 			}
-			cleared.Store(call.request == nil)
+			cleared.Store(call.request == nil && call.requestData.raw == nil)
 			return stream.Send(&wrapperspb.StringValue{Value: "pong:" + req.Value})
 		},
 	})

@@ -199,6 +199,14 @@ func (g *seqGate) check(seq int64) error {
 	return nil
 }
 
+// maxRetainedQueueSlots bounds the backing array popLocked keeps after the
+// queue drains. Keeping a small array lets the next message reuse it, but an
+// array sized by a one-off burst would otherwise stay allocated for the rest of
+// a long-lived stream. A slot is about 32 bytes and is not counted by
+// WithStreamMaxBytes, which bounds payload bytes only, so a burst of tiny
+// messages can retain far more than the byte budget suggests (ADR-075).
+const maxRetainedQueueSlots = 1024
+
 // recvFlow is one stream's receive direction: the wire sequence gate, the
 // advertised message window, the byte budget, and the queue the application
 // drains. The client and the server instantiate the same shape; only the owner
@@ -293,7 +301,14 @@ func (f *recvFlow) popLocked() (streamMessage, int64, bool) {
 	f.pending[f.head] = streamMessage{}
 	f.head++
 	if f.head == len(f.pending) {
-		f.pending = f.pending[:0]
+		// The queue drained. Keep a small array for the next message, but drop
+		// one sized by a burst: the payload is already cleared, yet the array
+		// itself would stay reachable through the stream (ADR-075).
+		if cap(f.pending) > maxRetainedQueueSlots {
+			f.pending = nil
+		} else {
+			f.pending = f.pending[:0]
+		}
 		f.head = 0
 	}
 	f.bytes -= len(message.raw)

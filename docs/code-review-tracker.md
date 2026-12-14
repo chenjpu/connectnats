@@ -172,7 +172,7 @@
 | E-2 R-P1-08 | `Connect-Timeout-Ms` 转换 `time.Duration` 前限幅到 `math.MaxInt64/1ms`；`Connect-Window` 在 `open`/`ready`/一元服务端统一限幅到 `math.MaxInt32`；客户端生成 `Connect-Timeout-Ms` 时同样 clamp | `TestValidateOpenFailures`（超 window/超 timeout 负向用例）、`TestUnaryTimeoutAboveLimitIsRejected`、`TestValidateReadyRejectsWindowAboveLimit` |
 | E-3 R-P1-12 | 一元成功路径在 `newServerUnaryCall` 先 `validateInbox(..., serverToClient)`，与 `rejectUnary` 对齐；`Reply` 不合规不再进入 handler | `TestUnaryRejectsWildcardReplyInbox` |
 | E-4 R-P1-07 | 在用户回调边界统一 `recover`：四个 Metrics helper 用 `recoverCallback` 记日志（`connectnats: panic in callback`）并累加内部 `callbackPanics`；客户端构造器路径的 `StreamStarted` 保留「清理后重新抛出」契约（`streamStartedFromConstructor`）；新增 `FuzzProtocolValidation` 覆盖 `validateInbox`/`validateMicroReply`/`streamIDFromResponseInbox`/`decodeMetadata`/`validateOpen`/`validateReady` | `TestCallbackPanicIsContained`、`TestCallbackPanicInStreamEndedIsContained`、`TestMetricsPanicDuringConstructionReleasesTheSlot`；fuzz 冒烟无 crash |
-| E-5 R-P1-09 | 一元 `Receive` 取走请求后立即 `c.request = nil`，大请求体不再随调用存活 | `TestUnaryReceiveClearsRequestPayload` |
+| E-5 R-P1-09 | 一元 `Receive` 取走请求后立即释放载荷：`c.request = nil`，并清空内嵌的 `c.requestData`（`4529a4c` 起，ADR-075），大请求体不再随调用存活 | `TestUnaryReceiveReleasesTheRequestPayload`、`TestUnaryReceiveClearsRequestPayload` |
 | E-6 R-P2-18/19 | `handleInbound` 入口在 `endSent`/`terminating` 后直接丢弃迟到帧并计数 `lateFrames`；`finalize`/`abortWith`/`timeout` 的 headers/end 发布失败记 WARN 并计数 `publishFailures` | `TestLateFrameAfterEndIsDropped`、`TestEndPublishFailureIsLoggedAndCounted` |
 | E-7 R-P1-06 | micro 发现回复前校验 `msg.Reply`：至少两 token、无通配符/空白、拒绝 `$` 根命名空间（`$SYS`/`$JS` 等）；兼容 `_INBOX.<nuid>` 监控回复 | `TestMicroReplyInSystemNamespaceIsDropped` |
 
@@ -846,3 +846,17 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 测试工程 | 423 个 Test/Benchmark/Fuzz，只有 1 处 `t.Skip`（`bench_budget_test.go`，`-race` 下分配数不可比，理由正当）；不变量/状态矩阵/终止优先级/生命周期四组用例是锁序结论的主要依据 |
 | 门禁 | `gofmt -l .` 空、`go vet ./...` 空、`golangci-lint run ./...` 0 issue、`go test -race -count=1 ./...` 全 ok（含 `TestDocumentationConsistency`、`TestBenchmarkBudgets`）；`example` 的 gofmt/vet/build/test 干净 |
 | 未覆盖 | 84 个测试文件未逐行评审，只作行为证据抽查；nightly #24 的 1h `soak` 未核对；真实跨机 WAN、route 切换、NATS 服务器间分区与 24h soak 仍只能本机近似 |
+
+## 15. 外部评审复核：请求体释放、锁取舍与队列保留量（2026-12-14）
+
+来源：一份对照 v1.0.0 的外部评审（R-1…R-5），逐条按 `15d298c` 复核。结论：R-1 的代码与测试在 `4529a4c` 已落地，评审快照早于该提交；R-4 成立并已修；R-2/R-3/R-5 是既定裁决，只补记录与使用提示。
+
+| 项 | 内容 |
+|---|---|
+| R-1 请求体释放（不成立） | 评审称内嵌 `requestData` 让载荷活到调用结束。当前 `unary_server.go:387-398` 在 `Receive` 里除 `c.request = nil` 外，`defer` 还清空 `c.requestData`；`unary_receive_test.go:31` 断言 `requestData.raw == nil`。变异验证：删掉清零后该用例失败（`requestData.raw still holds 2 bytes after Receive`），`unary_test.go:894` 的旧断言仍通过——评审只看到旧断言。旧用例已补上同一断言，覆盖真实调用路径 |
+| R-2 取消路由锁（不改） | `cancelRoutes` 复用 `s.mu`（ADR-068 决策 2）。取消订阅不是 queue group（`server.go:251-253`），每个副本都要看到每条取消，但回调只做一次查表，临界区与注册/注销同级；能发取消的账号本来也能发请求拿同一把锁。无 profile 证据，维持现状，复查条件沿用 ADR-068 |
+| R-3 客户端路由锁（不改） | `routes` 用 `routesMu sync.RWMutex`（ADR-068 决策 1），demux 每条消息一次 `RLock`。写者优先的短暂读阻塞只在极高建流速率下可能可测；无基准确认前不改 |
+| R-4 队列保留量（已修） | `popLocked` 排空时保留底层数组；默认 `window=16` 时上界 16 槽，只有 `WithWindow(0)` + 排空 + 极小消息才会把一次洪峰的数组留到流结束（每槽约 32 B，不计入 `WithStreamMaxBytes`）。修法：`cap > maxRetainedQueueSlots`（1024）置 nil，否则截回 0 复用。用例 `TestRecvFlowDropsALargeQueueWhenItDrains` 同时钉住两半；`design.md` §12.3 补条目开销与收缩口径 |
+| R-5 一元语义（记录 + README） | 一元不派生 context、无常驻 watcher（ADR-058 决策 4），ctx 结束在 `Send` 入口与阻塞中的 `Receive` 里观察；直接使用 `NewClientStream` 放弃调用必须 `Close`，否则名额与路由占到 `Transport.Close`。README「已知限制」补一条，`connectnatsstreamclose` 已在编译期抓漏 `Close` |
+| 文档同步 | E-5 行改指两个用例；ADR-075 supersede ADR-067 决策 4 的释放机制；`design.md` §12.3 与 README 已知限制同步 |
+| 未改 | R-2/R-3 无代码改动；`publishFailures` 只写不读、`Shutdown` 不排空、`Transport.Close` 无超时等遗留不在本轮范围 |

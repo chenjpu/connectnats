@@ -2398,3 +2398,32 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **给 `randomToken` 的 panic 加 recover 并转成 `CodeInternal`**：CSPRNG 失败是进程级故障，`randomToken` 也在 NATS dispatch goroutine 上运行；把它降级成单个调用失败只会让不可信的令牌继续流向后续调用，并不恢复可信性。
 
 **后果与复查条件**：线协议、Go API、选项默认值均不变，`CHANGELOG` 不改、不发版本。新增用例：`TestUnaryCancelSurvivesCloseDuringSend`、`TestUnarySendRejectsAFinishedCall`、`TestUnaryResponseScalarHeadersAreStrict`、`TestUnaryResponseScalarHeadersAcceptSingles`、`TestUnaryDuplicateErrorCodeIsAProtocolError`、`TestFrameQueueCountsEveryDiscardedFrame`。复查条件：若一元发送改成异步队列（ADR-069 的边界），`sent` 与 `PublishMsg` 的先后关系变化，决定 1 必须重算；若 `crypto/rand.Text` 改为返回错误，`randomToken` 的失败语义按新签名重新裁决。
+
+---
+
+## ADR-075 接收队列排空后按阈值收缩，并修正 ADR-067 的请求体释放机制（supersede ADR-067 决策 4 的机制部分）
+
+**背景**：一份对照 v1.0.0 的外部评审提出五条（R-1 请求体释放被内嵌字段破坏、R-2 取消路由改持 `s.mu`、R-3 客户端路由改单把 `RWMutex`、R-4 队列排空不收缩、R-5 一元语义变化）。逐条按当前 `15d298c` 复核：R-1 的代码与测试在 `4529a4c` 已经落地，评审快照早于该提交；R-4 成立；其余三条是既定裁决，需要把复核结论写清楚，避免下一轮再被当成新发现。
+
+**事实**：
+
+1. `4529a4c` 之后 `Receive` 在 `c.request = nil` 之外，还用 `defer` 清空内嵌的 `c.requestData`（`unary_server.go:387-398`）；`TestUnaryReceiveReleasesTheRequestPayload` 断言 `requestData.raw == nil`。变异验证：删掉清零后该用例失败于 `requestData.raw still holds 2 bytes after Receive`，而 `TestUnaryReceiveClearsRequestPayload` 仍通过——旧断言只覆盖指针，这正是评审看到的现象。ADR-067 决策 4 的「`Receive` 仍然把指针置 nil 来丢弃载荷」与当前实现不符。
+2. `popLocked` 排空时把 `pending` 截回 0 但保留底层数组。默认 `window=16` 时深度上界只有 16 槽，问题只在 `WithWindow(0)`：`WithStreamMaxBytes` 只算 payload 字节，条目本身约 32 B 不计入，极小消息打满字节预算时数组可以远大于预算，并在排空后保留到流结束（只影响保留量，不影响峰值）。
+3. `cancelRoutes` 复用 `s.mu` 是 ADR-068 决策 2 的取舍。取消订阅不是 queue group（`server.go:251-253`），每个副本都要看到每条取消，但回调只做一次查表，临界区与注册/注销同级；能发取消的账号本来也能发请求，锁面没有新增。
+4. `routes` 用 `routesMu sync.RWMutex` 是 ADR-068 决策 1；demux 每条消息一次 `RLock`，写者优先造成的读阻塞只在极高建流速率下才可能可测。
+5. 一元不派生 context、没有常驻 watcher（ADR-058 决策 4），ctx 结束在 `Send` 入口与阻塞中的 `Receive` 里观察；直接使用 `NewClientStream` 放弃调用必须 `Close`，该契约在 ADR-058「做不到的部分」已写明，但 README 的已知限制没有重复。
+
+**决定**：
+
+1. 作废 ADR-067 决策 4 的机制表述：请求体内嵌保留，但释放必须同时清指针与内嵌字段。`TestUnaryReceiveClearsRequestPayload` 的断言补上 `requestData.raw == nil`，与 `TestUnaryReceiveReleasesTheRequestPayload` 一起钉住，前者覆盖真实调用路径，后者覆盖单元路径。
+2. `popLocked` 排空时若 `cap(pending) > maxRetainedQueueSlots`（1024）则置 nil，否则截回 0 保留复用；新增 `TestRecvFlowDropsALargeQueueWhenItDrains` 同时钉住「大数组丢弃」与「小数组复用」两半。`design.md` §12.3 补条目开销与收缩口径。
+3. R-2/R-3 不改：ADR-068 的复查条件（并发 attach 很高且出现可测争用）仍未满足，本轮没有 profile 或基准证据，按「不凭直觉改锁」处理。
+4. R-5 不改代码，README「已知限制」补一条底层接口的 `Close` 义务与一元 ctx 的观察点。
+
+**已否决**：
+
+- **每次排空都置 nil**：小队列会每来一条重新分配，ADR-062 去掉的正是这种反复分配；阈值让小数组继续复用。
+- **给 `cancelRoutes` 单独加一把锁**：ADR-068 已否决（`unaryLive` 与它必须同时变动），本轮也没有新的争用证据。
+- **按条目字节数而不是槽数设阈值**：阈值只需挡住「一次洪峰留下的数组」，1024 槽约 32 KiB；按字节算只多一层换算和一个可调参数。
+
+**后果与复查条件**：线协议、Go API、选项默认值均不变，`CHANGELOG` 不改、不发版本。`BenchmarkBidiPingPong` 的队列深度恒为 1，不会触发收缩，预算 42 / 2570 B 不变。复查条件：若 `WithWindow(0)` 的真实 profile 显示收缩后的重新分配成为热点，再调阈值或改成按字节计算；若 ADR-068 的复查条件被真实部署满足，重新评估 R-2/R-3。

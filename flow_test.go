@@ -240,6 +240,47 @@ func TestRecvFlowCompactsInsteadOfGrowing(t *testing.T) {
 	}
 }
 
+// TestRecvFlowDropsALargeQueueWhenItDrains pins both halves of the retention
+// rule: an array sized by a one-off burst is released once the queue empties,
+// while a small one keeps its slots so a stream that drains repeatedly does not
+// reallocate on every message (ADR-075).
+func TestRecvFlowDropsALargeQueueWhenItDrains(t *testing.T) {
+	t.Parallel()
+	flow := newRecvFlow(0, 0, 1)
+	burst := maxRetainedQueueSlots + 1
+	for i := 0; i < burst; i++ {
+		if err := flow.admitLocked(int64(i+1), []byte{byte(i)}, false); err != nil {
+			t.Fatalf("admit %d: %v", i+1, err)
+		}
+	}
+	if slots := cap(flow.pending); slots <= maxRetainedQueueSlots {
+		t.Fatalf("burst left %d slots, want more than %d for the case to be meaningful",
+			slots, maxRetainedQueueSlots)
+	}
+	for i := 0; i < burst; i++ {
+		flow.popLocked()
+	}
+	if got := cap(flow.pending); got > maxRetainedQueueSlots {
+		t.Fatalf("drained queue kept %d slots, want at most %d", got, maxRetainedQueueSlots)
+	}
+	if flow.queuedLocked() != 0 || flow.bytes != 0 {
+		t.Fatalf("queue after drain = %d messages, %d bytes; want 0, 0", flow.queuedLocked(), flow.bytes)
+	}
+
+	small := newRecvFlow(0, 0, 1)
+	for i := 0; i < 8; i++ {
+		if err := small.admitLocked(int64(i+1), []byte{byte(i)}, false); err != nil {
+			t.Fatalf("small admit %d: %v", i+1, err)
+		}
+	}
+	for i := 0; i < 8; i++ {
+		small.popLocked()
+	}
+	if got := cap(small.pending); got < 8 {
+		t.Fatalf("small drained queue kept %d slots, want its 8 slots reused", got)
+	}
+}
+
 // TestRecvFlowStartSeqAfterEmbeddedMessage pins the open-frame case: when the
 // first message rode on open it occupies sequence 1, so msg frames start at 2,
 // and the compression flag survives the queue.
