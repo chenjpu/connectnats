@@ -2665,3 +2665,35 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **后果与复查条件**：Go API、线协议、选项默认值均不变，`CHANGELOG` 不动、不发版本。可见行为变化集中在更严格的一侧：非 token 的 compressor 名在构造期失败；非 token 的 accept-encoding 元素与空 subject token 被拒绝；关停窗口内的请求由静默改为 `Unavailable`；32 位平台上超大计数器饱和而不是变负。`#58` 会让 header 副本与 end-stream 正文在 CR/LF/NUL 处不同（正文保留原文），这是有意的降级口径。复查条件：若将来公开计数器改为 64 位，删除 `saturateInt`；若 codec 契约允许取消，`#5` 的用例继续作为回归；若 `Transport.Shutdown` 的 ctx 语义调整，`poolDone` 的等待策略与注释一起改。
 
 **证据**：`TestClientCleanEndDrainsQueuedResponsesWithCancelAwareCodec`（`#5`）；`TestHeaderList`/`TestSetHeaderListRejectsNonToken` 与 `TestMountRejectsInvalidOptions` 的新 compressor 用例（`#29`）；`TestRejectClosedAnswersBothForms`（`#72`）；`TestEndStreamDuplicateCanonicalTrailerKey`（`#44`）；`TestTruncateUTF8MakesHeaderValue`（`#58`）；`TestTruncateLogValueBudget`（`#66`/`#67`）；`TestSplitProcedure` 新增空 token 用例（`#76`）；`TestUnaryConcurrentSendIsRejected`（`#80`）；`TestEnvelopeValidationMatchesBothForms` 更新了 token 错误消息（`#29`）。
+
+---
+
+## ADR-082 外部深审复核：一元终止竞态、请求压缩标志、帧式 unary 判定与队列容量上界
+
+**背景**：一份针对 `f2f4e4b` 的外部深审提出 3 条 P1 与 3 条 P2；报告自身声明未运行 `go test`/`-race`/`vet`/Benchmark。逐条对照代码，并用真实 ACL 账号与真实 `max_subscriptions` 写临时探针验证后：四处成立、一处部分成立、一处不成立。
+
+1. 一元客户端终止状态机的两个窗口（P1-02）。`onContextDone` 先 `publishCancel` 再置 `terminal`：`publishCancel` 因 `sent` 尚未置位而直接返回、不消费令牌，随后 `Send` 在发布后的复查里读到 `terminal == false`（`unary_client.go:366`），请求已上线但取消永不发布。`Receive` 又在解锁后才进 `onContextDone`，`deliver` 可在间隙写入 `received`，随后 `terminal` 被置成 ctx 错误，已到达的响应被丢弃，与 `444-445` 的「响应优先」注释相反。
+2. 一元服务端请求的 `Connect-Compressed` 用 `singleHeaderValue` 读取（P2-01）。该 helper 把重复值读成缺失；压缩体因此绕过解压（proto 解码失败报 `InvalidArgument`），未压缩体标 `true` 则被接受。帧式 `open` 与一元响应路径都用 `headerBool`，只有这里宽松。
+3. 帧式 `open` 的 unary 拒绝按 `req.streamType` 判定（P2-02），而不是注册表 `spec.StreamType`。声明 `server` 可让注册为 unary 的方法走帧式并被正常服务；声明 `unary` 会让注册的 server 流方法被错误拒绝。`protocol.md` §5.3 明写注册表为权威。
+4. `WithWindow`/`WithReadBuffer` 只有下界（P2-03）。`window + controlSlack`、`readBuffer + controlSlack` 在 32 位 int 上溢出为负，`make(chan, 负数)` 直接 panic；`poolQueueCapacity` 直接把 `readBuffer` 当 channel 容量。
+5. Mount 的订阅拒绝检测（P1-01）：报告称健康池会掩盖 ACL 拒绝，机制描述正确，但复现路径不成立。`poolRejection` 的 `errors.Is(current, previous)` 只解 `current` 的链；nats.go 的 ACL 拒绝是 `fmt.Errorf("%w: %s", ErrPermissionViolation, ne)` 包装体，上一条也是包装体，两个权限错误永不相等，本次拒绝仍落入第二段 switch 并报 `PermissionDenied`。真实缺口只在 `max_subscriptions`：`processTransientError(ErrMaxSubscriptionsExceeded)` 存的是裸哨兵，`errors.Is` 成立，池健康即放行，方法/取消订阅虽被拒也不报错。
+
+**决定**：
+
+1. **一元终止状态机收进一个临界区**。`Receive` 在已持锁的循环里同时检查 `received` 与 `terminal`；`ctx` 结束时在同一次持锁内置 `terminal`/`terminalErr` 并 `signalLocked`，解锁后才 `publishCancel` 与 `cleanup`；删除 `onContextDone`。这样 `deliver` 与终止在同一把锁下二选一，且 `Send` 的发布后复查一定能看到终止态并补发取消。
+2. **请求压缩标志严格读取**。`newServerUnaryCall` 改用 `headerBool`：重复或非布尔值为 `CodeInternal`，与帧式 `open`、一元响应一致；解析失败走 `cancel()` 清理已构造的 context。
+3. **注册表判定形态**。`dispatch` 的 unary 拒绝改判 `spec.StreamType`；未注册方法仍由 `req` 构造 `spec`，行为不变。`protocol.md` §5.3 的拒绝条件同步改为「注册表（未知 procedure 时为声明值）为 unary」。
+4. **队列容量上界**。新增 `maxBufferCount = maxFrameWindow - controlSlack`（2^31 - 9），`validateBuffers` 拒绝超过它的 `window` 与 `readBuffer`，两个选项的注释写明原因。`maxConcurrent` 不改：`callLimiter` 是 0 字节元素的 channel，容量再大也不分配缓冲区，且 `warnLargeMemoryBudget` 已用 int64 夹取。
+5. **P1-01 记录为已知限制，不改探针**。方法/取消订阅是队列组订阅，探针消息可能被同组其它副本取走，`Delivered()` 无法可靠判定；池探针的结论只覆盖池本身。`design.md` §6.1 写明该边界与 ACL 仍能报出的原因，复查条件沿用 ADR-076。
+
+**已否决**：
+
+- **为 P1-02 造一个失败前用例**：两个窗口都落在两次函数调用之间，没有可注入的钩子；阻塞 codec 只能停在 `PublishMsg` 之前，那是 ADR-074 F-1 已覆盖的大窗口。修复以锁内不变量为准，回归靠全量 `-race` 与终止路径用例。
+- **把 `previous` 的包装体解链后比较**：仍只能区分「不同 subject 的 ACL 拒绝」，无法知道本次方法订阅是否被拒；真正的判据是每订阅错误，而 nats.go 不提供。
+- **调低 `maxFrameWindow` 以限制内存**：那会改变线协议接受范围与容量策略，属于独立裁决；本 ADR 只阻止溢出，不评估 2 GiB 窗口是否合理。
+- **给 `maxConcurrent` 加同样的上界**：它不参与 channel 缓冲分配，加一个与实现无关的魔法数只会让配置更难解释。
+- **把对端 `Connect-Window` 夹到本地上界**：本地队列容量取自本地选项（`serverQueueCapacity`/`clientStream` 都读 `opts`），对端窗口只喂发送信用，不参与 `make(chan, ...)`。
+
+**后果与复查条件**：Go API、线协议、选项默认值不变，`CHANGELOG` 不动、不发版本。可见行为变化四处：`window`/`readBuffer` 超过 2^31-9 由「构造成功后在建流时 panic」变为「构造失败」；帧式 unary 拒绝、以及「注册为流方法却被声明为 unary」的判定改为按注册表；一元请求的重复/非布尔 `Connect-Compressed` 由「读成未压缩」变为 `Internal`。P1-01 的静默放行仍是已知限制，只在「连接已满 + 腾出一个槽 + 此前已有 `max_subscriptions` 错误」时可达。复查条件：若 `nats.go` 提供每订阅可读的拒绝原因，删除池探针并直接按订阅判定，同时关闭 P1-01；若 32 位平台不再支持，`maxBufferCount` 可放宽；若 `Connect-Window` 的语义从「un-consumed 条数」改为其它单位，队列容量公式与本上界一起改。
+
+**证据**：`TestUnaryRequestCompressedFlagIsStrict`（重复与非布尔值；修前两者都被当作未压缩并成功响应）；`TestServerRejectsFrameOpenForRegisteredUnaryDeclaredAsStream` 与 `TestServerServesRegisteredServerStreamDeclaredAsUnary`（修前前者放行 handler、后者回 `Unimplemented`）；`TestMountRejectsInvalidOptions` 新增两个超上界用例（修前构造成功，`NewClientStream` 时 panic）；`TestServerRejectsFrameUnaryOpen` 保持通过；P1-02 无失败前用例，`TestUnaryCancelSurvivesCloseDuringSend`、`TestClientInvariantsAcrossTerminationPaths`、`TestClientInvariantsUnderConcurrentTermination` 与全量 `-race` 作回归。

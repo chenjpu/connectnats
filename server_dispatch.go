@@ -76,10 +76,14 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 	}
 	singleRequest := spec.StreamType == connect.StreamTypeUnary ||
 		spec.StreamType == connect.StreamTypeServer
-	if req.streamType == connect.StreamTypeUnary {
-		// Unary is a single-message call. A frame-based unary open is not a
-		// shape this package serves, so reject it instead of running the
-		// handler and returning a frame response nothing will read.
+	if spec.StreamType == connect.StreamTypeUnary {
+		// Unary is a single-message call. The registered Spec decides the shape,
+		// not the declared Connect-Stream-Type (protocol.md §5.3): a client that
+		// declares another type for a registered unary method still gets the
+		// rejection, and one that declares unary for a registered stream method
+		// is served. A frame-based unary open is not a shape this package
+		// serves, so reject it instead of running the handler and returning a
+		// frame response nothing will read.
 		s.rejectOpen(msg, errorf(
 			connect.CodeUnimplemented,
 			"unary calls use the single-message form",

@@ -45,6 +45,14 @@ const (
 	// The data window bounds msg frames; cancel, ping, credit, and close-send
 	// still have to fit even when the window is full.
 	controlSlack = 8
+
+	// maxBufferCount is the largest value WithWindow and WithReadBuffer accept.
+	// Every per-stream queue holds window or readBuffer messages plus
+	// controlSlack, and the sum must stay a positive int on every platform: with
+	// a 32-bit int, maxFrameWindow + controlSlack wraps negative and
+	// make(chan, negative) panics. maxFrameWindow is also the largest window a
+	// peer may advertise, so it bounds the useful value as well.
+	maxBufferCount = maxFrameWindow - controlSlack
 )
 
 // Option configures a client transport or a mounted service. Options that only
@@ -288,8 +296,14 @@ func (o *options) validateBuffers() error {
 	if o.window < 0 {
 		return errors.New("connectnats: window must not be negative")
 	}
+	if o.window > maxBufferCount {
+		return fmt.Errorf("connectnats: window must not exceed %d", maxBufferCount)
+	}
 	if o.window == 0 && o.readBuffer < 1 {
 		return errors.New("connectnats: read buffer must be positive when the window is unlimited")
+	}
+	if o.readBuffer > maxBufferCount {
+		return fmt.Errorf("connectnats: read buffer must not exceed %d", maxBufferCount)
 	}
 	if o.readMaxBytes < 0 || o.sendMaxBytes < 0 || o.headerMaxBytes < 0 || o.streamMaxBytes < 0 {
 		return errors.New("connectnats: size limits must not be negative")
@@ -616,7 +630,10 @@ func WithStreamMaxBytes(size int) Option {
 
 // WithWindow sets how many un-consumed messages this side is willing to buffer
 // for one stream. Zero disables the count window and is intended for benchmark
-// experiments; it requires WithStreamMaxBytes. Default 16.
+// experiments; it requires WithStreamMaxBytes. Default 16. A value above the
+// implementation limit (2^31 - 1 minus the control-frame slack) is rejected at
+// construction, because queue capacities derived from it would overflow int on
+// 32-bit platforms.
 func WithWindow(size int) Option {
 	return optionFunc(func(settings *options) { settings.window = size })
 }
@@ -624,7 +641,8 @@ func WithWindow(size int) Option {
 // WithReadBuffer sets the capacity of the shared pool subscription's queue
 // (never below 256) and, when the window is unlimited (WithWindow(0)), the
 // per-stream data capacity. With a finite window the per-stream queue follows
-// the window instead. Default 1024.
+// the window instead. Default 1024. A value above the implementation limit is
+// rejected at construction for the same reason as WithWindow.
 func WithReadBuffer(size int) Option {
 	return optionFunc(func(settings *options) { settings.readBuffer = size })
 }

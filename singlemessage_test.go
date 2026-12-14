@@ -292,3 +292,33 @@ func TestUnaryDuplicateErrorCodeIsAProtocolError(t *testing.T) {
 	)
 	natstest.RequireCode(t, err, connect.CodeInternal)
 }
+
+// TestUnaryRequestCompressedFlagIsStrict pins the request-side counterpart of
+// TestUnaryResponseScalarHeadersAreStrict. Connect-Compressed selects whether
+// the request body is decompressed, so a repeated or non-boolean value is a
+// protocol error. Reading a repeat as absent used to hand a compressed body to
+// the protobuf decoder (reported as InvalidArgument) or accept an uncompressed
+// body falsely marked as compressed.
+func TestUnaryRequestCompressedFlagIsStrict(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	service := mountEcho(t, conn)
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	for _, testCase := range []struct {
+		name   string
+		values []string
+	}{
+		{"duplicate", []string{"1", "1"}},
+		{"non-boolean", []string{"true"}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			call := newRawUnaryCall(t, conn, testPingProcedure)
+			call.sendString("hello", func(h nats.Header) {
+				h[headerCompressed] = testCase.values
+			})
+			natstest.RequireCode(t, call.expectError(), connect.CodeInternal)
+			call.expectSilence()
+		})
+	}
+}

@@ -208,13 +208,22 @@ func newServerUnaryCall(s *Service, service string, spec connect.Spec, msg *nats
 		cancel:         cancel,
 		startedAt:      time.Now(),
 	}
+	// Connect-Compressed selects whether the body is decompressed, so it must be
+	// read strictly: a repeated or non-boolean value is a protocol error, not an
+	// absent flag. singleHeaderValue reads a repeat as absent, which would decode
+	// a compressed body as plain (or accept an uncompressed body marked "true").
+	compressed, _, err := headerBool(header, headerCompressed)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
 	// nats.go gives every delivery its own Msg and a private copy of the
 	// payload, and documents that both may be retained after the callback
 	// returns, so the request can be decoded straight out of the message.
 	// Copying it here made a second full copy of every request body.
 	call.requestData = streamMessage{
 		raw:        msg.Data,
-		compressed: singleHeaderValue(header, headerCompressed) == "1",
+		compressed: compressed,
 	}
 	call.request = &call.requestData
 	call.info = &connect.CallInfo{

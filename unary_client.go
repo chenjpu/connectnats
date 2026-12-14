@@ -441,12 +441,20 @@ func (c *unaryCall) Receive(msg any) (retErr error) {
 		case <-c.ctx.Done():
 		}
 		c.mu.Lock()
-		// A response that arrived together with the cancellation wins: the peer
-		// produced an answer, so report it instead of a local cancel.
+		// The check and the terminal transition share the lock with deliver, so
+		// a response that arrived while Receive was waiting is read below
+		// instead of being replaced by a local cancel. The terminal state is
+		// recorded before the cancel is published: a Send whose PublishMsg is
+		// still in flight sees it in its post-publish re-check and publishes the
+		// cancel this path could not send yet.
 		if !c.received && !c.terminal {
 			if err := c.ctx.Err(); err != nil {
+				c.terminal = true
+				c.terminalErr = contextError(err)
+				c.signalLocked()
 				c.mu.Unlock()
-				c.onContextDone()
+				c.publishCancel()
+				c.cleanup()
 				return contextError(err)
 			}
 		}
@@ -595,22 +603,6 @@ func (c *unaryCall) Close() error {
 	}
 	c.cleanup()
 	return nil
-}
-
-// onContextDone is the terminal path taken when the context ends while Receive
-// is waiting: it publishes the best-effort cancel, marks the call terminal, and
-// releases its route and slot. Receive reaches it directly, so no per-call
-// goroutine is needed to notice the context ending.
-func (c *unaryCall) onContextDone() {
-	c.publishCancel()
-	c.mu.Lock()
-	if !c.terminal {
-		c.terminal = true
-		c.terminalErr = contextError(c.ctx.Err())
-	}
-	c.signalLocked()
-	c.mu.Unlock()
-	c.cleanup()
 }
 
 // publishCancel publishes at most one best-effort cancellation. A call that

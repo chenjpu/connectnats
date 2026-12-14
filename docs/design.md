@@ -489,7 +489,7 @@ func (s *Service) Shutdown(ctx context.Context) error
 
 - 遍历 `server.Specs()`，按“服务子树”分组；
 - 每个服务一个 `QueueSubscribe(serviceSubject, queueGroup, callback)`；
-- 每个 `Service` 再建立一次实例级请求池 `ChanSubscribe(<inboxPrefix>.<instanceToken>.*.req)`，每调用用服务端生成的 `routeToken` 分发；**订阅足迹与并发无关**（ADR-029）。池在 `Mount` 内 flush 并比较前后 `LastError()`，被 ACL 或 `max_subscriptions` 拒绝时直接让 `Mount` 失败（`PermissionDenied` / `ResourceExhausted`），不在运行期静默挂起；若连接此前已带着同类拒绝，`LastError()` 无法区分「这次也失败」与「还是上次那条」，此时向池 subject 发布一条带随机 token 的探针并按 `Delivered()` 判定（ADR-076）；
+- 每个 `Service` 再建立一次实例级请求池 `ChanSubscribe(<inboxPrefix>.<instanceToken>.*.req)`，每调用用服务端生成的 `routeToken` 分发；**订阅足迹与并发无关**（ADR-029）。池在 `Mount` 内 flush 并比较前后 `LastError()`，被 ACL 或 `max_subscriptions` 拒绝时直接让 `Mount` 失败（`PermissionDenied` / `ResourceExhausted`），不在运行期静默挂起；若连接此前已带着同类拒绝，`LastError()` 无法区分「这次也失败」与「还是上次那条」，此时向池 subject 发布一条带随机 token 的探针并按 `Delivered()` 判定（ADR-076）；探针只覆盖池本身：方法/取消订阅走队列组，同组消息可能落到别的副本，`Delivered()` 无法判定，所以连接上已有 `max_subscriptions` 同哨兵错误时，池健康会放行一次实际缺了个别方法订阅的 `Mount`（ADR-082）。ACL 拒绝是包装错误，`errors.Is` 不与上一条匹配，本次失败仍会被报出；
 - **队列组名按服务加后缀**（`<queueGroup>-<service>`）：NATS 对一条消息只投递给「每个匹配的队列组」中的一个成员，如果两个服务的 subject 子树重叠（如 `acme.ping.>` 与 `acme.ping.v1.>`）而共用同一个队列组，消息会被其中一个订阅抢走，另一个服务即使才是真正的属主也收不到。按服务后缀后，每个重叠服务各收到一份副本，非属主静默丢弃（见 §6.2 第 1 步），既保留同一服务内的负载均衡，又不会互相抢消息；
 - 进程内维护 `map[fullSubject]connect.Spec`；
 - `dispatch` 先看消息是否带 `Connect-Frame`：带帧走 §6.2 的帧式 `open` 路径；不带帧是单消息一元，走 `dispatchUnary`（版本/过程/codec 校验 → 并发名额 → `Server.Call` → 恰好一条响应或错误响应），不生成 `routeToken`、不发 `ready`（`server_dispatch.go:35-39`、`unary_server.go`）；

@@ -324,6 +324,8 @@ func TestMountRejectsInvalidOptions(t *testing.T) {
 		{"wildcard inbox prefix", WithInboxPrefix("_INBOX.*")},
 		{"inbox prefix with a slash", WithInboxPrefix("_INBOX/a")},
 		{"negative window", WithWindow(-1)},
+		{"window above the implementation limit", WithWindow(maxBufferCount + 1)},
+		{"read buffer above the implementation limit", WithReadBuffer(maxBufferCount + 1)},
 		{"negative header limit", WithHeaderMaxBytes(-1)},
 		{"negative concurrency", WithMaxConcurrentCalls(-1)},
 		{"unknown send codec", WithSendCodec("thrift")},
@@ -594,6 +596,73 @@ func TestServerRejectsFrameUnaryOpen(t *testing.T) {
 	default:
 	}
 	call.expectSilence()
+}
+
+// TestServerRejectsFrameOpenForRegisteredUnaryDeclaredAsStream pins that the
+// registered Spec decides the shape, not the declared Connect-Stream-Type
+// (protocol.md §5.3): a client that declares server streaming cannot turn a
+// registered unary method into a framed call.
+func TestServerRejectsFrameOpenForRegisteredUnaryDeclaredAsStream(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	ran := make(chan struct{}, 1)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: connect.Spec{Procedure: testPingProcedure, StreamType: connect.StreamTypeUnary},
+		Handler: func(context.Context, connect.Spec, connect.ServerStream) error {
+			ran <- struct{}{}
+			return nil
+		},
+	})
+	service, err := Mount(conn, server)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawCall(t, conn, testPingProcedure, "server")
+	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
+	endErr, _ := call.expectEnd()
+	natstest.RequireCode(t, endErr, connect.CodeUnimplemented)
+	select {
+	case <-ran:
+		t.Fatal("handler ran for a frame-based open of a registered unary method")
+	default:
+	}
+	call.expectSilence()
+}
+
+// TestServerServesRegisteredServerStreamDeclaredAsUnary is the converse: the
+// declaration is authoritative only for an unknown procedure, so a registered
+// server-streaming method is served even when the peer declares unary.
+func TestServerServesRegisteredServerStreamDeclaredAsUnary(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: serverStreamSpec(),
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			return stream.Send(&wrapperspb.StringValue{Value: "pong:" + req.Value})
+		},
+	})
+	service, err := Mount(conn, server)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	call := newRawCall(t, conn, testServerStreamProcedure, "unary")
+	call.open(&wrapperspb.StringValue{Value: "hi"}, nil)
+	call.expect(frameReady)
+	message := call.expect(frameMsg)
+	if got := unmarshalString(t, message.payload); got != "pong:hi" {
+		t.Errorf("response = %q, want pong:hi", got)
+	}
+	call.expect(frameEnd)
 }
 
 func TestServerIgnoresInvalidReply(t *testing.T) {

@@ -306,7 +306,7 @@ close-send
   - 声明为 `client` / `bidi`：只由 `close-send` 结束。
 
   否则客户端按服务端流语义只发一条请求、不发 `close-send`，服务端按 `bidi` 处理会永久等待请求方向结束。
-- 声明为 `unary` 的帧式 `open` 不是本协议服务的形态：一元调用必须是单消息（§13.1），服务端 MUST 以 `Unimplemented` 拒绝该 `open`，不运行 handler。
+- 当注册表（未知 procedure 时为声明值）把调用判为 `unary` 时，帧式 `open` 不是本协议服务的形态：一元调用必须是单消息（§13.1），服务端 MUST 以 `Unimplemented` 拒绝该 `open`，不运行 handler。
 
 ### 5.4 压缩协商
 

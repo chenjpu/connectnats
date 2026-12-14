@@ -860,3 +860,18 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | R-5 一元语义（记录 + README） | 一元不派生 context、无常驻 watcher（ADR-058 决策 4），ctx 结束在 `Send` 入口与阻塞中的 `Receive` 里观察；直接使用 `NewClientStream` 放弃调用必须 `Close`，否则名额与路由占到 `Transport.Close`。README「已知限制」补一条，`connectnatsstreamclose` 已在编译期抓漏 `Close` |
 | 文档同步 | E-5 行改指两个用例；ADR-075 supersede ADR-067 决策 4 的释放机制；`design.md` §12.3 与 README 已知限制同步 |
 | 未改 | R-2/R-3 无代码改动；`publishFailures` 只写不读、`Shutdown` 不排空、`Transport.Close` 无超时等遗留不在本轮范围 |
+
+## 16. 外部深审复核：一元终止、压缩标志、帧式 unary 与容量上界（2026-12-14）
+
+来源：一份针对 `f2f4e4b` 的外部深审（3 条 P1 + 3 条 P2），报告声明未运行 `go test`/`-race`/`vet`/Benchmark。逐条对照代码，并用真实 ACL 账号与真实 `max_subscriptions` 临时探针验证。结论：P1-02、P2-01、P2-02、P2-03 成立并已修；P1-01 部分成立（机制属实，报告给的 ACL 复现路径不成立），记录为已知限制。裁决见 ADR-082。
+
+| 项 | 内容 |
+|---|---|
+| P1-02 一元终止竞态（成立，已修） | `onContextDone` 先 `publishCancel` 再置 `terminal`，`Send` 在 `unary_client.go:366` 的复查读到 false，请求上线后取消永不发布；`Receive` 解锁后才进终止路径，`deliver` 可在间隙置 `received`，响应被 ctx 错误覆盖。修法：检查与终止放入 `Receive` 已持锁的同一临界区，先置 `terminal` 再 `publishCancel`，删除 `onContextDone`。无失败前用例（窗口在两次函数调用之间），靠全量 `-race` 与终止路径用例回归 |
+| P2-01 一元请求压缩标志（成立，已修） | `unary_server.go:217` 用 `singleHeaderValue`，重复值读成缺失；压缩体绕过解压、未压缩体标 `true` 被接受。改用 `headerBool`，重复/非布尔值 `CodeInternal`，与帧式 `open`、一元响应一致。用例 `TestUnaryRequestCompressedFlagIsStrict`（修前两个子用例都成功响应） |
+| P2-02 帧式 unary 判定（成立，已修） | `server_dispatch.go:79` 按 `req.streamType` 拒绝，而 `protocol.md` §5.3 规定注册表权威。声明 `server` 可让注册 unary 方法走帧式并被服务；声明 `unary` 会让注册 server 流方法被拒。改为 `spec.StreamType`，未注册路径不变；§5.3 拒绝条件同步改写。用例 `TestServerRejectsFrameOpenForRegisteredUnaryDeclaredAsStream`、`TestServerServesRegisteredServerStreamDeclaredAsUnary` |
+| P2-03 容量上界（成立，已修） | `validateBuffers` 只有下界；`window/readBuffer + controlSlack` 在 32 位 int 上溢出为负，`make(chan, 负数)` panic；`poolQueueCapacity` 直接拿 `readBuffer` 当容量。新增 `maxBufferCount = maxFrameWindow - controlSlack`，两个选项超界即构造失败。`maxConcurrent` 不溢出：`callLimiter` 是 0 字节元素 channel。用例 `TestMountRejectsInvalidOptions` 新增两子项（修前构造成功、建流时 panic） |
+| P1-01 Mount 探针（部分成立，不改） | `flushMount` 只把 `poolSub` 交给 `poolRejection` 属实。但 ACL 复现不成立：nats.go 的权限错误是包装体，`errors.Is(current, previous)` 两个包装体永不相等，本次拒绝仍报 `PermissionDenied`（实测 Mount 失败）。真实缺口只在 `max_subscriptions`：`processTransientError` 存裸哨兵，`errors.Is` 成立，池健康即放行；触发需「连接已满 + 腾出一个槽 + 此前已有同类错误」。方法/取消订阅是队列组，探针可能落到别的副本，`Delivered()` 不可靠，故不改代码，`design.md` §6.1 与 ADR-082 记录边界 |
+| 报告事实核对 | 根包生产文件 32 个、测试文件 90 个（含 `example`/`tools`）属实；测试/基准/Fuzz 函数我数到 456（报告 457，差 1）；`README.md:261` 已有 Go 1.27.4 要求；nightly 浮动 `nats:2` 已在 `.github/workflows/nightly.yml:73-76` 注明为有意选择。报告未区分「机制存在」与「给定路径可复现」，P1-01 的定级偏高 |
+| 文档同步 | `protocol.md` §5.3 拒绝条件改为按注册表；`design.md` §6.1 写明池探针只覆盖池；ADR-082 追加在 `decisions.md` 末尾。线协议行为、Go API、选项默认值不变，`CHANGELOG` 不动 |
+| 门禁 | `gofmt -l .` 空、`go vet ./...` 空、`go test -race -count=1 ./...` 全绿（含 `TestDocumentationConsistency`、`TestBenchmarkBudgets`）；`example` 与 `tools` 子模块同跑 |
