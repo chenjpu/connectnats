@@ -43,6 +43,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -94,8 +95,17 @@ func (s *methodStats) record(d time.Duration, err error) {
 	if err != nil {
 		s.errors.Add(1)
 	}
-	if ns := int64(d); ns > s.max.Load() {
-		s.max.Store(ns)
+	if ns := int64(d); ns > 0 {
+		// Compare-and-swap, not Load-then-Store: with many workers a slower
+		// caller can otherwise read an old ceiling and store a smaller maximum
+		// over a larger one. Most calls are not a new maximum, so the first
+		// load ends the loop.
+		for {
+			old := s.max.Load()
+			if ns <= old || s.max.CompareAndSwap(old, ns) {
+				break
+			}
+		}
 	}
 	s.mu.Lock()
 	if err != nil && s.first == nil {
@@ -289,9 +299,15 @@ func run() error {
 	flag.Parse()
 
 	if *pprofAddr != "" {
+		listener, err := net.Listen("tcp", *pprofAddr)
+		if err != nil {
+			return fmt.Errorf("pprof listen on %s: %w", *pprofAddr, err)
+		}
+		log.Printf("pprof listening on %s", listener.Addr())
 		go func() {
-			log.Printf("pprof listening on %s", *pprofAddr)
-			_ = http.ListenAndServe(*pprofAddr, nil)
+			if err := http.Serve(listener, nil); err != nil {
+				log.Printf("pprof server stopped: %v", err)
+			}
 		}()
 	}
 
@@ -314,10 +330,10 @@ func run() error {
 	switch {
 	case *creds != "":
 		auth = "creds=" + *creds
-	case *token != "":
-		auth = "token"
 	case *user != "":
 		auth = "user=" + *user
+	case *token != "":
+		auth = "token"
 	}
 	fmt.Printf("connectnats loadgen: %d urls (%s), auth=%s, service=%s\n",
 		len(strings.Split(*urls, ",")), redact(*urls), auth, pingv1connect.PingServiceName)
@@ -450,10 +466,10 @@ func dial(urls, user, pass, creds, token string, onAsyncError func(error)) (*nat
 	switch {
 	case creds != "":
 		opts = append(opts, nats.UserCredentials(creds))
-	case token != "":
-		opts = append(opts, nats.Token(token))
 	case user != "":
 		opts = append(opts, nats.UserInfo(user, pass))
+	case token != "":
+		opts = append(opts, nats.Token(token))
 	}
 	return nats.Connect(urls, opts...)
 }

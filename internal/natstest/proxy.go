@@ -43,10 +43,11 @@ type Proxy struct {
 	listener net.Listener
 	wg       sync.WaitGroup
 
-	mu    sync.Mutex
-	delay time.Duration
-	cut   bool
-	conns map[net.Conn]struct{}
+	mu     sync.Mutex
+	delay  time.Duration
+	cut    bool
+	closed bool
+	conns  map[net.Conn]struct{}
 }
 
 // NewProxy starts a proxy in front of targetURL and registers its shutdown with
@@ -114,6 +115,11 @@ func (p *Proxy) Restore() {
 func (p *Proxy) Close() {
 	_ = p.listener.Close()
 	p.mu.Lock()
+	// Marking the proxy closed inside the same critical section that snapshots
+	// the connections is what makes the snapshot complete: an accept that
+	// already returned from Accept either registered before this lock (and is
+	// in live) or observes closed below and closes the connection itself.
+	p.closed = true
 	live := make([]net.Conn, 0, len(p.conns))
 	for conn := range p.conns {
 		live = append(live, conn)
@@ -133,12 +139,12 @@ func (p *Proxy) accept() {
 			return
 		}
 		p.mu.Lock()
-		cut := p.cut
-		if !cut {
+		stop := p.cut || p.closed
+		if !stop {
 			p.conns[conn] = struct{}{}
 		}
 		p.mu.Unlock()
-		if cut {
+		if stop {
 			_ = conn.Close()
 			continue
 		}
@@ -158,12 +164,12 @@ func (p *Proxy) handle(client net.Conn) {
 		return
 	}
 	p.mu.Lock()
-	cut := p.cut
-	if !cut {
+	stop := p.cut || p.closed
+	if !stop {
 		p.conns[upstream] = struct{}{}
 	}
 	p.mu.Unlock()
-	if cut {
+	if stop {
 		_ = client.Close()
 		_ = upstream.Close()
 		return

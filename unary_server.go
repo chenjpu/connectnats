@@ -107,10 +107,10 @@ type serverUnaryCall struct {
 	cancel context.CancelFunc
 
 	mu sync.Mutex
-	// requestData backs request; the pointer exists so Receive can drop the
-	// payload by clearing request while the struct itself stays reachable
-	// through the call. Pointing at a field of the same object adds no second
-	// allocation.
+	// requestData backs request. Keeping it inline avoids a second allocation
+	// per unary call; Receive clears the field itself, not only the pointer, so
+	// the request payload is released when it is taken rather than when the
+	// call ends.
 	requestData streamMessage
 	request     *streamMessage
 	received    bool
@@ -387,7 +387,15 @@ func (c *serverUnaryCall) Receive(msg any) error {
 	request := c.request
 	// Release the request payload as soon as it is taken: a large single-message
 	// request would otherwise stay reachable through the call until it ends.
+	// requestData backs request, so nil-ing the pointer is not enough; the field
+	// is cleared under mu once the decode below has read it, which also covers
+	// the decode-error paths.
 	c.request = nil
+	defer func() {
+		c.mu.Lock()
+		c.requestData = streamMessage{}
+		c.mu.Unlock()
+	}()
 	c.received = true
 	c.mu.Unlock()
 

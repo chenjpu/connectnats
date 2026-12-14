@@ -108,7 +108,7 @@ CumSum: sent 3, running total 6
 
 ```bash
 go run ./loadgen -url nats://127.0.0.1:4222 -duration 3m
-# 需要账号时用 -user/-pass、-creds 或 -token；也可以走 NATS_URL/NATS_USER/NATS_PASS
+# 需要账号时按 -creds > -user/-pass > -token 取一个；也可以用 NATS_URL/NATS_USER/NATS_PASS
 ```
 
 - `-concurrency 10,50,100`：每档的并发调用数；`-duration` 平均分给各档，预热另算。
