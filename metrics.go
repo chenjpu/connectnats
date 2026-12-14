@@ -125,10 +125,13 @@ func (s UnaryStage) String() string {
 // Callbacks are invoked from stream goroutines, possibly concurrently, but
 // never while the transport holds a stream lock. They must be fast and must not
 // block: a callback runs before the operation that reported it returns, so
-// blocking it stalls that operation. Calling Close or Send on the reporting
-// stream is safe; calling a method that waits for the same stream to make
-// progress (Receive, for example) deadlocks the caller. An active-stream gauge
-// can be derived by pairing StreamStarted with StreamEnded.
+// blocking it stalls that operation. On a server, the stream-opened callbacks
+// (StreamStarted) run on the NATS subscription callback that dispatches the
+// open frame, before the stream goroutine starts, so blocking them also delays
+// every later open on the same subscription. Calling Close or Send on the
+// reporting stream is safe; calling a method that waits for the same stream to
+// make progress (Receive, for example) deadlocks the caller. An active-stream
+// gauge can be derived by pairing StreamStarted with StreamEnded.
 //
 // A panic in a callback is recovered, logged as "connectnats: panic in
 // callback" with the callback name and stack, and counted; the stream or

@@ -159,9 +159,10 @@ func validateMicroReply(subject string) error {
 
 // targets resolves the service addressed by a control subject. A global verb
 // addresses every service in the Mount, a name addresses one, and name plus id
-// addresses this instance only. The identity check uses the same token that
-// roots the request-inbox pool, so a monitor cannot ask one instance to report
-// another instance's id.
+// addresses this instance only. The id compared here is microID, which is drawn
+// independently of the routing instanceID, so a monitor cannot learn the token
+// that roots the request-inbox pool by asking one instance to report another
+// instance's id.
 func (m *microServer) targets(tokens []string) []*microService {
 	switch len(tokens) {
 	case 2:

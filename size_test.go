@@ -117,6 +117,47 @@ func TestMountWarnsAboutLargeDefaultMemoryBudget(t *testing.T) {
 	}
 }
 
+// TestMountWarnsAboutUnboundedMemoryBudget pins the configurations that used to
+// skip the estimate entirely. With unlimited calls no finite total can be named,
+// so the warning says the budget is unbounded; with no count window the
+// per-stream byte budget is the bound, and a large one over few calls still
+// trips the threshold.
+func TestMountWarnsAboutUnboundedMemoryBudget(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		opts  []Option
+		wants string
+	}{
+		{
+			name:  "unlimited calls",
+			opts:  []Option{WithMaxConcurrentCalls(0), WithWindow(2)},
+			wants: "unbounded",
+		},
+		{
+			name:  "byte-only window",
+			opts:  []Option{WithWindow(0), WithStreamMaxBytes(2 << 30), WithMaxConcurrentCalls(4)},
+			wants: "memory budget",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			conn, _ := natstest.RunServer(t)
+			var log syncBuffer
+			opts := append([]Option{WithLogger(slog.New(slog.NewTextHandler(&log, nil)))}, testCase.opts...)
+			service, err := Mount(conn, connect.NewServer(), opts...)
+			if err != nil {
+				t.Fatalf("Mount: %v", err)
+			}
+			t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+			if got := log.String(); !strings.Contains(got, testCase.wants) {
+				t.Fatalf("Mount log has no %q warning:\n%s", testCase.wants, got)
+			}
+		})
+	}
+}
+
 // TestClientSendMaxBytes checks the client half of WithSendMaxBytes: a request
 // over the limit fails in Send before any frame is published, so the server
 // never sees the call, and the Transport still works for a later call.

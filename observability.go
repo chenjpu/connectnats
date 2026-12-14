@@ -55,9 +55,14 @@ type ServerInfo struct {
 }
 
 // ClientInfo is the transport-specific information attached to a client-side
-// connect.CallInfo.TransportInfo. The transport fills it when it opens the
-// stream, before the first request is published, and it never changes
-// afterwards.
+// connect.CallInfo.TransportInfo. A single-message unary call fills it when the
+// call opens, and it never changes afterwards. A streaming call fills StreamID,
+// ResponseSubject and ServerURL at open, but RequestSubject only when the
+// server's ready frame arrives: it is empty until then, and the read-loop
+// goroutine writes it (together with the enclosing CallInfo's Codec and
+// ResponseEncoding) after the open frame was published. Read the struct after
+// the call is established or after it ends; reading it while the stream is
+// still opening races with that write.
 type ClientInfo struct {
 	// StreamID is the token this transport generated for the call. A streaming
 	// client shares it with the server in the open frame; a single-message

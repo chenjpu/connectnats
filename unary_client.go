@@ -207,8 +207,12 @@ func (c *unaryCall) metricsEndInfo() StreamMetrics {
 	return info
 }
 
-// outcome is the terminal error reported to Metrics: nil for a call that
-// received its response, and the terminal error otherwise.
+// outcome is the terminal error reported to Metrics: the terminal error when
+// the call acquired one, nil for a call that received its response and was
+// never terminated locally, and an error otherwise. The terminal error wins on
+// purpose: a response that arrived but was followed by an abort or a Close
+// before the caller consumed it (or a decode failure) is reported as that
+// terminal error, not as a success.
 func (c *unaryCall) outcome() *connect.Error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

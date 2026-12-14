@@ -137,6 +137,8 @@ server := connect.NewServer(otelInterceptor, natsSpanAttributes)
 
 注意 `StreamID` 是"本次调用的标识"，不是安全凭据；不要在 span 属性里放 token、密码、消息体。
 
+客户端的字段并非都在打开时填好：一元调用一次性填完，流式调用的 `RequestSubject` 要等 `ready` 到达后才由读循环 goroutine 写入（同时改写同一 `CallInfo` 的 `Codec` 与 `ResponseEncoding`）。打开过程中读到的是空值，此时并发读取会与该写入构成数据竞争；等调用建立后或结束再读。
+
 ## 6. 开销
 
 单机 loopback，服务端与客户端同进程、broker 与本机同机，每次一元调用 400 次取 8 轮最小值：

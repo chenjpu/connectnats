@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connectproto"
 	"github.com/chenjpu/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/proto"
@@ -329,6 +330,27 @@ func TestMountRejectsInvalidOptions(t *testing.T) {
 				t.Fatal("want error, got nil")
 			}
 		})
+	}
+}
+
+// TestWithCodecsDefaultsSendCodecToFirst pins the documented contract: a caller
+// that replaces the codec list without naming a send codec gets the first entry,
+// instead of the "proto is not registered" error WithCodecs(JSON) used to raise.
+func TestWithCodecsDefaultsSendCodecToFirst(t *testing.T) {
+	t.Parallel()
+	opts, err := newOptions([]Option{WithCodecs(connectproto.NewJSONCodec())})
+	if err != nil {
+		t.Fatalf("newOptions(WithCodecs(json)): %v", err)
+	}
+	if opts.sendCodec != "json" {
+		t.Fatalf("sendCodec = %q, want json", opts.sendCodec)
+	}
+	// An explicit name still wins, so a typo is still a configuration error.
+	if _, err := newOptions([]Option{
+		WithCodecs(connectproto.NewJSONCodec()),
+		WithSendCodec("proto"),
+	}); err == nil {
+		t.Fatal("explicit unregistered send codec: want error, got nil")
 	}
 }
 

@@ -34,6 +34,9 @@ const (
 	msgDroppedMetadata = "connectnats: dropping unrepresentable response metadata"
 	msgShutdownResidue = "connectnats: shutdown timed out with calls still running"
 	msgMemoryBudget    = "connectnats: default memory budget is large"
+	// msgMemoryBudgetUnbounded reports a configuration whose receive budget has
+	// no upper bound at all: WithMaxConcurrentCalls(0) means unlimited calls.
+	msgMemoryBudgetUnbounded = "connectnats: receive budget is unbounded because the call limit is unlimited"
 	// msgPoolRejectionAmbiguous reports a pool subscription that received
 	// neither the probe nor a distinguishing error: nats.go reuses one sentinel
 	// per rejection class, so a second rejection compares equal to the first.

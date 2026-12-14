@@ -68,6 +68,11 @@ func (st *sendStall) expiredLocked() bool {
 // resetLocked stops the timer and clears the expired flag so the next blocked
 // Send waits a fresh timeout. It is safe when no timer is armed. The caller
 // must hold mu.
+//
+// Every send path calls this after awaitCredit returns, whether the send made
+// progress or gave up. A path that skips it leaves timer non-nil, and the next
+// awaitCredit then skips armLocked and can read a stale fired flag, reporting
+// ResourceExhausted without having waited a fresh timeout.
 func (st *sendStall) resetLocked() {
 	st.generation++
 	st.fired = false
@@ -82,6 +87,12 @@ func (st *sendStall) resetLocked() {
 // timeout returns CodeResourceExhausted naming peer instead of waiting on the
 // peer indefinitely; the call context still ends the wait first if it expires.
 // The caller must hold mu, and mu is held again on return.
+//
+// A nil return means this wait ended, not that credit is available: a broadcast
+// from another state change, or a spurious wakeup, also ends it. The caller must
+// re-check the window before publishing. A nil return also leaves the stall
+// timer armed; the caller stops it with sendStall.resetLocked once the wait made
+// progress or the send failed, so the next wait starts from a fresh timeout.
 func awaitCredit(mu *sync.Mutex, cond *sync.Cond, stall *sendStall, timeout time.Duration, peer string) error {
 	if timeout <= 0 {
 		cond.Wait()

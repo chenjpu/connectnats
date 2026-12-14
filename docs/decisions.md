@@ -2574,3 +2574,54 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **只给 `otel` 的 `CountUp` 加校验**：`server/` 是同一份 handler 逻辑的参考实现，两处必须一致，否则读者会抄到没修的那份。
 
 **后果与复查条件**：只影响 `example/` 子模块与 `example/README.md`；库的 Go API、线协议与选项默认值不变，主模块的 `CHANGELOG` 不动、不发版本。`loadgen` 的错误率口径变化只影响这个演示工具：只有异步错误的运行以前退出 0，现在会失败。复查条件：`protoc-gen-connect-go` 升级后删除 README 的 `Close` 说明，并给 `Sum` 流补上释放路径；nats.go 若改动默认重连策略，重新核对 README「运行」一节的说明；错误率口径再变时，flag 帮助、README、输出行与本 ADR 四处同步。
+
+---
+
+## ADR-080 文档与实现的十三处对齐：发送 codec 回退、上界估算与死状态
+
+**背景**：同一轮扫描里另有 13 条严重度偏低、但形状相同的问题：注释或规范承诺了一件实现不做的事。逐条按 `c979e0e` 复核后全部成立：
+
+1. `WithCodecs` 文档说「第一个 codec 是客户端未表达选择时的首选」，但 `sendCodec` 固定为 `proto`，于是 `WithCodecs(connectproto.NewJSONCodec())`——完全按文档写的最短配置——构造时报 `send codec "proto" is not registered`。
+2. `warnLargeMemoryBudget` 的注释说「先判断再相乘，极端取值不会溢出」，实现却是先 `window * effective` 再判溢出：乘积回绕成小正数时两个判断都为假，错误的「上界」被当成真值，恰好跳过这条告警。
+3. `ClientInfo` 的注释说字段在打开流时填好、之后不再变化。流式调用实际先用空 `RequestSubject` 构造，`ready` 到达后才在读循环 goroutine 上写入（同时改写同一 `CallInfo` 的 `Codec`/`ResponseEncoding`）：打开期间读到的是空值，并发读取还是数据竞争。
+4. `warnLargeMemoryBudget` 在 `window <= 0`、`readMaxBytes <= 0`、`maxConcurrent <= 0` 时直接返回，风险最高的三种配置反而一条日志都没有。
+5. `doc.go` 说 `NewTransport` 与 `Mount` 会记录一条警告，漏了 `opts.logger == nil` 时直接返回的前提，默认配置下用户什么也看不到。
+6. `LICENSE` 附录的版权行只有 `chenjpu`，没有作品名，仓库也没有 `NOTICE`，衍生分发时「Work」的范围只能靠猜。
+7. `Metrics` 的注释说回调在「stream goroutine」上执行。服务端的 `StreamStarted` 实际跑在 NATS 订阅回调上、早于 `go stream.run()`，阻塞它会拖住同一订阅上后续所有 open 的分发。
+8. `microServer.targets` 的注释宣称 id 校验用的是「roots the request-inbox pool」的 token。实际 `microID` 与 `instanceID` 是两次独立 `randomToken()`，这条注释描述了一个不成立的安全不变量。
+9. `awaitCredit` 成功返回 `nil` 时并不停表，定时器要靠调用方在「有进展」和「返回错误」两条路径上分别调 `resetLocked`；漏调一次就会让下一次等待跳过装表并读到上一轮的 `fired`，误报停滞。
+10. `awaitCredit` 的注释没写清返回值语义：`nil` 只代表这次等待结束（广播或虚假唤醒都会结束），不代表窗口已有空间。
+11. `unaryCall.outcome` 的注释说「收到响应即 nil」，实现是 `terminalErr` 优先：响应已投递、随后被 `Close` 或 decode 失败终止的调用会记成失败。
+12. `openRequest.declaredType` 只被写入、全仓库没有读取点，注释所说的「for diagnostics」并不存在。
+13. `docs/protocol.md` §4.2 把 `Connect-Stream` 列为 `open` 的必需头，§12 又声明该文档为规范性；实现却把缺失值静默填成 `"unknown"`。
+
+**决定**：
+
+1. **发送 codec 回退到列表首位**：新增非导出字段 `sendCodecSet`，只有 `WithSendCodec` 置位；`validateEncoding` 在元素校验之后，若调用方没指定就取 `codecs[0].Name()`。默认列表首位仍是 proto，因此默认值不变；显式指定的名字仍然严格校验，拼错还是报错。
+2. **先除后乘**：抽出 `perStreamBudget`，用 `window > math.MaxInt64/effective` 判断再相乘；每流上界同时取 `min(window × 有效上限, WithStreamMaxBytes)`，与 README 与 `design.md` §12.3 已有的公式一致。
+3. **文档写清两种时机**：一元调用一次性填好；流式调用的 `RequestSubject` 由读循环在 `ready` 后写入，建立后或结束后再读。`docs/observability.md` 同步一句。
+4. **三个「0」不再跳过估算**：`window == 0` 时用 `WithStreamMaxBytes`（`validateBuffers` 已要求它非零），`readMaxBytes == 0` 时用 `conn.MaxPayload()`，`maxConcurrent == 0` 时总量无上界，改打新消息 `connectnats: receive budget is unbounded because the call limit is unlimited` 并带上每流字节数。README 与 `production-deployment.md` 的表格同步。
+5. **补前提**：`doc.go` 写明只有配置了 `WithLogger` 才会有这条日志。
+6. **版权行补作品名**：`LICENSE` 附录改为 `Copyright 2026 chenjpu (connectnats-go)`，与源码头部的版权声明保持同一持有人与年份。
+7. **补服务端回调事实**：`Metrics` 注释写明服务端的流开始回调跑在订阅分发回调上，阻塞它同时拖慢同一订阅上的后续 open。
+8. **注释改成事实**：`targets` 说明比较的是独立生成的 `microID`，与路由 `instanceID` 不同源，因此发现流量拿不到 inbox token。
+9. **写明定时器所有权**：`awaitCredit` 说明成功后由调用方 `resetLocked` 停表；`resetLocked` 说明每条发送路径都必须调用，并写出漏调的后果。
+10. **写明返回值语义**：`awaitCredit` 说明 `nil` 只代表本次等待结束，调用方必须重新检查窗口后才能发布。
+11. **写明优先级**：`outcome` 说明 `terminalErr` 优先，并给出原因（响应已到但被本地终止或解码失败的调用应报失败）。
+12. **删除死字段**：去掉 `declaredType`，`validateOpen` 直接把解析出的字符串交给 `streamTypeFromToken`。
+13. **按规范收紧**：缺失或空的 `Connect-Stream` 返回 `InvalidArgument`。`protocol.md` §4.2/§12 早已如此规定，本包客户端也始终发送；收紧后实现与规范一致，异构实现不会对同一帧给出不同结论。
+
+**已否决**：
+
+- **把「发送 codec 必须是第一个」写成无条件覆盖**：会连显式 `WithSendCodec("proto")` 也静默改成列表首位，拼错的名字不再报错。
+- **把 `WithCodecs` 文档改成「列表必须包含 proto」**：与「第一个是首选」的承诺相反，还强迫只用一个 codec 的调用方多写一个选项；改实现比改承诺更小。
+- **在 `validateOpen` 里继续容忍缺失的 `Connect-Stream`**：规范声明它是必需头，容忍只会让「什么是合法帧」取决于对端实现；它虽然是诊断字段，但也是服务端日志与 `CallInfo.StreamID` 的关联键。
+- **把 `declaredType` 接进日志**：日志字段已由 `streamID`、`procedure`、`subject` 提供，多接一个字段只是再制造一次「看起来有诊断能力」的误解。
+- **给 `maxConcurrent == 0` 编一个假想上限参与估算**：没有依据的数字比一句「无上界」更容易被当成容量规划输入。
+- **把 `outcome` 改成「收到响应即成功」**：那会把解码失败和「响应到了但调用已被取消」记成成功，指标会掩盖真实失败。
+
+**后果与复查条件**：Go API 不变（新增的是非导出字段），线协议不变（收紧的是规范早已要求的头），选项默认值不变（默认列表首位仍是 proto），`CHANGELOG` 不动、不发版本。可见行为变化两处：`WithCodecs` 不含 proto 且未指定发送 codec 时，由「构造失败」变为「用第一个 codec」；`WithMaxConcurrentCalls(0)` 且配置了 logger 时新增一条 WARN。ADR-044 第 2 条中「`0`（不限）或无限窗口不参与估算」被本 ADR 取代，该 ADR 的其余决定不变。
+
+**证据**：`TestWithCodecsDefaultsSendCodecToFirst` 钉住回退与显式名字仍被校验；`TestValidateOpenFailures` 新增 `missing stream` 与 `empty stream` 两个用例；`TestMountWarnsAboutUnboundedMemoryBudget` 钉住「并发不限」与「只有字节窗口」两种配置的告警；`TestMountWarnsAboutLargeDefaultMemoryBudget` 与 `TestReadLimitAboveMaxPayloadWarns` 保持原口径。
+
+复查条件：若将来实现字节窗口（`design.md` §12.3 的 Q2），`perStreamBudget` 的估算要一并改；若协议改为允许 `Connect-Stream` 可选，`validateOpen` 与 `protocol.md` §4.2 必须同时改，否则规范与实现再次分叉；`LICENSE` 的持有人或首次发布年份变化时只改那一行，不要改成区间。

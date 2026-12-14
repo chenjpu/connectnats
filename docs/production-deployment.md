@@ -20,7 +20,7 @@
 | keepalive 对称 | 30s / 90s | 两侧同时开启；构造时校验 `timeout ≥ 2×interval`（ADR-034）；进程挂起超过 timeout 会断流 |
 | 调用上界 | 关闭 | **调用方不可信时必须两项都开**：默认没有时间上界，1024 个并发名额被占满后所有新调用返回 `ResourceExhausted`，而只发 `ping` 的对端不会触发 keepalive 超时。`WithMaxCallDuration(d)` 把服务端 handler ctx 收紧到 `min(客户端 deadline, d)`（一元与帧式同样套用，一元没带 `Connect-Timeout-Ms` 也套用）；`WithStreamIdleTimeout(d)` 回收「对端只保活、不推进」的帧式流。`d` 应明显大于正常帧间隔与调用时长。两者仅服务端生效，默认关闭 |
 | 并发预算 | 1024 | `WithMaxConcurrentCalls` 由一元与帧式共用，按最慢调用估，不要按 QPS 估 |
-| 内存上界 | 约 16 GiB（默认上界） | `WithMaxConcurrentCalls × WithWindow × 有效接收上限` 只是上界，不是常态；`Mount` 在 ≥1 GiB 时打 `connectnats: default memory budget is large`。内存敏感部署显式收窄并发或设置 `WithStreamMaxBytes` |
+| 内存上界 | 约 16 GiB（默认上界） | `WithMaxConcurrentCalls × min(WithWindow × 有效接收上限, WithStreamMaxBytes)` 只是上界，不是常态；`Mount` 在 ≥1 GiB 时打 `connectnats: default memory budget is large`，并发不限时改打 `connectnats: receive budget is unbounded because the call limit is unlimited`。内存敏感部署显式收窄并发或设置 `WithStreamMaxBytes` |
 | procedure 来源 | — | 不得把不可信输入直接当 procedure 名；缓存上限 4096，超限后退化为每次拼接（ADR-033） |
 | 指标回调 | — | 仍不建议 panic：panic 会被恢复、记 ERROR（含回调名与栈）并计数，调用继续；唯一例外是客户端构造期的 `StreamStarted`，会先清理再原样抛出 |
 | 入站数值上限 | `2^31-1` / `9223372036854` | 本实现拒绝 `Connect-Window > 2147483647` 与 `Connect-Timeout-Ms > 9223372036854`（约 292 年）；`open`/一元请求返回 `InvalidArgument`，`ready` 返回 `Internal`。这是实现安全上限，不是调优项；自研对端不要发送超过此范围的值 |

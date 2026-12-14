@@ -154,7 +154,7 @@ WithMicroDiscovery(MicroConfig{Version: "1.0.0"}) // NATS micro ($SRV) 发现，
 | `max_payload` | 1 MiB | NATS 服务端配置 | 发送方在发布前被 nats.go 拒绝，`ResourceExhausted` |
 | `WithReadMaxBytes` | 4 MiB | 本库 | 解压后超过即 `ResourceExhausted`；未压缩的消息按原始大小 |
 
-因此**有效接收上限 = `min(WithReadMaxBytes, conn.MaxPayload())`**。默认组合（4 MiB / 1 MiB）的实际上限是 1 MiB；要收 4 MiB 的消息，必须先调大服务端的 `max_payload`。`NewTransport`/`Mount` 在 `WithReadMaxBytes` 大于 `conn.MaxPayload()` 且设置了 `WithLogger` 时打一条 WARN，但不失败——服务端设置可能正要调整，静默截断比一行日志更意外。`Mount` 还会在 `WithMaxConcurrentCalls × WithWindow × 有效接收上限 ≥ 1 GiB` 时再打一条 `connectnats: default memory budget is large`：默认值约 16 GiB，这只是上界提示，不改变默认值，也不拒绝任何调用。
+因此**有效接收上限 = `min(WithReadMaxBytes, conn.MaxPayload())`**。默认组合（4 MiB / 1 MiB）的实际上限是 1 MiB；要收 4 MiB 的消息，必须先调大服务端的 `max_payload`。`NewTransport`/`Mount` 在 `WithReadMaxBytes` 大于 `conn.MaxPayload()` 且设置了 `WithLogger` 时打一条 WARN，但不失败——服务端设置可能正要调整，静默截断比一行日志更意外。`Mount` 还会在估算出的上界 ≥1 GiB 时再打一条 `connectnats: default memory budget is large`：默认值约 16 GiB，这只是上界提示，不改变默认值，也不拒绝任何调用。估算用下一段的每流上界乘以 `WithMaxConcurrentCalls`，三个「不限」的配置不再被跳过：`WithWindow(0)` 时用 `WithStreamMaxBytes`，`WithReadMaxBytes(0)` 时用 `conn.MaxPayload()`，`WithMaxConcurrentCalls(0)` 时总量没有上界，改打一条 `connectnats: receive budget is unbounded because the call limit is unlimited`。
 
 每流未消费字节上界 = `min(WithWindow × 有效接收上限, WithStreamMaxBytes)`；`WithStreamMaxBytes` 默认 0，表示只受窗口约束。默认窗口 16，因此每流约 16 MiB（服务端仍是默认 `max_payload` 时）；把 `max_payload` 提到 4 MiB 后是 64 MiB。服务端总量上界 ≈ `WithMaxConcurrentCalls × 每流上界`，默认 1024 时这个数字很大，是**上界而不是常态**：实际占用由发送与消费速率决定。内存敏感部署应显式收窄 `WithMaxConcurrentCalls` 或设置 `WithStreamMaxBytes`，不要依赖默认值。
 

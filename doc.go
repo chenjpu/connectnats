@@ -70,6 +70,7 @@
 //
 // The default receive limit is 4 MiB, but the effective limit is
 // min(WithReadMaxBytes, the server's max_payload), and NATS defaults max_payload
-// to 1 MiB. NewTransport and Mount log one warning when the configured limit
-// cannot be reached.
+// to 1 MiB. When a logger is configured with WithLogger, NewTransport and Mount
+// log one warning if the configured limit cannot be reached; without a logger
+// there is no log output.
 package connectnats

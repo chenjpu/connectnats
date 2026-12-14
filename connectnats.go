@@ -67,6 +67,7 @@ type options struct {
 	codecs            []connect.Codec
 	compressors       []connect.Compressor
 	sendCodec         string
+	sendCodecSet      bool // set only by WithSendCodec; see validateEncoding
 	sendCompression   string
 	compressMinBytes  int
 	readMaxBytes      int
@@ -253,6 +254,13 @@ func (o *options) validateEncoding() error {
 			return fmt.Errorf("connectnats: compressor %d is nil", i)
 		}
 	}
+	// WithCodecs documents the first codec as the one used when the caller does
+	// not choose. Without this fallback the default send codec stayed "proto",
+	// so WithCodecs(JSON) - a configuration that follows the documentation -
+	// failed with "send codec \"proto\" is not registered".
+	if !o.sendCodecSet {
+		o.sendCodec = o.codecs[0].Name()
+	}
 	if o.codec(o.sendCodec) == nil {
 		return fmt.Errorf("connectnats: send codec %q is not registered", o.sendCodec)
 	}
@@ -346,26 +354,46 @@ const memoryBudgetWarnBytes int64 = 1 << 30
 // calls x window 16 x 1 MiB max_payload) is roughly 16 GiB, which is easy to
 // read as "normal" and hard to notice until the process is under pressure.
 //
-// The estimate is deliberately an upper bound: window messages per stream at
+// The estimate is deliberately an upper bound: bytes one stream may hold at
 // the effective receive limit, times the number of calls that may exist at
 // once. It ignores the fact that most streams never fill their window, and it
 // is not an RSS prediction. Mount only warns; changing defaults in a preview
 // release would alter documented behavior without evidence.
+//
+// An unlimited count window, an unlimited per-message limit, or unlimited
+// concurrency used to skip the warning entirely, which left the riskiest
+// configurations silent. Each now contributes the smallest bound it can name:
+// the per-stream byte budget, the server's max_payload, and one warning that
+// the total is unbounded, respectively.
 func warnLargeMemoryBudget(conn *nats.Conn, opts *options) {
-	if opts.logger == nil || opts.maxConcurrent <= 0 || opts.window <= 0 || opts.readMaxBytes <= 0 {
+	if opts.logger == nil {
 		return
 	}
 	effective := int64(opts.readMaxBytes)
-	if maxPayload := conn.MaxPayload(); maxPayload > 0 && effective > maxPayload {
+	if effective <= 0 {
+		// One message is still bounded by the server's max_payload, which is the
+		// smallest honest estimate when the configured limit is unlimited.
+		effective = conn.MaxPayload()
+		if effective <= 0 {
+			return
+		}
+	} else if maxPayload := conn.MaxPayload(); maxPayload > 0 && effective > maxPayload {
 		effective = maxPayload
 	}
-	perStream := int64(opts.window) * effective
-	// Cap before multiplying so an extreme option value cannot overflow into a
-	// negative total that silently skips the warning.
-	if perStream <= 0 || perStream > math.MaxInt64/int64(opts.maxConcurrent) {
-		perStream = math.MaxInt64 / int64(opts.maxConcurrent)
+	perStream := perStreamBudget(opts, effective)
+	if opts.maxConcurrent <= 0 {
+		opts.logger.Warn(
+			msgMemoryBudgetUnbounded,
+			"perStreamBytes", perStream,
+			"effectiveReadMaxBytes", effective,
+		)
+		return
 	}
-	upper := perStream * int64(opts.maxConcurrent)
+	maxConcurrent := int64(opts.maxConcurrent)
+	if perStream > math.MaxInt64/maxConcurrent {
+		perStream = math.MaxInt64 / maxConcurrent
+	}
+	upper := perStream * maxConcurrent
 	if upper < memoryBudgetWarnBytes {
 		return
 	}
@@ -376,6 +404,30 @@ func warnLargeMemoryBudget(conn *nats.Conn, opts *options) {
 		"effectiveReadMaxBytes", effective,
 		"upperBoundBytes", upper,
 	)
+}
+
+// perStreamBudget is the largest number of bytes one call can hold at once:
+// the count window at the effective per-message limit, capped by the per-stream
+// byte budget. With no count window the byte budget is the only bound, and
+// validateBuffers requires one.
+func perStreamBudget(opts *options, effective int64) int64 {
+	var perStream int64
+	if window := int64(opts.window); window > 0 {
+		// Divide before multiplying so an extreme option value cannot overflow
+		// into a negative total that silently skips the warning.
+		if window > math.MaxInt64/effective {
+			perStream = math.MaxInt64
+		} else {
+			perStream = window * effective
+		}
+	}
+	if budget := int64(opts.streamMaxBytes); budget > 0 && (perStream <= 0 || budget < perStream) {
+		perStream = budget
+	}
+	if perStream <= 0 {
+		perStream = effective
+	}
+	return perStream
 }
 
 // codec returns the registered codec with the given name, or nil.
@@ -463,7 +515,8 @@ func WithQueueGroup(group string) Option {
 }
 
 // WithCodecs replaces the supported codecs. The first is preferred when a
-// client does not express a choice. Defaults to protobuf binary and JSON.
+// client does not express a choice, and it is also the send codec unless
+// WithSendCodec names another. Defaults to protobuf binary and JSON.
 func WithCodecs(codecs ...connect.Codec) Option {
 	return optionFunc(func(settings *options) {
 		settings.codecs = append([]connect.Codec(nil), codecs...)
@@ -479,9 +532,13 @@ func WithCompressors(compressors ...connect.Compressor) Option {
 }
 
 // WithSendCodec sets the codec used by a client for its first request. The
-// server's codec comes from the wire, so it ignores this option.
+// server's codec comes from the wire, so it ignores this option. Defaults to
+// the first codec in WithCodecs, i.e. protobuf binary unless that list changed.
 func WithSendCodec(name string) Option {
-	return optionFunc(func(settings *options) { settings.sendCodec = name })
+	return optionFunc(func(settings *options) {
+		settings.sendCodec = name
+		settings.sendCodecSet = true
+	})
 }
 
 // WithSendCompression sets the compression a client applies to its request

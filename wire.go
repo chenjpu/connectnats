@@ -159,7 +159,6 @@ type openRequest struct {
 	service        string
 	method         string
 	streamType     connect.StreamType
-	declaredType   string // raw Connect-Stream-Type, for diagnostics
 	codec          string
 	contentCoding  string
 	acceptEncoding []string
@@ -210,29 +209,27 @@ func (p openPolicy) validateOpen(f *frame, service, subject, reply string) (*ope
 	if err := decodeMetadata(f.header, headerRequestPrefix, headerResponsePrefix, requestHeader); err != nil {
 		return nil, err
 	}
-	streamID, _, err := f.string(headerStream)
+	streamID, ok, err := f.string(headerStream)
 	if err != nil {
 		return nil, err
 	}
-	if streamID == "" {
-		// Connect-Stream is required, but it is diagnostic only: a missing value
-		// costs nothing to tolerate and keeps logs usable.
-		streamID = "unknown"
+	if !ok || streamID == "" {
+		// protocol.md §4.2 lists Connect-Stream as required on open, and §12 makes
+		// that document normative. Accepting an empty value would let two
+		// implementations disagree about what a valid frame is, and the id is the
+		// correlation key that server logs and CallInfo.StreamID carry.
+		return nil, errorf(connect.CodeInvalidArgument, "%s is required on an open frame", headerStream)
 	}
-	declaredType, ok, err := f.string(headerStreamType)
+	streamType, _, err := f.string(headerStreamType)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		declaredType = ""
 	}
 	return &openRequest{
 		streamID:       streamID,
 		procedure:      procedure,
 		service:        service,
 		method:         method,
-		streamType:     streamTypeFromToken(declaredType),
-		declaredType:   declaredType,
+		streamType:     streamTypeFromToken(streamType),
 		codec:          codec,
 		contentCoding:  contentCoding,
 		acceptEncoding: acceptEncoding,

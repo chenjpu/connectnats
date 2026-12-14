@@ -197,6 +197,16 @@ func TestValidateOpenFailures(t *testing.T) {
 			code:   connect.CodeInvalidArgument,
 		},
 		{
+			name:   "missing stream",
+			mutate: func(h map[string][]string) { delete(h, headerStream) },
+			code:   connect.CodeInvalidArgument,
+		},
+		{
+			name:   "empty stream",
+			mutate: func(h map[string][]string) { h[headerStream] = []string{""} },
+			code:   connect.CodeInvalidArgument,
+		},
+		{
 			name:   "malformed procedure",
 			mutate: func(h map[string][]string) { h[headerProcedure] = []string{"acme.ping.v1.PingService/Ping"} },
 			code:   connect.CodeInvalidArgument,
