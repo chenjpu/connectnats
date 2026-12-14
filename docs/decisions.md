@@ -2344,3 +2344,32 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - 共用 `pump` 但用回调传终止策略：胶水成本不小于行数收益，且把两端不同的终止语义藏进闭包（ADR-059 已对 `poolSub` 作过同样判断）。
 
 **后果与复查条件**：这是一条「不做」的裁决，没有代码改动，行为与对外契约不变。若同类组合在后续功能里明显增多（足以摊薄类型本体），或某条终止路径本来就要重写，按当时的实际行数重新复算再决定；不在本条上追加例外。
+
+---
+
+## ADR-073 profile 复核：帧头内联与流池化只备案，共享 Transport 写进部署建议
+
+**背景**：1.0.0 发布后，对「本机 `example/server` + 5 节点 dev NATS 集群」的 100 并发压测抓了客户端与服务端各 30 秒 CPU profile 与一次堆采样，目的是回答「还有没有值得动的性能项」。上一轮同类工作（ADR-059、ADR-060、ADR-061、ADR-067、ADR-068、ADR-069）都是按 `BenchmarkUnary` 的 alloc profile 逐项收敛，本次换到「真实调用形状 + 真实 NATS 路径」，需要重新判断三项候选的优先级。
+
+**事实**：2026-12-14，Windows 本机（i7-13700F，24 逻辑核），Go 1.27.4，nats.go v1.56.0。压测 180 秒、100 并发、四方法轮转，5 573 rps、1 003 214 次调用、0 错误。
+
+1. **CPU 没有库内热点**。服务端采样 17.5 s（约 0.58 核）：`connectnats` 合计 13.9%，其中 `serverStream.run` → `connect.Server.Call` → `callServer` 8.6%、protobuf `Marshal` 3.5%、`parseFrame` 3.4%、`Send` + `publishRawLocked` 5.2%；nats.go `flusher` 14.6%、`parse` 6.3%；`runtime.cgocall`（Windows 套接字）15.5%。客户端采样 38.9 s（约 1.30 核）：`connectnats` 9.3%，其中调用路径 9.0%、demux 2.2%。两侧用户态 mutex 竞争分别 1.2% 与 0.4%。
+2. **分配集中在 nats.go 解 header**。105 秒窗口内客户端累计分配约 3.53 GB、服务端约 2.87 GB；`readMIMEHeader` 占 20% / 29%，`DecodeHeadersMsg` 占 24% / 35%，流构造占 23% / 21.5%，`newFrameQueue` 占服务端 5%。存活堆约 12.6 MB / 3.5 MB，GC 未进前列（客户端 `gcDrain` 7.35%、`scanObject` 0.75%）。
+3. **根因是每帧都带 `Connect-Frame`**。`wire.go` 的 `newFrame` 给每个帧都建一个 header map，数据帧再加 `Connect-Seq`，因此每帧都是 HPUB，接收端必须解 header。四方法一轮 20 帧、线上 2 809 B，其中 14 帧是数据帧；Ping 239 B、Sum 790 B、CountUp 792 B、CumSum 988 B。
+4. **每调用构造成本**：一元 5 021 B/52 allocs；`clientStream` 720 B、`serverStream` 592 B、每流队列约 424 B（24 槽）。100 并发常驻约 216 KB，其中 `conn`/`opts` 两指针冗余合计 3.2 KB（1.5%）。
+5. **共享连接的形状不是库的问题**。压测器默认每个 worker 一条连接，100 并发 = 100 个 `Transport` = 772 个 goroutine，客户端 86% 的 CPU 花在 runtime 调度上；而基准里一个 `Transport` 带 32 条流可到 95k msgs/s、demux 只占 2.1%。用 `-conns` 把 100 并发压到 1/10/100 条连接上，结果见第 6 条。
+6. **共享连接不改变吞吐，但一条连接能跑满 100 并发**。同一档 100 并发、同一服务端，`-conns` 为 1 / 10 / 100（每档 60 s 测量 + 5 s 预热，均 0 错误）：6 509 / 5 079 / 6 666 rps；Ping p50 5.19 / 6.75 / 6.73 ms、p99 36.9 / 69.8 / 26.0 ms；CumSum p50 24.6 / 27.5 / 26.6 ms。三档都落在前两轮 100 并发（7 032 与 7 264 rps）的波动范围内，差异不能归因于连接数——瓶颈是到 dev 集群的路径延迟，不是客户端 goroutine 数。单连接承载 100 条并发流、0 错误、无 `DataLoss`，说明单 `Transport` 的 demux 在这个并发度下不是限制。
+
+**决定**：
+
+1. 方向 1（把数据帧的帧类型与序号内联进 payload，控制帧仍用 header）与方向 2（每调用流对象池化）只登记为候选，写入 `optimization-plan.md` §3.4，各自带硬触发与验收，不在 1.0.x 开工。方向 2 的优先级低于方向 1。
+2. 方向 3（共享 `Transport`）不改库：`example/loadgen` 新增 `-conns`，用同一档并发跑 1/10/100 条连接，把两种形状的差异钉成可复现数据；`production-deployment.md` §7 补一条部署建议，明确「按进程共享一个 `Transport`，不要每个 worker 一个」。A/B 的结论是**吞吐不变、收益在协程数与 broker 侧连接数**，因此这条建议按资源形状而不是 rps 表述。
+3. `example/loadgen` 入库：无编译期地址与凭据（`-url`/`-user`/`-pass`/`-creds`/`-token` 全部由命令行或环境变量提供，输出里的 userinfo 已脱敏），用法写进 `example/README.md`。压测工具本身不是库的 API 承诺。
+
+**已否决**：
+
+- **立刻改线协议**：当前 5.5k rps 只用 0.58 核、41 Mbit/s，瓶颈在到 dev 的网络路径而不是 CPU 或带宽；改协议要做 v2 协商、fuzz 覆盖「header 缺失/截断」、混版本兼容矩阵，收益（带宽 −15%、分配 −20%）与风险不成比例。
+- **给流做对象池**：复用要复位 `Once`/`cond`、重建队列、确认没有悬挂的路由引用，风险在正确性；收益集中在一元，长流场景摊薄后接近零，且 GC 7.35% 未到触发线。
+- **去掉每流 reader goroutine 换更少 goroutine**：那会把解码搬回 demux，一条慢流就会阻塞全池，是倒退。共享连接靠部署形状解决，不靠删 goroutine。
+
+**后果与复查条件**：本轮不改变 API、线协议、选项默认值与任何运行时行为；唯一的生产建议是部署形状，唯一的新代码是 `example/` 下的压测器。方向 1 的触发条件是「单核 <10k rps 且 CPU 已满」「WAN 带宽或流量成本成为约束」「单节点目标 >50k rps」三者之一；方向 2 的触发条件是「GC 稳定 >15% 且 p99 出现与 GC 相关的抖动」。两条都以真实部署 profile 为准，本机合成数据不算满足。届时按 `optimization-plan.md` §3.4 的验收项重新复算，不在本条上追加例外。

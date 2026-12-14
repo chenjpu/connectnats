@@ -158,6 +158,7 @@
 - 库**不关闭**传入的 `*nats.Conn`；连接所有权归调用方。`Transport.Close`/`Shutdown` 只退订并结束在飞调用。
 - **没有调用方身份**：`Connect-Req-*` 等身份 header 是普通 header，能发布到方法 subject 的客户端都能伪造；不要在 handler 里用它做授权。可信边界是 NATS 账号/ACL 与连接属性。取消同样不绑定调用者身份（§2.5）。
 - **容量按连接共享**：一个 `Transport` 只有一条 `*nats.Conn`、一条响应池订阅和一个 demux 协程。某条流的消费端不读、池队列被 `Dropped` 吃掉时，同一连接上的其他流会一起看到 `DataLoss`；需要隔离时按业务拆分连接与 `Transport`。单连接吞吐也受 nats.go 的读协程限制，不能靠增加并发突破。
+- **按进程共享一个 `Transport`**：`Transport` 是并发安全的（见 `transport.go` 的包注释），一个进程通常只需要一个实例承载全部客户端调用，不要每个 worker 或每次请求新建。2026-12-14 用 `example/loadgen -conns` 在同一服务端上对比 100 并发压 1 / 10 / 100 条连接：6 509 / 5 079 / 6 666 rps，Ping p50 5.19 / 6.75 / 6.73 ms——三档差异落在到远端集群的路径波动范围内，**共享连接不会让 rps 变高**；它的收益是少 N−1 套 nats.go 收发协程与调度开销（profile 里客户端 86% 的 CPU 花在 runtime 调度上），以及少 N−1 条 broker 连接，并且一条连接实测能承载 100 条并发流、0 错误。代价就是上一条的隔离性——需要按业务隔离丢包与背压时再拆连接，不要默认按并发拆。数据与口径见 [decisions.md](decisions.md) ADR-073。
 - **`Transport.Close()` 可能无限等待**：它等待全部在飞流释放，没有超时；对端或 handler 不结束时调用会一直阻塞。进程退出、滚动升级等有预算的场景用 `Transport.Shutdown(ctx)`。
 - **指标回调同步执行**：回调由处理该流的 goroutine 直接调用，`StreamEnded` 还在清理路径上；慢回调会拖住该流收尾。不要在回调里做阻塞 I/O。
 - TLS、账号、NKey/JWT、凭据轮换全部由 NATS 连接层负责，传输层不重复鉴权。
