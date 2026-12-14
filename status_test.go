@@ -143,6 +143,15 @@ func TestEndStreamMalformed(t *testing.T) {
 	requireCode(t, err, connect.CodeInvalidArgument)
 }
 
+// TestEndStreamDuplicateCanonicalTrailerKey pins the fail-closed handling of a
+// payload that spells one trailer name twice: keeping whichever JSON key was
+// visited last would make the decoded trailer depend on map iteration order.
+func TestEndStreamDuplicateCanonicalTrailerKey(t *testing.T) {
+	t.Parallel()
+	_, _, err := decodeEndStream([]byte(`{"metadata":{"X-A":["1"],"x-a":["2"]}}`))
+	requireCode(t, err, connect.CodeInternal)
+}
+
 func TestEncodeEndStreamLimit(t *testing.T) {
 	t.Parallel()
 	original := connect.NewError(connect.CodeNotFound, strings.Repeat("m", 200))

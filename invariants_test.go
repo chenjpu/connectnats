@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connectproto"
 	"github.com/chenjpu/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -690,5 +691,68 @@ func TestServerInvariantsWhenDrainingRequests(t *testing.T) {
 	if state := sampleServer(stream); state.pending != 0 || state.pendingBytes != 0 {
 		t.Errorf("pending = %d, bytes = %d, want an empty queue after the drain",
 			state.pending, state.pendingBytes)
+	}
+}
+
+// canceledContextCodec delegates to the binary proto codec but rejects the
+// decode once its context is canceled. Codecs are allowed to observe
+// cancellation, so the client must not cancel the call context while responses
+// that arrived before a clean end are still queued for Receive.
+type canceledContextCodec struct {
+	connect.Codec
+}
+
+func (c canceledContextCodec) Name() string { return "cancel-aware" }
+
+func (c canceledContextCodec) UnmarshalRead(ctx context.Context, src io.Reader, msg any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Codec.UnmarshalRead(ctx, src, msg)
+}
+
+// TestClientCleanEndDrainsQueuedResponsesWithCancelAwareCodec pins the contract
+// of clientStream.cleanup: a peer end stops the reader, but it must not cancel
+// the context that Receive still needs to decode the messages queued before the
+// end. A codec that honors cancellation turns the old ordering into
+// CodeInvalidArgument instead of delivering an already received response.
+func TestClientCleanEndDrainsQueuedResponsesWithCancelAwareCodec(t *testing.T) {
+	t.Parallel()
+	codec := canceledContextCodec{Codec: connectproto.NewBinaryCodec()}
+	stream, conn, _ := newInvariantClientStream(
+		context.Background(), t,
+		WithCodecs(codec),
+		WithSendCodec(codec.Name()),
+	)
+	absorbOpen(t, conn, stream)
+	// ready must echo the codec the client opened with, so it cannot use the
+	// helper that hardcodes proto.
+	publishMatrixFrame(t, conn, stream.respInbox, frameReady, func(headers map[string][]string) {
+		setHeaderInt(headers, headerProtocolVersion, protocolVersion)
+		setHeader(headers, headerCodec, codec.Name())
+		setHeader(headers, headerContentEncoding, encodingIdentity)
+		setHeaderInt(headers, headerWindow, 16)
+		setHeader(headers, headerRequestSubject, nats.NewInbox()+".srv.req")
+	}, nil)
+	eventually(t, 5*time.Second, "ready", func() bool {
+		return sampleClient(stream).ready
+	})
+	publishMatrixFrame(t, conn, stream.respInbox, frameMsg, func(headers map[string][]string) {
+		setHeaderInt(headers, headerSeq, 1)
+	}, marshalString(t, &wrapperspb.StringValue{Value: "queued"}))
+	publishMatrixFrame(t, conn, stream.respInbox, frameEnd, nil, nil)
+	eventually(t, 5*time.Second, "the end frame to terminate the stream", func() bool {
+		return sampleClient(stream).terminal
+	})
+
+	var got wrapperspb.StringValue
+	if err := stream.Receive(&got); err != nil {
+		t.Fatalf("Receive after a clean end: %v", err)
+	}
+	if got.Value != "queued" {
+		t.Fatalf("response = %q, want queued", got.Value)
+	}
+	if err := stream.Receive(&got); !errors.Is(err, io.EOF) {
+		t.Fatalf("Receive at the drained end = %v, want io.EOF", err)
 	}
 }

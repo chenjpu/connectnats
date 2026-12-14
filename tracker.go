@@ -43,6 +43,12 @@ type TestingT interface {
 type StreamTracker struct {
 	started atomic.Int64
 	ended   atomic.Int64
+	// live is maintained by the callbacks rather than computed from started
+	// and ended, so a reader sees one instant instead of two loads that a
+	// concurrent start or end can straddle. Without it an assertion can read
+	// started before a new stream and ended after it, and conclude that no
+	// stream is live while one is.
+	live atomic.Int64
 }
 
 // NewStreamTracker returns base with StreamStarted and StreamEnded counted by a
@@ -62,12 +68,14 @@ func NewStreamTracker(base Metrics) (Metrics, *StreamTracker) {
 	tracked := base
 	tracked.StreamStarted = func(info StreamMetrics) {
 		tracker.started.Add(1)
+		tracker.live.Add(1)
 		if base.StreamStarted != nil {
 			base.StreamStarted(info)
 		}
 	}
 	tracked.StreamEnded = func(info StreamMetrics, err *connect.Error) {
 		tracker.ended.Add(1)
+		tracker.live.Add(-1)
 		if base.StreamEnded != nil {
 			base.StreamEnded(info, err)
 		}
@@ -82,8 +90,9 @@ func (t *StreamTracker) Started() int64 { return t.started.Load() }
 func (t *StreamTracker) Ended() int64 { return t.ended.Load() }
 
 // Live reports Started minus Ended: the calls that were created or accepted and
-// have not released their resources yet.
-func (t *StreamTracker) Live() int64 { return t.Started() - t.Ended() }
+// have not released their resources yet. It reads one counter, so the value is a
+// single instant even while calls start and end concurrently.
+func (t *StreamTracker) Live() int64 { return t.live.Load() }
 
 // AssertNoLeaks fails the test if a stream started and never ended.
 //
@@ -106,15 +115,17 @@ func (t *StreamTracker) WaitNoLeaks(tb TestingT, timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
 	for {
 		// A single tracker cannot report more ends than starts, so a
-		// non-positive count means the streams are drained.
-		if t.Live() <= 0 {
+		// non-positive count means the streams are drained. One snapshot per
+		// iteration keeps the check and the failure message consistent.
+		live := t.Live()
+		if live <= 0 {
 			return
 		}
 		if !time.Now().Before(deadline) {
 			// Fatalf ends a real *testing.T, but a TestingT that only records
 			// the failure returns, so the loop must stop here as well.
 			tb.Fatalf("connectnats: %d stream(s) still live after %s (started %d, ended %d)",
-				t.Live(), timeout, t.Started(), t.Ended())
+				live, timeout, t.Started(), t.Ended())
 			return
 		}
 		time.Sleep(time.Millisecond)

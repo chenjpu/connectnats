@@ -38,3 +38,18 @@ func TestTruncateUTF8(t *testing.T) {
 		t.Fatalf("short message = %q, want unchanged", short)
 	}
 }
+
+// TestTruncateUTF8MakesHeaderValue pins the header copy: a handler message with
+// line breaks must not reach Connect-Error-Message as a multi-line value, where
+// nats.go would silently rewrite it and the header would disagree with the
+// end-stream body.
+func TestTruncateUTF8MakesHeaderValue(t *testing.T) {
+	t.Parallel()
+	got := truncateUTF8("first\r\nsecond\x00third")
+	if !validHeaderValue(got) {
+		t.Fatalf("truncateUTF8 = %q, want a header-safe value", got)
+	}
+	if want := "first  second third"; got != want {
+		t.Fatalf("truncateUTF8 = %q, want %q", got, want)
+	}
+}

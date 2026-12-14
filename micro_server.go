@@ -16,6 +16,7 @@ package connectnats
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -109,12 +110,19 @@ func (m *microServer) dispatch(msg *nats.Msg) {
 	for _, service := range m.targets(tokens) {
 		payload, err := encode(service)
 		if err != nil {
+			// One service whose answer cannot be encoded, for example a STATS
+			// document past max_payload, must not suppress the others: the
+			// caller would receive a short but apparently complete multi-
+			// response set. Only a failure of the connection itself means no
+			// later Respond can succeed.
 			m.opts.logMicroError(msg.Subject, err)
-			return
+			continue
 		}
 		if err := msg.Respond(payload); err != nil {
 			m.opts.logMicroError(msg.Subject, err)
-			return
+			if errors.Is(err, nats.ErrConnectionClosed) || errors.Is(err, nats.ErrConnectionDraining) {
+				return
+			}
 		}
 	}
 }
@@ -254,8 +262,8 @@ func (m *microServer) stats(service *microService) micro.Stats {
 			Name:           endpoint.info.Name,
 			Subject:        endpoint.info.Subject,
 			QueueGroup:     endpoint.info.QueueGroup,
-			NumRequests:    int(counters.requests),
-			NumErrors:      int(counters.errors),
+			NumRequests:    saturateInt(counters.requests),
+			NumErrors:      saturateInt(counters.errors),
 			LastError:      counters.lastError,
 			ProcessingTime: counters.processing,
 		}

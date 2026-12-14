@@ -30,7 +30,9 @@ func RequireCode(tb testing.TB, err error, want connect.Code) {
 		tb.Fatalf("natstest: want code %v, got nil error", want)
 	}
 	connectErr, ok := errors.AsType[*connect.Error](err)
-	if !ok {
+	if !ok || connectErr == nil {
+		// A typed nil stored in a non-nil interface satisfies ok but cannot be
+		// dereferenced; report it as the mismatch it is instead of panicking.
 		tb.Fatalf("natstest: want *connect.Error, got %T: %v", err, err)
 	}
 	if connectErr.Code() != want {

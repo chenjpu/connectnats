@@ -78,7 +78,12 @@ type unaryCall struct {
 	wake     chan struct{}
 	wakeOnce sync.Once
 
-	sent        bool
+	sent bool
+	// sending is set while a Send is between the single-use check and the
+	// publish. It rejects a concurrent second Send without publishing a second
+	// request; sent is not set early because publishCancel keys on it meaning
+	// "the request is on the wire".
+	sending     bool
 	cancelSent  bool
 	closed      bool
 	received    bool
@@ -172,7 +177,9 @@ func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryC
 			call.cleanup()
 		}
 	}()
-	t.opts.streamStartedFromConstructor(call.metricsInfo())
+	if t.opts.wantsStreamStarted() {
+		t.opts.streamStartedFromConstructor(call.metricsInfo())
+	}
 	constructed = true
 	return call, nil
 }
@@ -204,6 +211,10 @@ func (c *unaryCall) metricsEndInfo() StreamMetrics {
 		info.UnaryStage = UnaryStageCreated
 	}
 	c.mu.Unlock()
+	// A duplicate response is a peer protocol violation with no call-level
+	// effect, so it is counted where the frame path counts its own violations:
+	// StreamMetrics.ProtocolErrors.
+	info.ProtocolErrors = saturateInt(c.duplicateResponses.Load())
 	return info
 }
 
@@ -294,19 +305,32 @@ func (c *unaryCall) sendBlockerLocked() error {
 	return nil
 }
 
-// Send publishes the single request message. A second Send is a programming
-// error and fails without touching the wire.
+// Send publishes the single request message. A second Send, including one that
+// runs concurrently with the first, is a programming error and fails without
+// touching the wire.
 func (c *unaryCall) Send(msg any) error {
 	c.mu.Lock()
 	if err := c.sendBlockerLocked(); err != nil {
 		c.mu.Unlock()
 		return err
 	}
-	if c.sent {
+	if c.sent || c.sending {
 		c.mu.Unlock()
 		return errorf(connect.CodeInternal, "a single-message unary call accepts exactly one request message")
 	}
+	c.sending = true
 	c.mu.Unlock()
+
+	published := false
+	defer func() {
+		// Every early return releases the placeholder, so a failed Send leaves
+		// the call usable and a retry is judged on its own.
+		if !published {
+			c.mu.Lock()
+			c.sending = false
+			c.mu.Unlock()
+		}
+	}()
 
 	buffer := acquireEncodeBuffer()
 	// The buffer holds the payload until PublishMsg has copied it, so it is
@@ -324,8 +348,40 @@ func (c *unaryCall) Send(msg any) error {
 	if err != nil {
 		return err
 	}
-	// Eight slots cover the protocol headers above plus the usual timeout,
-	// accept-encoding, and one or two metadata entries without a grow.
+	header, err := c.requestHeader(stats)
+	if err != nil {
+		return err
+	}
+	if err := c.conn.PublishMsg(&nats.Msg{
+		Subject: c.subject,
+		Reply:   c.respInbox,
+		Header:  nats.Header(header),
+		Data:    payload,
+	}); err != nil {
+		return mapPublishError(err)
+	}
+	c.mu.Lock()
+	c.sent = true
+	c.sending = false
+	retryCancel := c.terminal && !c.cancelSent
+	if c.info != nil {
+		c.info.SendStats = stats
+	}
+	c.mu.Unlock()
+	published = true
+	// A Close, abort, or context end that ran while PublishMsg was in flight
+	// found sent still false and left the cancel token unused. The request is
+	// on the wire now, so this is the last chance to tell the peer to drop it.
+	if retryCancel {
+		c.publishCancel()
+	}
+	return nil
+}
+
+// requestHeader builds the headers of the single request message. Eight slots
+// cover the protocol headers plus the usual timeout, accept-encoding, and one or
+// two metadata entries without a grow.
+func (c *unaryCall) requestHeader(stats connect.MessageStats) (map[string][]string, error) {
 	header := make(map[string][]string, 8)
 	setHeaderValue(header, headerProtocolVersion, protocolVersionValue)
 	setHeaderValue(header, headerProcedure, c.procedureHeader)
@@ -349,31 +405,10 @@ func (c *unaryCall) Send(msg any) error {
 	}
 	if c.info != nil {
 		if err := encodeMetadata(c.info.RequestHeader(), headerRequestPrefix, header); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if err := c.conn.PublishMsg(&nats.Msg{
-		Subject: c.subject,
-		Reply:   c.respInbox,
-		Header:  nats.Header(header),
-		Data:    payload,
-	}); err != nil {
-		return mapPublishError(err)
-	}
-	c.mu.Lock()
-	c.sent = true
-	retryCancel := c.terminal && !c.cancelSent
-	if c.info != nil {
-		c.info.SendStats = stats
-	}
-	c.mu.Unlock()
-	// A Close, abort, or context end that ran while PublishMsg was in flight
-	// found sent still false and left the cancel token unused. The request is
-	// on the wire now, so this is the last chance to tell the peer to drop it.
-	if retryCancel {
-		c.publishCancel()
-	}
-	return nil
+	return header, nil
 }
 
 // Receive reads the single response message. It blocks until the response
@@ -624,5 +659,7 @@ func (c *unaryCall) cleanup() {
 	}
 	// StreamEnded runs after cleanupOnce completed: the callback may call Close,
 	// which re-enters cleanup, and sync.Once is not reentrant.
-	c.opts.streamEnded(c.metricsEndInfo(), c.outcome())
+	if c.opts.wantsStreamEnded() {
+		c.opts.streamEnded(c.metricsEndInfo(), c.outcome())
+	}
 }

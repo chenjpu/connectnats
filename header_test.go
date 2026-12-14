@@ -128,6 +128,25 @@ func TestHeaderList(t *testing.T) {
 	}); err == nil {
 		t.Fatal("headerList with inner whitespace: want error, got nil")
 	}
+	for _, value := range []string{"gzip\r\n", "gz\x00ip", "gzip\tbr"} {
+		if _, err := headerList(map[string][]string{
+			headerAcceptEncoding: {value},
+		}); err == nil {
+			t.Errorf("headerList(%q): want error, got nil", value)
+		}
+	}
+}
+
+// TestSetHeaderListRejectsNonToken pins the writer side: a registration that
+// would produce a list the peer cannot parse removes the header instead of
+// emitting it.
+func TestSetHeaderListRejectsNonToken(t *testing.T) {
+	t.Parallel()
+	headers := map[string][]string{headerAcceptEncoding: {"old"}}
+	setHeaderList(headers, []string{"gzip", "bad name"})
+	if _, ok := headers[headerAcceptEncoding]; ok {
+		t.Fatalf("setHeaderList kept a non-token element: %v", headers)
+	}
 }
 
 func TestCanonicalizeHeaders(t *testing.T) {

@@ -39,6 +39,9 @@ const (
 type Snapshot struct {
 	heap        uint64
 	descriptors int
+	// descriptorErr records why the descriptor count is unavailable when the
+	// cause is a failed measurement rather than a platform without the count.
+	descriptorErr error
 }
 
 // Take captures the baseline. It must run before testing.M.Run starts the
@@ -48,20 +51,27 @@ func Take() Snapshot {
 	settle()
 	var stats runtime.MemStats
 	runtime.ReadMemStats(&stats)
+	descriptors, descriptorErr := openDescriptors()
 	return Snapshot{
-		heap:        stats.HeapAlloc,
-		descriptors: openDescriptors(),
+		heap:          stats.HeapAlloc,
+		descriptors:   descriptors,
+		descriptorErr: descriptorErr,
 	}
 }
 
 // Check reports heap and descriptor/handle growth since the snapshot. It runs
 // one more GC first so unreachable memory and finalizer-closed descriptors are
 // not mistaken for leaks.
+//
+// A descriptor count that cannot be measured is an error, not a pass: the
+// path this gate exists for is exactly the one where a leak exhausts
+// RLIMIT_NOFILE, and at that point reading /proc/self/fd starts failing too. A
+// platform that never exposes a count reports no error and is skipped instead.
 func (s Snapshot) Check() error {
 	settle()
 	var stats runtime.MemStats
 	runtime.ReadMemStats(&stats)
-	descriptors := openDescriptors()
+	descriptors, descriptorErr := openDescriptors()
 	if os.Getenv("CONNECTNATS_TESTGATE_DEBUG") != "" {
 		fmt.Fprintf(
 			os.Stderr,
@@ -79,7 +89,18 @@ func (s Snapshot) Check() error {
 			))
 		}
 	}
-	if s.descriptors >= 0 && descriptors >= 0 {
+	switch {
+	case s.descriptorErr != nil:
+		reports = append(reports, fmt.Sprintf(
+			"open descriptor/handle baseline could not be measured: %v",
+			s.descriptorErr,
+		))
+	case descriptorErr != nil:
+		reports = append(reports, fmt.Sprintf(
+			"open descriptors/handles could not be measured at check time: %v",
+			descriptorErr,
+		))
+	case s.descriptors >= 0 && descriptors >= 0:
 		if grew := descriptors - s.descriptors; grew > descriptorSlack() {
 			reports = append(reports, fmt.Sprintf(
 				"open descriptors/handles grew from %d to %d (limit +%d)",

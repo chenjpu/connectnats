@@ -68,9 +68,18 @@ func RunServerWithOptions(tb testing.TB, configure func(*server.Options)) (*nats
 	if err != nil {
 		tb.Fatalf("natstest: new server: %v", err)
 	}
+	// NoLog discards everything the server says, including the reason a
+	// startup failed, which Start reports only through the logger. Capture the
+	// lines into a small ring so the ready timeout below can name the cause
+	// instead of reporting a generic timeout.
+	logs := &captureLogger{}
+	srv.SetLogger(logs, false, false)
 	go srv.Start()
 	if !srv.ReadyForConnections(readyTimeout) {
 		srv.Shutdown()
+		if tail := logs.tail(); tail != "" {
+			tb.Fatalf("natstest: server did not become ready within %v:\n%s", readyTimeout, tail)
+		}
 		tb.Fatalf("natstest: server did not become ready within %v", readyTimeout)
 	}
 	track(srv)
@@ -80,13 +89,52 @@ func RunServerWithOptions(tb testing.TB, configure func(*server.Options)) (*nats
 		untrack(srv)
 	})
 
-	conn, err := nats.Connect(srv.ClientURL())
+	// The returned connection must not reconnect on its own: tests shut a
+	// server down in the middle of a test on purpose, and a connection that
+	// keeps retrying in the background for up to two minutes would buffer
+	// publishes instead of failing them. A test that needs reconnect semantics
+	// connects itself.
+	conn, err := nats.Connect(srv.ClientURL(), nats.NoReconnect())
 	if err != nil {
 		tb.Fatalf("natstest: connect: %v", err)
 	}
 	tb.Cleanup(conn.Close)
 	return conn, srv
 }
+
+// startupLogLines bounds how many server log lines captureLogger keeps.
+const startupLogLines = 8
+
+// captureLogger keeps the tail of a test server's own log. Fatalf only records
+// and returns, which is what the nil logger behind NoLog does, so capturing the
+// reason for a failed start does not change the server's control flow.
+type captureLogger struct {
+	mu   sync.Mutex
+	last []string
+}
+
+func (l *captureLogger) record(format string, v ...any) {
+	line := fmt.Sprintf(format, v...)
+	l.mu.Lock()
+	l.last = append(l.last, line)
+	if len(l.last) > startupLogLines {
+		l.last = l.last[len(l.last)-startupLogLines:]
+	}
+	l.mu.Unlock()
+}
+
+func (l *captureLogger) tail() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.last, "\n")
+}
+
+func (l *captureLogger) Noticef(format string, v ...any) { l.record(format, v...) }
+func (l *captureLogger) Warnf(format string, v ...any)   { l.record(format, v...) }
+func (l *captureLogger) Errorf(format string, v ...any)  { l.record(format, v...) }
+func (l *captureLogger) Fatalf(format string, v ...any)  { l.record(format, v...) }
+func (l *captureLogger) Debugf(string, ...any)           {}
+func (l *captureLogger) Tracef(string, ...any)           {}
 
 // track records a running server. The goroutine removes it as soon as the
 // server actually stops, so LiveServers stays truthful even when a test shuts

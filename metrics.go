@@ -15,6 +15,7 @@
 package connectnats
 
 import (
+	"math"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -130,8 +131,11 @@ func (s UnaryStage) String() string {
 // open frame, before the stream goroutine starts, so blocking them also delays
 // every later open on the same subscription. Calling Close or Send on the
 // reporting stream is safe; calling a method that waits for the same stream to
-// make progress (Receive, for example) deadlocks the caller. An active-stream
-// gauge can be derived by pairing StreamStarted with StreamEnded.
+// make progress (Receive, for example) deadlocks the caller. For the same
+// reason, do not call Transport.Close or a Shutdown without a deadline from a
+// callback: they wait for the stream that is running the callback, so the wait
+// cannot end. An active-stream gauge can be derived by pairing StreamStarted
+// with StreamEnded.
 //
 // A panic in a callback is recovered, logged as "connectnats: panic in
 // callback" with the callback name and stack, and counted; the stream or
@@ -159,6 +163,20 @@ type Metrics struct {
 	// CreditBlocked runs each time Send has to wait because the peer's receive
 	// window is full. A Send that only waits for the handshake does not count.
 	CreditBlocked func(StreamMetrics)
+}
+
+// wantsStreamStarted reports whether the StreamStarted callback is set. Callers
+// on the dispatch path use it to skip building a StreamMetrics snapshot, which
+// reads SubscriptionCount under the service lock, when nobody would receive it.
+func (o *options) wantsStreamStarted() bool {
+	return o != nil && o.metrics.StreamStarted != nil
+}
+
+// wantsStreamEnded is wantsStreamStarted for StreamEnded. The release path also
+// computes the outcome and the reconnect verdict, so skipping the snapshot also
+// skips those.
+func (o *options) wantsStreamEnded() bool {
+	return o != nil && o.metrics.StreamEnded != nil
 }
 
 // streamStarted reports an accepted stream, if the callback is set. A panic is
@@ -227,9 +245,23 @@ func (e endSnapshot) apply(info StreamMetrics) StreamMetrics {
 	info.Duration = time.Since(e.startedAt)
 	info.OpenLatency = e.openLatency
 	info.SendWait = e.sendWait
-	info.DroppedMessages = int(e.dropped)
+	info.DroppedMessages = saturateInt(e.dropped)
 	info.ProtocolErrors = e.protocolErrors
 	return info
+}
+
+// saturateInt narrows an int64 counter to int without wrapping. The public
+// fields stay int, but on a 32-bit platform a counter past MaxInt32 would
+// otherwise turn negative and read as "no drops" or "no errors" on a dashboard.
+// The clamp is unreachable on 64-bit platforms.
+func saturateInt(value int64) int {
+	if value > math.MaxInt {
+		return math.MaxInt
+	}
+	if value < math.MinInt {
+		return math.MinInt
+	}
+	return int(value)
 }
 
 // isProtocolViolation reports a local frame, header, or state violation. DataLoss

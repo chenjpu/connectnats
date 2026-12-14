@@ -37,6 +37,16 @@ const (
 	testQuietTimeout  = 150 * time.Millisecond
 )
 
+// namedCompressor is a Compressor whose name is chosen by the test, for
+// exercising the construction-time name validation.
+type namedCompressor struct{ name string }
+
+func (c namedCompressor) Name() string { return c.name }
+
+func (namedCompressor) Compress(io.Writer) (io.WriteCloser, error) { return nil, nil }
+
+func (namedCompressor) Decompress(io.Reader) (io.ReadCloser, error) { return nil, nil }
+
 // rawFrame is one frame observed on a response inbox. status is non-empty when
 // the message was a NATS status message (no Connect-Frame), such as the 503 that
 // a publish gets when nothing is subscribed to its subject.
@@ -321,6 +331,9 @@ func TestMountRejectsInvalidOptions(t *testing.T) {
 		{"no codecs", WithCodecs()},
 		{"nil codec element", WithCodecs(nil)},
 		{"nil compressor element", WithCompressors(nil)},
+		{"compressor name with a space", WithCompressors(namedCompressor{name: "bad name"})},
+		{"compressor name with a comma", WithCompressors(namedCompressor{name: "bad,name"})},
+		{"empty compressor name", WithCompressors(namedCompressor{name: ""})},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -972,6 +985,59 @@ func TestServerCompressedRoundTrip(t *testing.T) {
 		t.Errorf("response = %q, want pong:hello", got)
 	}
 	call.expectSilence()
+}
+
+// TestRejectClosedAnswersBothForms pins the shutdown-window reply: a request
+// that lands after Shutdown set the closed flag but before the subscription is
+// removed gets Unavailable in the shape its caller reads, instead of silence
+// until the caller's own deadline.
+func TestRejectClosedAnswersBothForms(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	service := mountEcho(t, conn)
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	reply := service.poolPrefix + "closedtest." + inboxResponseSuffix
+	sub, err := conn.SubscribeSync(reply)
+	if err != nil {
+		t.Fatalf("SubscribeSync: %v", err)
+	}
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+
+	// Frame form: an open is answered with an end frame.
+	service.rejectClosed(&nats.Msg{
+		Subject: testPingProcedure,
+		Reply:   reply,
+		Header:  nats.Header{headerFrame: {"open"}},
+	})
+	msg, err := sub.NextMsg(2 * time.Second)
+	if err != nil {
+		t.Fatalf("frame rejection was not published: %v", err)
+	}
+	if got := msg.Header.Get(headerFrame); got != string(frameEnd) {
+		t.Fatalf("frame rejection header = %q, want %q", got, frameEnd)
+	}
+	endErr, _, decodeErr := decodeEndStream(msg.Data)
+	if decodeErr != nil || endErr == nil {
+		t.Fatalf("frame rejection payload = %v, %v; want an error", endErr, decodeErr)
+	}
+	if endErr.Code() != connect.CodeUnavailable {
+		t.Fatalf("frame rejection code = %v, want unavailable", endErr.Code())
+	}
+
+	// Single-message form: a request without Connect-Frame is answered with a
+	// status response instead.
+	service.rejectClosed(&nats.Msg{Subject: testPingProcedure, Reply: reply})
+	msg, err = sub.NextMsg(2 * time.Second)
+	if err != nil {
+		t.Fatalf("status rejection was not published: %v", err)
+	}
+	if got := msg.Header.Get(headerFrame); got != "" {
+		t.Fatalf("status rejection carries frame %q, want none", got)
+	}
+	if got := msg.Header.Get(headerErrorCode); got != connect.CodeUnavailable.String() {
+		t.Fatalf("status rejection code = %q, want %q", got, connect.CodeUnavailable.String())
+	}
 }
 
 // mountEcho mounts a single unary echo service and returns the running Service.

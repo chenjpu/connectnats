@@ -21,7 +21,8 @@ package testgate
 // activity even when every test releases its own resources, so the count cannot
 // separate a leak from normal scheduler churn. Sockets are still covered by
 // natstest's listener registry; Linux, including CI, checks descriptors
-// precisely.
-func openDescriptors() int { return -1 }
+// precisely. No error is returned: -1 here means "not supported", while a
+// failed measurement on Linux is reported as an error.
+func openDescriptors() (int, error) { return -1, nil }
 
 func descriptorSlack() int { return 0 }

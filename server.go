@@ -118,6 +118,12 @@ type Service struct {
 	// the same completion without extra goroutines.
 	drained     chan struct{}
 	drainedOnce sync.Once
+	// teardownDone closes when the first Shutdown caller has unsubscribed and
+	// flushed. A concurrent caller waits for it as well: drained alone can
+	// close before the end frames are on the wire, and a caller that then
+	// closes the connection would discard them.
+	teardownDone chan struct{}
+	teardownOnce sync.Once
 }
 
 // Mount subscribes to every service registered on server and returns the
@@ -225,6 +231,7 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 		poolDone:     make(chan struct{}),
 		streams:      make(map[*serverStream]struct{}),
 		drained:      make(chan struct{}),
+		teardownDone: make(chan struct{}),
 	}
 	// The request-inbox pool comes first: ready names an inbox rooted in
 	// poolPrefix, so the subscription has to exist before any method
@@ -484,6 +491,17 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		if len(subs) > 0 || len(streams) > 0 || len(calls) > 0 {
 			s.flushShutdown(ctx)
 		}
+		s.teardownOnce.Do(func() { close(s.teardownDone) })
+	} else {
+		// drained can close before the first caller has flushed the end frames.
+		// Waiting for teardownDone gives every caller the same guarantee: a
+		// connection closed right after Shutdown returns cannot discard them.
+		// The wait is bounded by the flush timeout, and a caller whose own ctx
+		// expired is released instead of being held past its deadline.
+		select {
+		case <-s.teardownDone:
+		case <-ctx.Done():
+		}
 	}
 
 	// Completion wins over an expired ctx: a caller that arrives after the
@@ -527,18 +545,17 @@ func (s *Service) closeDrainedLocked() {
 }
 
 // flushShutdown makes the UNSUB and end frames visible to the NATS server
-// before Shutdown returns. The caller's ctx bounds the round trip when it has a
-// deadline; a connection error is ignored because the connection belongs to the
-// caller and may already be closing.
+// before Shutdown returns. The round trip is always bounded by
+// mountFlushTimeout as well as by the caller's ctx, so a stuck connection can
+// never hold Shutdown past its deadline. A connection error is ignored because
+// the connection belongs to the caller and may already be closing.
 func (s *Service) flushShutdown(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	if _, ok := ctx.Deadline(); ok {
-		_ = s.conn.FlushWithContext(ctx)
-		return
-	}
-	_ = s.conn.FlushTimeout(mountFlushTimeout)
+	flushCtx, cancel := context.WithTimeout(ctx, mountFlushTimeout)
+	defer cancel()
+	_ = s.conn.FlushWithContext(flushCtx)
 }
 
 // takeSubscriptions removes the service subscriptions and returns the ones it

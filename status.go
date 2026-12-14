@@ -124,6 +124,7 @@ func decodeEndStream(payload []byte) (*connect.Error, *connect.Header, error) {
 		return nil, nil, errorf(connect.CodeInternal, "malformed end stream: %v", err)
 	}
 	trailer := &connect.Header{}
+	seen := make(map[string]struct{}, len(message.Metadata))
 	for key, values := range message.Metadata {
 		// Trailer keys follow the same rule as metadata keys: a name that
 		// cannot be canonicalized is dropped instead of landing in
@@ -133,6 +134,18 @@ func decodeEndStream(payload []byte) (*connect.Error, *connect.Header, error) {
 		if !ok {
 			continue
 		}
+		// Two spellings of one name would make the result depend on JSON map
+		// iteration order: SetValues would keep whichever came last. Reject the
+		// frame instead of silently choosing, since a sender that emits both
+		// does not agree with itself about the trailer.
+		if _, duplicate := seen[name]; duplicate {
+			return nil, nil, errorf(
+				connect.CodeInternal,
+				"end metadata has more than one entry for %q",
+				name,
+			)
+		}
+		seen[name] = struct{}{}
 		for _, value := range values {
 			if !validHeaderValue(value) {
 				return nil, nil, errorf(

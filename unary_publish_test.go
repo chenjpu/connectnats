@@ -20,6 +20,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -374,5 +375,62 @@ func TestUnarySendRejectsAFinishedCall(t *testing.T) {
 	sent := &unaryCall{ctx: context.Background(), wake: make(chan struct{}), sent: true}
 	if err := sent.Send(msg); connect.CodeOf(err) != connect.CodeInternal {
 		t.Fatalf("second Send = %v, want internal", err)
+	}
+}
+
+// blockingSendCodec holds MarshalWrite until the test releases it, so a second
+// Send can be issued while the first is between its single-use check and its
+// publish.
+type blockingSendCodec struct {
+	entered   sync.Once
+	enteredCh chan struct{}
+	releaseCh chan struct{}
+}
+
+func newBlockingSendCodec() *blockingSendCodec {
+	return &blockingSendCodec{enteredCh: make(chan struct{}), releaseCh: make(chan struct{})}
+}
+
+func (c *blockingSendCodec) Name() string { return "blocking" }
+
+func (c *blockingSendCodec) MarshalWrite(context.Context, io.Writer, any) error {
+	c.entered.Do(func() { close(c.enteredCh) })
+	<-c.releaseCh
+	return nil
+}
+
+func (c *blockingSendCodec) UnmarshalRead(context.Context, io.Reader, any) error { return nil }
+
+// TestUnaryConcurrentSendIsRejected pins the single-use guard: a second Send
+// that overlaps the first must fail without publishing a second request, even
+// though sent is not set until the first publish succeeds.
+func TestUnaryConcurrentSendIsRejected(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	codec := newBlockingSendCodec()
+	transport, err := NewTransport(conn, WithCodecs(codec))
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+	call, err := newUnaryCall(context.Background(), transport, testSpec())
+	if err != nil {
+		t.Fatalf("newUnaryCall: %v", err)
+	}
+	t.Cleanup(func() { _ = call.Close() })
+
+	first := make(chan error, 1)
+	go func() { first <- call.Send(&wrapperspb.StringValue{Value: "one"}) }()
+	select {
+	case <-codec.enteredCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first Send never reached the codec")
+	}
+	if err := call.Send(&wrapperspb.StringValue{Value: "two"}); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("concurrent Send = %v, want internal", err)
+	}
+	close(codec.releaseCh)
+	if err := <-first; err != nil {
+		t.Fatalf("first Send: %v", err)
 	}
 }

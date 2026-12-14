@@ -253,6 +253,12 @@ func (o *options) validateEncoding() error {
 		if compressor == nil {
 			return fmt.Errorf("connectnats: compressor %d is nil", i)
 		}
+		// A compressor name is written as a Connect-Accept-Encoding list
+		// element, so a name that is not a token would make every open frame
+		// advertise a list the peer rejects. Refuse it at construction.
+		if name := compressor.Name(); !validListElement(name) {
+			return fmt.Errorf("connectnats: compressor %d name %q is not a token", i, name)
+		}
 	}
 	// WithCodecs documents the first codec as the one used when the caller does
 	// not choose. Without this fallback the default send codec stayed "proto",

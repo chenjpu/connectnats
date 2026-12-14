@@ -604,7 +604,9 @@ func (c *serverUnaryCall) cleanup() {
 		c.service.unregisterUnary(c.streamID)
 		c.cancel()
 		c.service.release()
-		c.opts.streamEnded(c.metricsEndInfo(), c.outcome())
+		if c.opts.wantsStreamEnded() {
+			c.opts.streamEnded(c.metricsEndInfo(), c.outcome())
+		}
 	})
 }
 
@@ -798,7 +800,9 @@ func (s *Service) dispatchUnary(service string, msg *nats.Msg) {
 		s.rejectUnary(msg.Reply, "", procedure, err)
 		return
 	}
-	s.opts.streamStarted(call.metricsInfo())
+	if s.opts.wantsStreamStarted() {
+		s.opts.streamStarted(call.metricsInfo())
+	}
 	go call.run()
 }
 

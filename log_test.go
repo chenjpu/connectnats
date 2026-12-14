@@ -382,3 +382,23 @@ func TestProtocolErrorLogIsBounded(t *testing.T) {
 		t.Fatal("the untruncated procedure reached the log")
 	}
 }
+
+// TestTruncateLogValueBudget pins the helper's own contract: a truncated field
+// never exceeds its limit, including a limit too small to hold the mark, and the
+// byte-slice form behaves like the string form without a full copy.
+func TestTruncateLogValueBudget(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []int{0, 1, 2, 3, 4, 8} {
+		got := truncateLogValue("abcdefgh", limit)
+		if len(got) > limit {
+			t.Errorf("truncateLogValue(limit=%d) = %q (%d bytes), want at most %d", limit, got, len(got), limit)
+		}
+	}
+	if got := truncateLogValue("abcdefgh", 5); got != "ab"+logTruncationMark {
+		t.Errorf("truncateLogValue(limit=5) = %q, want %q", got, "ab"+logTruncationMark)
+	}
+	stack := []byte("abcdefgh")
+	if got := truncateLogValue(stack, 5); got != "ab"+logTruncationMark {
+		t.Errorf("truncateLogValue([]byte, limit=5) = %q, want %q", got, "ab"+logTruncationMark)
+	}
+}

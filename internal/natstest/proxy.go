@@ -39,9 +39,15 @@ const WANDelay = 20 * time.Millisecond
 // Every connection is closed when the test finishes, so the root package's
 // goroutine-leak check sees a clean process.
 type Proxy struct {
+	tb       testing.TB
+	scheme   string
+	user     *url.Userinfo
 	upstream string
 	listener net.Listener
 	wg       sync.WaitGroup
+	// done is closed by Close, so a delayed forward stops waiting instead of
+	// holding Close for a whole injected delay.
+	done chan struct{}
 
 	mu     sync.Mutex
 	delay  time.Duration
@@ -58,13 +64,24 @@ func NewProxy(tb testing.TB, targetURL string) *Proxy {
 	if err != nil {
 		tb.Fatalf("natstest: parse proxy target %q: %v", targetURL, err)
 	}
+	if parsed.Host == "" {
+		tb.Fatalf("natstest: proxy target %q has no host (want nats://host:port)", targetURL)
+	}
+	scheme := parsed.Scheme
+	if scheme == "" {
+		scheme = "nats"
+	}
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		tb.Fatalf("natstest: proxy listen: %v", err)
 	}
 	proxy := &Proxy{
+		tb:       tb,
+		scheme:   scheme,
+		user:     parsed.User,
 		upstream: parsed.Host,
 		listener: listener,
+		done:     make(chan struct{}),
 		conns:    make(map[net.Conn]struct{}),
 	}
 	proxy.wg.Add(1)
@@ -73,8 +90,13 @@ func NewProxy(tb testing.TB, targetURL string) *Proxy {
 	return proxy
 }
 
-// URL returns the client URL that reaches the proxied server.
-func (p *Proxy) URL() string { return "nats://" + p.listener.Addr().String() }
+// URL returns the client URL that reaches the proxied server. It keeps the
+// scheme and credentials of the target, so a proxy in front of an authenticated
+// server still yields a URL the client can log in with.
+func (p *Proxy) URL() string {
+	u := url.URL{Scheme: p.scheme, Host: p.listener.Addr().String(), User: p.user}
+	return u.String()
+}
 
 // SetLatency sets the one-way delay applied to every chunk written through the
 // proxy. Zero restores a plain forwarder.
@@ -119,7 +141,11 @@ func (p *Proxy) Close() {
 	// the connections is what makes the snapshot complete: an accept that
 	// already returned from Accept either registered before this lock (and is
 	// in live) or observes closed below and closes the connection itself.
+	first := !p.closed
 	p.closed = true
+	if first {
+		close(p.done)
+	}
 	live := make([]net.Conn, 0, len(p.conns))
 	for conn := range p.conns {
 		live = append(live, conn)
@@ -160,6 +186,9 @@ func (p *Proxy) handle(client net.Conn) {
 	defer p.forget(client)
 	upstream, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(context.Background(), "tcp", p.upstream)
 	if err != nil {
+		// The client only sees its connection close, so without this line the
+		// real cause (upstream down, wrong address, dial timeout) is lost.
+		p.tb.Logf("natstest: proxy dial upstream %q: %v", p.upstream, err)
 		_ = client.Close()
 		return
 	}
@@ -206,7 +235,16 @@ func (p *Proxy) pipe(dst, src net.Conn) {
 			delay := p.delay
 			p.mu.Unlock()
 			if delay > 0 {
-				time.Sleep(delay)
+				// Wait out the injected delay, but let Close interrupt it: a
+				// sleeping forward would otherwise hold the whole teardown for
+				// up to one delay per pipe.
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-p.done:
+					timer.Stop()
+					return
+				}
 			}
 			// io.Writer may accept less than len(chunk) with no error; loop so
 			// a short write does not silently drop the rest of the chunk.

@@ -2625,3 +2625,43 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **证据**：`TestWithCodecsDefaultsSendCodecToFirst` 钉住回退与显式名字仍被校验；`TestValidateOpenFailures` 新增 `missing stream` 与 `empty stream` 两个用例；`TestMountWarnsAboutUnboundedMemoryBudget` 钉住「并发不限」与「只有字节窗口」两种配置的告警；`TestMountWarnsAboutLargeDefaultMemoryBudget` 与 `TestReadLimitAboveMaxPayloadWarns` 保持原口径。
 
 复查条件：若将来实现字节窗口（`design.md` §12.3 的 Q2），`perStreamBudget` 的估算要一并改；若协议改为允许 `Connect-Stream` 可选，`validateOpen` 与 `protocol.md` §4.2 必须同时改，否则规范与实现再次分叉；`LICENSE` 的持有人或首次发布年份变化时只改那一行，不要改成区间。
+
+---
+
+## ADR-081 第六批低危修正：调用方 context、token 校验、关停与统计的一致性
+
+**背景**：同一轮扫描的第六批共 28 条，覆盖调用期上下文、测试设施、关停状态机、协议严格性、可观测性与并发单次发送。它们单独看都是低危，但共同点是「实现与注释/规范承诺的边界不一致」，且大多只在竞态、32 位平台或关停窗口里出现：
+
+1. 客户端 clean end 释放调用 `ctx` 后，已排队响应的解码仍用 `s.ctx`，尊重取消的 codec 会把成功响应当成取消（`#5`）。
+2. `headerList` 只拒绝内部空白，`headerListValue` 不校验 token；非法 compressor 名能构造成功，却写出对端无法解析的列表（`#29`）。
+3. natstest 的连接默认自动重连，测试中途关服务器时发布被缓冲；proxy 不校验 target Host、丢弃上游拨号错误、延迟转发阻塞 `Close`、`URL()` 丢失 scheme 与 userinfo；`RequireCode` 对 typed-nil 会空指针；启动失败只报 10 秒超时；testgate 把「测量失败」当成「平台不支持」（`#30`–`#34`、`#61`–`#63`）。
+4. `finalize` 先 `cancel()` 后释放锁，`watchContext` 可能把「end 帧发布失败」改写成 `Canceled`；并发 `Shutdown` 可能在 flush 之前返回；`flushShutdown` 只在调用方有 deadline 时才限时；`Transport.Shutdown` 不等 demux 退出（`#41`–`#43`、`#77`）。
+5. end 元数据的两个拼写可规范化到同一 trailer 名，后写者覆盖先写者；`splitProcedure` 接受空 token 而映射出非法 subject；关停窗口内的请求被静默丢弃（`#44`、`#76`、`#72`）。
+6. `StreamTracker.Live` 由两次原子读相减，断言可跨两个瞬间；一元重复响应只计数不可观测；32 位平台把大计数器窄化成负数；micro 扇出在第一个错误处截断其余服务（`#50`、`#79`、`#69`、`#70`）。
+7. header 副本未做 CR/LF/NUL 清洗；日志截断先整份转字符串；预算小于标记长度时反而超预算；指标快照在判空之前构造（`#58`、`#67`、`#66`、`#73`）。
+8. `Send` 的检查与置位分处两个临界区，并发第二次 `Send` 可各发一条请求（`#80`）。
+
+**决定**：
+
+1. **解码用调用方 context**：`clientStream` 新增 `callerCtx`，`unmarshalMessage` 传它给 `codec.UnmarshalRead`。clean end 的 `cancel()` 只结束等待，不再影响已排队响应的解码。
+2. **token 规则双向共用**：`headerList` 与 `headerListValue` 都走 `validListElement`（逐字节 `isTokenByte`），非法元素不写成 header；`newOptions` 在构造期拒绝非 token 的 compressor 名。
+3. **测试设施可诊断**：natstest 的连接用 `nats.NoReconnect()`；proxy 校验 target Host、记录上游拨号错误、延迟转发用可被 `done` 中断的 timer、`URL()` 保留 scheme 与 userinfo；`RequireCode` 同时判 `ok && connectErr != nil`；启动失败时打印服务器日志尾部（有上限的环形缓冲）；testgate 的 `openDescriptors` 返回 error，Linux 读失败按测量失败报错，其它平台返回 `(-1, nil)` 表示不支持。
+4. **关停状态机**：`serverStream.finished` 在 `finalize` 内、`cleanup` 的 `cancel` 之前置位，`watchContext` 据此忽略；`Service.Shutdown` 新增 `teardownDone`，并发调用者等 flush 完成（自己的 ctx 先过期则放行）；`flushShutdown` 统一 `context.WithTimeout(ctx, mountFlushTimeout)`；`Transport.Shutdown` 成功路径等 `poolDone`，ctx 过期路径不等，差异写入注释。
+5. **协议严格性**：`decodeEndStream` 遇到两个规范化后同名的 trailer 键返回 `CodeInternal`；`splitProcedure` 拒绝 service 与 method 中的空 token；关停窗口内到达的帧式 open 回 end 帧、单消息请求回 status，均为 `CodeUnavailable`。
+6. **可观测性一致**：`StreamTracker` 用单一 `live` 原子计数，`Live` 只读一次，断言与超时消息共用该快照；一元 `duplicateResponses` 计入 `ProtocolErrors`；`DroppedMessages`、`NumRequests`、`NumErrors` 用 `saturateInt` 饱和而非回绕；micro 扇出对单服务失败 `continue`，只有连接级错误（`ErrConnectionClosed`/`ErrConnectionDraining`）中断。
+7. **日志与指标开销**：`truncateUTF8` 把 CR/LF/NUL 换成空格，header 副本始终合法；`truncateLogValue` 接受 `string` 或 `[]byte`，字节切片先切再转字符串，`limit` 小于标记时返回不带标记的前缀；`StreamStarted`/`StreamEnded` 先判回调非空再构造快照（构造器与结束时同办）。
+8. **并发单次发送**：`unaryCall.sending` 占位，第二次并发 `Send` 返回 `CodeInternal` 且不触网；失败路径清除占位，`sent` 仍只在发布成功后置位。
+9. **文档声明**：`Metrics` 注释明确禁止在回调内调用 `Transport.Close` 或无 deadline 的 `Shutdown`（`#52`）；实现层死锁改写暂缓。
+
+**已否决**：
+
+- **在 `#52` 同时改写回调死锁检测**：等待关系横跨 transport、service 与回调，改写风险高于收益；先用文档把禁止项说清楚。
+- **把 `DroppedMessages`/`NumRequests`/`NumErrors` 改成 `int64`**：会改变公开 API；饱和处理保留字段类型，且只在 32 位平台触发。
+- **`Transport.Shutdown` 在 ctx 过期后也等 `poolDone`**：违背调用方的时间预算；成功路径已经与 `Close` 对齐。
+- **继续接受非 token 的 `Connect-Accept-Encoding` 元素**：本端写出的列表对端无法解析，等价于自造不互通。
+- **micro 扇出在第一个错误处返回**：多响应集合会静默缺项，调用方却看起来成功。
+- **对重复 canonical trailer 键取「最后一个」**：结果依赖 JSON map 迭代顺序，同一帧可能解码出不同 trailer。
+
+**后果与复查条件**：Go API、线协议、选项默认值均不变，`CHANGELOG` 不动、不发版本。可见行为变化集中在更严格的一侧：非 token 的 compressor 名在构造期失败；非 token 的 accept-encoding 元素与空 subject token 被拒绝；关停窗口内的请求由静默改为 `Unavailable`；32 位平台上超大计数器饱和而不是变负。`#58` 会让 header 副本与 end-stream 正文在 CR/LF/NUL 处不同（正文保留原文），这是有意的降级口径。复查条件：若将来公开计数器改为 64 位，删除 `saturateInt`；若 codec 契约允许取消，`#5` 的用例继续作为回归；若 `Transport.Shutdown` 的 ctx 语义调整，`poolDone` 的等待策略与注释一起改。
+
+**证据**：`TestClientCleanEndDrainsQueuedResponsesWithCancelAwareCodec`（`#5`）；`TestHeaderList`/`TestSetHeaderListRejectsNonToken` 与 `TestMountRejectsInvalidOptions` 的新 compressor 用例（`#29`）；`TestRejectClosedAnswersBothForms`（`#72`）；`TestEndStreamDuplicateCanonicalTrailerKey`（`#44`）；`TestTruncateUTF8MakesHeaderValue`（`#58`）；`TestTruncateLogValueBudget`（`#66`/`#67`）；`TestSplitProcedure` 新增空 token 用例（`#76`）；`TestUnaryConcurrentSendIsRejected`（`#80`）；`TestEnvelopeValidationMatchesBothForms` 更新了 token 错误消息（`#29`）。

@@ -16,18 +16,25 @@
 
 package testgate
 
-import "os"
+import (
+	"fmt"
+	"os"
+)
 
 // openDescriptors counts the process's open file descriptors through procfs.
 // Sockets and listeners are descriptors too, so this also backs up the NATS
 // listener registry on a platform where leaked sockets would otherwise only
 // show up as exhausted ports.
-func openDescriptors() int {
+//
+// A read error is returned rather than folded into the count: it is exactly
+// what a descriptor leak into EMFILE produces, so the caller must treat it as a
+// failed measurement, not as "no count on this platform".
+func openDescriptors() (int, error) {
 	entries, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
-		return -1
+		return -1, fmt.Errorf("read /proc/self/fd: %w", err)
 	}
-	return len(entries)
+	return len(entries), nil
 }
 
 // descriptorSlack allows for descriptors the runtime or test framework opens

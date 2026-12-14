@@ -88,6 +88,13 @@ type clientStream struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+	// callerCtx is the context the caller passed in, kept apart from ctx. The
+	// stream cancels ctx when it releases, which can happen while responses
+	// that arrived before a clean end are still queued for Receive
+	// (protocol.md §5.5). A codec that honors cancellation must not see that
+	// local release as the caller giving up, so decoding uses callerCtx: it
+	// still carries the caller's deadline and cancellation, and nothing else.
+	callerCtx context.Context
 
 	mu   sync.Mutex
 	cond *sync.Cond
@@ -200,6 +207,7 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 		finished:       make(chan struct{}),
 	}
 	stream.cond = sync.NewCond(&stream.mu)
+	stream.callerCtx = ctx
 	stream.ctx, stream.cancel = context.WithCancel(ctx)
 	if info, ok := connect.CallInfoForClientContext(ctx); ok && info != nil {
 		info.Spec = spec
@@ -232,7 +240,9 @@ func newClientStream(ctx context.Context, t *Transport, spec connect.Spec) (*cli
 			stream.cleanup()
 		}
 	}()
-	t.opts.streamStartedFromConstructor(stream.metricsInfo())
+	if t.opts.wantsStreamStarted() {
+		t.opts.streamStartedFromConstructor(stream.metricsInfo())
+	}
 	stream.clock.start(startedAt)
 	// Registering before open is published lets the loop notice a server that
 	// never answers; the ping itself waits for ready (protocol.md §4.1).
@@ -1234,10 +1244,12 @@ func (s *clientStream) cleanup() {
 	}
 	// StreamEnded runs after cleanupOnce completed, not inside it: the callback
 	// may call Close, which re-enters cleanup, and sync.Once is not reentrant.
-	outcome := s.outcome()
-	info := s.metricsEndInfo()
-	info.ReconnectFailure = reconnectFailure(s.conn, outcome)
-	s.opts.streamEnded(info, outcome)
+	if s.opts.wantsStreamEnded() {
+		outcome := s.outcome()
+		info := s.metricsEndInfo()
+		info.ReconnectFailure = reconnectFailure(s.conn, outcome)
+		s.opts.streamEnded(info, outcome)
+	}
 }
 
 // releaseSlot returns this stream's transport concurrency slot at most once.
@@ -1375,9 +1387,13 @@ func (s *clientStream) decodeMessage(message streamMessage) (streamMessage, erro
 	return decompressMessage(message, s.decompressor, s.responseCoding, s.opts.readMaxBytes)
 }
 
-// unmarshalMessage decodes one response message and records its size.
+// unmarshalMessage decodes one response message and records its size. The codec
+// sees callerCtx, not ctx: a clean end releases the stream (and cancels ctx)
+// while the messages received before it are still queued for Receive, and a
+// codec that honors cancellation would otherwise reject data that already
+// arrived.
 func (s *clientStream) unmarshalMessage(message streamMessage, msg any) error {
-	if err := s.codec.UnmarshalRead(s.ctx, bytes.NewReader(message.data), msg); err != nil {
+	if err := s.codec.UnmarshalRead(s.callerCtx, bytes.NewReader(message.data), msg); err != nil {
 		return errorf(connect.CodeInvalidArgument, "unmarshal message: %v", err).WithCause(err)
 	}
 	if s.info != nil {

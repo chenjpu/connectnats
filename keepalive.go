@@ -337,12 +337,7 @@ func (l *keepaliveLoop) step(now time.Time) {
 		// a stream never refreshes the clock through its own sends.
 		err := peer.sendKeepalivePing()
 		if errors.Is(err, errPingDeferred) {
-			l.mu.Lock()
-			if entry.active {
-				entry.due = now.Add(l.pingRetryInterval())
-				heap.Push(&l.entries, entry)
-			}
-			l.mu.Unlock()
+			l.deferPing(entry, peer, now, elapsed, seen)
 			return
 		}
 		if err != nil {
@@ -374,6 +369,37 @@ func (l *keepaliveLoop) step(now time.Time) {
 	}
 	if due.IsZero() {
 		return
+	}
+	l.mu.Lock()
+	if entry.active {
+		entry.due = due
+		heap.Push(&l.entries, entry)
+	}
+	l.mu.Unlock()
+}
+
+// deferPing reschedules a deferred ping. It retries soon, but never later than
+// the timeout or idle deadline the entry already had: a retry interval longer
+// than the remaining budget would postpone expiry by up to one interval and
+// delay the reclamation of an idle stream.
+func (l *keepaliveLoop) deferPing(
+	entry *keepaliveEntry,
+	peer keepalivePeer,
+	now time.Time,
+	elapsed, seen time.Duration,
+) {
+	due := now.Add(l.pingRetryInterval())
+	if l.timeout > 0 {
+		if candidate := now.Add(l.timeout - (elapsed - seen)); candidate.Before(due) {
+			due = candidate
+		}
+	}
+	if l.idle > 0 {
+		if progress, ok := peer.keepaliveIdle(); ok {
+			if candidate := now.Add(l.idle - (elapsed - progress)); candidate.Before(due) {
+				due = candidate
+			}
+		}
 	}
 	l.mu.Lock()
 	if entry.active {

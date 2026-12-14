@@ -30,7 +30,11 @@ import (
 //
 //nolint:gocyclo // guards are cheap and ordered; a split re-checks closed/token on the callback path.
 func (s *Service) dispatch(service string, msg *nats.Msg) {
-	if msg == nil || s.isClosed() {
+	if msg == nil {
+		return
+	}
+	if s.isClosed() {
+		s.rejectClosed(msg)
 		return
 	}
 	// A single-message request has no Connect-Frame. Its absence is the
@@ -122,8 +126,25 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 	if !s.adopt(stream, msg.Reply) {
 		return
 	}
-	s.opts.streamStarted(stream.metricsInfo())
+	if s.opts.wantsStreamStarted() {
+		s.opts.streamStarted(stream.metricsInfo())
+	}
 	go stream.run()
+}
+
+// rejectClosed answers a request delivered after Shutdown set the closed flag
+// but before the subscription is gone. Staying silent would leave the peer
+// waiting for its own deadline, so the request gets the same Unavailable verdict
+// that adopt and registerUnary return in that window. The reply shape follows
+// the request: a frame-based open reads an end frame, a single-message call
+// reads a status.
+func (s *Service) rejectClosed(msg *nats.Msg) {
+	unavailable := errorf(connect.CodeUnavailable, "server is shutting down")
+	if _, isFrame := msg.Header[headerFrame]; !isFrame {
+		s.rejectUnary(msg.Reply, "", "", unavailable)
+		return
+	}
+	s.reject("", "", msg.Reply, unavailable)
 }
 
 // adopt installs stream in the active set. When the service is already shutting
@@ -249,10 +270,12 @@ func (s *Service) finish(stream *serverStream) {
 	s.closeDrainedLocked()
 	s.mu.Unlock()
 	s.release()
-	outcome := stream.outcome()
-	info := stream.metricsEndInfo()
-	info.ReconnectFailure = reconnectFailure(stream.conn, outcome)
-	stream.opts.streamEnded(info, outcome)
+	if stream.opts.wantsStreamEnded() {
+		outcome := stream.outcome()
+		info := stream.metricsEndInfo()
+		info.ReconnectFailure = reconnectFailure(stream.conn, outcome)
+		stream.opts.streamEnded(info, outcome)
+	}
 }
 
 // isClosed reports whether Shutdown has started. It reads the atomic flag so

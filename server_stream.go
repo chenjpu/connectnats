@@ -102,6 +102,11 @@ type serverStream struct {
 	// no end frame may be sent.
 	terminating error
 	aborted     bool
+	// finished reports that finalize has made its terminal decision and is
+	// releasing the stream. watchContext must then leave the state alone: the
+	// cancel in cleanup is bookkeeping, not a reason to overwrite the outcome
+	// with Canceled when the end frame could not be published.
+	finished bool
 	// protocolErrors counts the local violations that terminated this stream.
 	protocolErrors int
 
@@ -257,7 +262,7 @@ func (s *serverStream) watchContext() {
 		return
 	}
 	s.mu.Lock()
-	if !s.endSent && s.terminating == nil {
+	if !s.finished && !s.endSent && s.terminating == nil {
 		s.terminating = s.ctx.Err()
 		s.aborted = true
 	}
@@ -824,6 +829,9 @@ func (s *serverStream) finalize(handlerErr error) {
 			endErr = s.publishEndLocked(final, trailer)
 			attemptedEnd = true
 		}
+		// Claim the terminal state before cleanup cancels the context, so
+		// watchContext cannot relabel a failed end publish as Canceled.
+		s.finished = true
 		s.mu.Unlock()
 		if attemptedEnd {
 			for _, entry := range dropped {

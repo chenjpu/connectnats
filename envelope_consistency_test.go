@@ -98,7 +98,7 @@ func TestEnvelopeValidationMatchesBothForms(t *testing.T) {
 				h[headerAcceptEncoding] = []string{"gzip, br o"}
 			},
 			code:        connect.CodeInternal,
-			wantMessage: `header "Connect-Accept-Encoding": element "br o" contains whitespace`,
+			wantMessage: `header "Connect-Accept-Encoding": element "br o" is not a token`,
 		},
 		{
 			name:        "timeout with a sign",

@@ -98,14 +98,32 @@ func contextError(err error) *connect.Error {
 // so this limit only keeps the copy from exhausting the header budget.
 const errorFieldMaxBytes = 1 << 10
 
-// truncateUTF8 cuts message to errorFieldMaxBytes without splitting a rune.
+// truncateUTF8 cuts message to errorFieldMaxBytes without splitting a rune, and
+// makes the result a legal HTTP-style header value by replacing CR, LF, and NUL
+// with spaces.
+//
+// The short copy travels in Connect-Error-Message and in a micro STATS field,
+// while the full message travels in the end-stream body. A handler message can
+// contain newlines, and nats.go would silently rewrite them to spaces on the
+// header path, so the header copy and the body would disagree exactly on the
+// degraded path where only the header survives. Cleaning here keeps the copy
+// legal and deterministic.
 func truncateUTF8(message string) string {
-	if len(message) <= errorFieldMaxBytes {
+	if len(message) > errorFieldMaxBytes {
+		cut := errorFieldMaxBytes
+		for cut > 0 && !utf8.RuneStart(message[cut]) {
+			cut--
+		}
+		message = message[:cut]
+	}
+	if validHeaderValue(message) {
 		return message
 	}
-	cut := errorFieldMaxBytes
-	for cut > 0 && !utf8.RuneStart(message[cut]) {
-		cut--
+	cleaned := []byte(message)
+	for i, b := range cleaned {
+		if b == '\r' || b == '\n' || b == 0 {
+			cleaned[i] = ' '
+		}
 	}
-	return message[:cut]
+	return string(cleaned)
 }

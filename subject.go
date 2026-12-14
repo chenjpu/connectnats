@@ -61,6 +61,18 @@ func splitProcedure(procedure string) (service, method string, err error) {
 	if method == "" {
 		return "", "", errorf(connect.CodeInvalidArgument, "procedure %q has an empty method", procedure)
 	}
+	if hasEmptyToken(service) {
+		// The service becomes one subject token, but its own dots stay dots, so
+		// "a..b" or ".a" would produce a subject with an empty token.
+		return "", "", errorf(connect.CodeInvalidArgument, "procedure %q has an empty service token", procedure)
+	}
+	for _, segment := range strings.Split(method, "/") {
+		if segment == "" {
+			// Each slash becomes a dot in the subject, so "a//b" or a trailing
+			// slash would publish to a subject with an empty token.
+			return "", "", errorf(connect.CodeInvalidArgument, "procedure %q has an empty method segment", procedure)
+		}
+	}
 	if strings.ContainsAny(service, " \t\r\n*>") {
 		return "", "", errorf(connect.CodeInvalidArgument, "procedure %q has an invalid service", procedure)
 	}
@@ -75,6 +87,16 @@ func splitProcedure(procedure string) (service, method string, err error) {
 		)
 	}
 	return service, method, nil
+}
+
+// hasEmptyToken reports whether dotted contains an empty dot-separated token.
+func hasEmptyToken(dotted string) bool {
+	for _, token := range strings.Split(dotted, ".") {
+		if token == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // subjectForProcedure returns the open subject for procedure. The mapping is

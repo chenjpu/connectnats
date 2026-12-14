@@ -560,21 +560,29 @@ func (t *Transport) Close() error {
 //
 // Shutdown is idempotent and safe to call concurrently. A completion that
 // finishes at the same moment ctx expires is reported as success.
+//
+// On the success path Shutdown also waits for the pool demux goroutine, exactly
+// as Close does, so a caller that checks for goroutine leaks sees the same
+// result from either. The one difference is the expired-ctx path: Shutdown
+// returns there without that wait, because the caller asked for a bound.
 func (t *Transport) Shutdown(ctx context.Context) error {
 	t.beginClose()
 	t.flushShutdown(ctx)
 	// Completion wins over an expired ctx, matching Service.Shutdown.
 	select {
 	case <-t.drained:
+		<-t.poolDone
 		return nil
 	default:
 	}
 	select {
 	case <-t.drained:
+		<-t.poolDone
 		return nil
 	case <-ctx.Done():
 		select {
 		case <-t.drained:
+			<-t.poolDone
 			return nil
 		default:
 			return ctx.Err()

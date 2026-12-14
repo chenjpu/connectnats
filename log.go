@@ -60,19 +60,33 @@ const logTruncationMark = "..."
 const logStackMaxBytes = 1 << 14
 
 // truncateLogValue cuts value to limit bytes on a UTF-8 boundary and marks the
-// cut, so operators can tell a real value from a shortened one.
-func truncateLogValue(value string, limit int) string {
+// cut, so operators can tell a real value from a shortened one. It accepts a
+// string or a byte slice: the byte-slice form slices before converting, so a
+// multi-megabyte panic stack costs one allocation of at most limit bytes
+// instead of a full string copy that is then discarded.
+//
+// A limit too small to hold the mark itself gets the cut prefix without a mark
+// rather than a marked value that exceeds the budget.
+func truncateLogValue[T ~string | ~[]byte](value T, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
 	if len(value) <= limit {
-		return value
+		return string(value)
 	}
 	cut := limit - len(logTruncationMark)
-	if cut < 0 {
-		cut = 0
+	marked := true
+	if cut <= 0 {
+		cut = limit
+		marked = false
 	}
 	for cut > 0 && !utf8.RuneStart(value[cut]) {
 		cut--
 	}
-	return value[:cut] + logTruncationMark
+	if !marked {
+		return string(value[:cut])
+	}
+	return string(value[:cut]) + logTruncationMark
 }
 
 // logProtocolError records a frame-level protocol violation. The record always
@@ -110,7 +124,7 @@ func (o *options) logPanic(streamID, procedure, subject string, recovered any, s
 		"procedure", truncateLogValue(procedure, logProtocolFieldMaxBytes),
 		"subject", truncateLogValue(subject, logProtocolFieldMaxBytes),
 		"panic", truncateLogValue(fmt.Sprint(recovered), errorFieldMaxBytes),
-		"stack", truncateLogValue(string(stack), logStackMaxBytes),
+		"stack", truncateLogValue(stack, logStackMaxBytes),
 	)
 }
 
@@ -126,7 +140,7 @@ func (o *options) logCallbackPanic(where string, recovered any, stack []byte) {
 		msgCallbackPanic,
 		"callback", where,
 		"panic", truncateLogValue(fmt.Sprint(recovered), errorFieldMaxBytes),
-		"stack", truncateLogValue(string(stack), logStackMaxBytes),
+		"stack", truncateLogValue(stack, logStackMaxBytes),
 	)
 }
 

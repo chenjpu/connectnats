@@ -262,8 +262,11 @@ func headerBool(headers map[string][]string, key string) (bool, bool, error) {
 }
 
 // headerList parses the Connect-Accept-Encoding token list. Elements are
-// trimmed and empty elements are ignored; an element with inner whitespace is
-// rejected.
+// separated by commas, the optional whitespace around an element is dropped,
+// and empty elements are ignored. Every remaining element must be a run of
+// token bytes, the same rule headerListValue applies when it writes the list:
+// otherwise a control character, a NUL, or an inner space from this side's own
+// registration could never be read back by the peer.
 func headerList(headers map[string][]string) ([]string, error) {
 	values := headers[headerAcceptEncoding]
 	if len(values) == 0 {
@@ -272,12 +275,12 @@ func headerList(headers map[string][]string) ([]string, error) {
 	var list []string
 	for _, value := range values {
 		for {
-			var element string
-			element, value, _ = strings.Cut(value, ",")
-			element = strings.TrimSpace(element)
+			var raw string
+			raw, value, _ = strings.Cut(value, ",")
+			element := strings.Trim(raw, " \t")
 			if element != "" {
-				if strings.ContainsAny(element, " \t") {
-					return nil, errorf(connect.CodeInternal, "header %q: element %q contains whitespace", headerAcceptEncoding, element)
+				if !validListElement(element) {
+					return nil, errorf(connect.CodeInternal, "header %q: element %q is not a token", headerAcceptEncoding, element)
 				}
 				list = append(list, element)
 			}
@@ -287,6 +290,21 @@ func headerList(headers map[string][]string) ([]string, error) {
 		}
 	}
 	return list, nil
+}
+
+// validListElement reports whether element is one token: the only shape the
+// Connect-Accept-Encoding list admits. It rejects empty strings as well, so a
+// caller can test a registered name before it becomes a header value.
+func validListElement(element string) bool {
+	if element == "" {
+		return false
+	}
+	for i := 0; i < len(element); i++ {
+		if !isTokenByte(element[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // setHeader stores a single canonical key/value pair.
@@ -333,16 +351,21 @@ func setHeaderList(headers map[string][]string, values []string) {
 }
 
 // headerListValue trims values, drops empties, and joins what remains with a
-// comma. It reports false when nothing remains. Build-time callers use it to
-// produce the shared header value; setHeaderList is the per-call form.
+// comma. It reports false when nothing remains or when an element is not a
+// token, so an invalid registration can never produce a list the peer rejects.
+// Build-time callers use it to produce the shared header value; setHeaderList is
+// the per-call form.
 func headerListValue(values []string) (string, bool) {
 	cleaned := make([]string, 0, len(values))
 	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" {
+		element := strings.Trim(value, " \t")
+		if element == "" {
 			continue
 		}
-		cleaned = append(cleaned, value)
+		if !validListElement(element) {
+			return "", false
+		}
+		cleaned = append(cleaned, element)
 	}
 	if len(cleaned) == 0 {
 		return "", false
