@@ -29,10 +29,12 @@
 package connectnatsvet
 
 import (
+	"cmp"
 	"errors"
 	"go/ast"
 	"go/token"
 	"go/types"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -126,21 +128,24 @@ func runHandlerContext(pass *analysis.Pass) (any, error) {
 			return
 		}
 		lit, ok := ast.Unparen(call.Args[1]).(*ast.FuncLit)
-		if !ok || lit.Body == nil || allowed(pass, lit.Pos()) || skips(pass, lit.Pos()) {
+		if !ok || lit.Body == nil || skips(pass, lit.Pos()) {
 			return
 		}
-		name, obj := contextParam(pass, lit)
-		if name == nil {
+		// The diagnostic lands on the context parameter, not on the literal's
+		// opening line, so the allow marker is looked up there too. A multi-line
+		// handler otherwise ignores a directive placed on the reported line.
+		pos, name, obj := contextParam(pass, lit)
+		if !pos.IsValid() || allowed(pass, pos) {
 			return
 		}
-		if name.Name == "_" {
-			pass.Reportf(name.Pos(), "handler discards its context; cancellation and deadlines cannot stop it")
+		if name != nil && name.Name == "_" {
+			pass.Reportf(pos, "handler discards its context; cancellation and deadlines cannot stop it")
 			return
 		}
 		if obj != nil && identUsed(pass, lit.Body, obj) {
 			return
 		}
-		pass.Reportf(name.Pos(), "handler ignores its context; cancellation and deadlines cannot stop it")
+		pass.Reportf(pos, "handler ignores its context; cancellation and deadlines cannot stop it")
 	})
 	return nil, nil
 }
@@ -164,30 +169,44 @@ func runStreamClose(pass *analysis.Pass) (any, error) {
 		parents := parentMap(body)
 		closures := closureIdents(body)
 		ast.Inspect(body, func(inner ast.Node) bool {
-			assign, ok := inner.(*ast.AssignStmt)
-			if !ok || len(assign.Lhs) == 0 || len(assign.Rhs) != 1 {
-				return true
+			switch s := inner.(type) {
+			case *ast.AssignStmt:
+				if len(s.Lhs) > 0 && len(s.Rhs) == 1 {
+					reportUnclosedStream(pass, body, parents, closures, s.Lhs[0], s.Rhs[0])
+				}
+			case *ast.ValueSpec:
+				// var stream, err = t.NewClientStream(...) binds the same
+				// value as the := form. Looking only at assignments missed
+				// every leak written as a declaration.
+				if len(s.Names) > 0 && len(s.Values) == 1 {
+					reportUnclosedStream(pass, body, parents, closures, s.Names[0], s.Values[0])
+				}
 			}
-			call, ok := ast.Unparen(assign.Rhs[0]).(*ast.CallExpr)
-			if !ok || !returnsClientStream(pass, call) {
-				return true
-			}
-			lhs, ok := assign.Lhs[0].(*ast.Ident)
-			if !ok || lhs.Name == "_" {
-				return true
-			}
-			obj := objectOf(pass, lhs)
-			if obj == nil || allowed(pass, lhs.Pos()) || skips(pass, lhs.Pos()) {
-				return true
-			}
-			if streamIsReleased(pass, body, parents, closures, obj) {
-				return true
-			}
-			pass.Reportf(lhs.Pos(), "stream is never closed; Close releases its concurrency slot and route")
 			return true
 		})
 	})
 	return nil, nil
+}
+
+// reportUnclosedStream reports lhs when it binds a fresh ClientStream that the
+// function neither closes nor hands to another owner.
+func reportUnclosedStream(pass *analysis.Pass, body *ast.BlockStmt, parents map[ast.Node]ast.Node, closures map[*ast.Ident]bool, lhs ast.Expr, rhs ast.Expr) {
+	call, ok := ast.Unparen(rhs).(*ast.CallExpr)
+	if !ok || !returnsClientStream(pass, call) {
+		return
+	}
+	id, ok := lhs.(*ast.Ident)
+	if !ok || id.Name == "_" {
+		return
+	}
+	obj := objectOf(pass, id)
+	if obj == nil || allowed(pass, id.Pos()) || skips(pass, id.Pos()) {
+		return
+	}
+	if streamIsReleased(pass, body, parents, closures, obj) {
+		return
+	}
+	pass.Reportf(id.Pos(), "stream is never closed; Close releases its concurrency slot and route")
 }
 
 func runUnaryContext(pass *analysis.Pass) (any, error) {
@@ -208,7 +227,7 @@ func runUnaryContext(pass *analysis.Pass) (any, error) {
 		if fn == nil || !isRPCShape(fn) {
 			return
 		}
-		if !deadlineLess(pass, defs, call.Args[0], 0) {
+		if !deadlineLess(pass, defs, call.Args[0], call.Args[0].Pos(), 0) {
 			return
 		}
 		if allowed(pass, call.Pos()) || skips(pass, call.Pos()) {
@@ -219,9 +238,14 @@ func runUnaryContext(pass *analysis.Pass) (any, error) {
 	return nil, nil
 }
 
-// isRPCShape reports whether fn takes a context and then either a connect
-// request (every unary RPC method, generated or direct) or nothing this rule
-// needs to inspect (Transport.NewClientStream).
+// isRPCShape reports whether fn looks like a generated client method: a method
+// on a type named *Client that takes a context and a *connect.Request.
+//
+// The signature alone is not evidence. A server handler and a local helper can
+// take the same parameters, and reporting their Background argument would be a
+// false positive, so the receiver is what separates a client method from them.
+// Transport.NewClientStream keeps its own branch: it is the library's entry
+// point and has no *connect.Request parameter.
 func isRPCShape(fn *types.Func) bool {
 	sig, ok := fn.Type().(*types.Signature)
 	if !ok || sig.Params().Len() < 1 {
@@ -233,6 +257,9 @@ func isRPCShape(fn *types.Func) bool {
 	if fn.Pkg() != nil && fn.Pkg().Path() == connectnatsPkg && fn.Name() == "NewClientStream" {
 		return true
 	}
+	if sig.Recv() == nil || !strings.HasSuffix(receiverName(sig.Recv().Type()), "Client") {
+		return false
+	}
 	if sig.Params().Len() < 2 {
 		return false
 	}
@@ -241,6 +268,19 @@ func isRPCShape(fn *types.Func) bool {
 		param = ptr.Elem()
 	}
 	return isNamed(param, connectPkg, "Request")
+}
+
+// receiverName returns the bare type name of a method receiver, ignoring a
+// pointer and any type arguments.
+func receiverName(t types.Type) string {
+	if ptr, ok := types.Unalias(t).(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok || named.Obj() == nil {
+		return ""
+	}
+	return named.Obj().Name()
 }
 
 // returnsClientStream reports whether the first result of call is
@@ -255,9 +295,10 @@ func returnsClientStream(pass *analysis.Pass, call *ast.CallExpr) bool {
 
 // deadlineLess reports whether expr is a context rooted at Background or TODO
 // with no deadline added on the way. A local variable is followed back to the
-// expression that defined it, a few hops at most.
-func deadlineLess(pass *analysis.Pass, defs map[types.Object]ast.Expr, expr ast.Expr, depth int) bool {
-	if depth > 4 {
+// write that reaches at, so a later assignment, or an assignment in a sibling
+// branch, is not mistaken for the value the call sees.
+func deadlineLess(pass *analysis.Pass, defs map[types.Object][]contextDef, expr ast.Expr, at token.Pos, depth int) bool {
+	if depth > 8 {
 		return false
 	}
 	switch e := ast.Unparen(expr).(type) {
@@ -266,11 +307,13 @@ func deadlineLess(pass *analysis.Pass, defs map[types.Object]ast.Expr, expr ast.
 		if obj == nil {
 			obj = pass.TypesInfo.Defs[e]
 		}
-		def, ok := defs[obj]
+		def, ok := resolveDef(defs[obj], at)
 		if !ok {
 			return false
 		}
-		return deadlineLess(pass, defs, def, depth+1)
+		// The write happens after its own right-hand side is evaluated, so the
+		// expression is resolved against the statement's position.
+		return deadlineLess(pass, defs, def.expr, def.pos, depth+1)
 	case *ast.CallExpr:
 		fn := calleeFunc(pass, e)
 		if fn == nil || fn.Pkg() == nil || fn.Pkg().Path() != contextPkg {
@@ -279,62 +322,157 @@ func deadlineLess(pass *analysis.Pass, defs map[types.Object]ast.Expr, expr ast.
 		switch fn.Name() {
 		case "Background", "TODO":
 			return true
-		case "WithValue", "WithoutCancel":
-			return len(e.Args) > 0 && deadlineLess(pass, defs, e.Args[0], depth+1)
+		case "WithoutCancel":
+			// WithoutCancel drops the deadline of whatever it wraps, so its
+			// result never has one, however the parent was built.
+			return true
+		case "WithValue":
+			return len(e.Args) > 0 && deadlineLess(pass, defs, e.Args[0], at, depth+1)
 		}
 	}
 	return false
 }
 
-// definingExprs maps each variable to the expression that defined it.
-func definingExprs(pass *analysis.Pass) map[types.Object]ast.Expr {
-	defs := make(map[types.Object]ast.Expr)
+// contextDef is one write to a variable: the expression assigned to it, the
+// statement that performs the write, and the innermost block containing it.
+type contextDef struct {
+	expr  ast.Expr
+	pos   token.Pos
+	block *ast.BlockStmt
+}
+
+// resolveDef returns the write that reaches a use at pos: the last write before
+// pos whose block encloses it. A write in a sibling branch does not enclose the
+// use, and a write after the use is never considered, so neither can change
+// what the call sees.
+func resolveDef(defs []contextDef, pos token.Pos) (contextDef, bool) {
+	for i := len(defs) - 1; i >= 0; i-- {
+		def := defs[i]
+		if def.pos >= pos {
+			continue
+		}
+		if def.block != nil && (pos < def.block.Pos() || pos > def.block.End()) {
+			continue
+		}
+		return def, true
+	}
+	return contextDef{}, false
+}
+
+// definingExprs maps each variable to the writes that target it, in source
+// order. A use is resolved against this list by position: a single "last
+// assignment" cannot express reaching definitions, so a multi-value assignment,
+// a self-referential one, and an assignment after the call each broke it.
+func definingExprs(pass *analysis.Pass) map[types.Object][]contextDef {
+	defs := make(map[types.Object][]contextDef)
 	for _, file := range pass.Files {
+		var stack []ast.Node
 		ast.Inspect(file, func(n ast.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return false
+			}
+			stack = append(stack, n)
+			block := enclosingBlock(stack)
 			switch s := n.(type) {
 			case *ast.AssignStmt:
-				if len(s.Lhs) != len(s.Rhs) {
-					return true
-				}
-				for i, lhs := range s.Lhs {
-					id, ok := lhs.(*ast.Ident)
-					if !ok {
-						continue
-					}
-					if obj := objectOf(pass, id); obj != nil {
-						defs[obj] = s.Rhs[i]
-					}
-				}
+				recordAssign(pass, defs, s, block)
 			case *ast.ValueSpec:
-				if len(s.Names) != len(s.Values) {
-					return true
-				}
-				for i, name := range s.Names {
-					if obj := pass.TypesInfo.Defs[name]; obj != nil {
-						defs[obj] = s.Values[i]
-					}
-				}
+				recordValueSpec(pass, defs, s, block)
 			}
 			return true
 		})
 	}
+	for obj, list := range defs {
+		slices.SortFunc(list, func(a, b contextDef) int {
+			return cmp.Compare(a.pos, b.pos)
+		})
+		defs[obj] = list
+	}
 	return defs
 }
 
-// contextParam returns the name of the context parameter of lit and the object
-// it defines. A named "_" parameter has no object.
-func contextParam(pass *analysis.Pass, lit *ast.FuncLit) (*ast.Ident, types.Object) {
-	if lit.Type == nil || lit.Type.Params == nil {
-		return nil, nil
+// recordAssign records the writes an assignment performs.
+func recordAssign(pass *analysis.Pass, defs map[types.Object][]contextDef, s *ast.AssignStmt, block *ast.BlockStmt) {
+	for _, pair := range bindings(s.Lhs, s.Rhs) {
+		recordWrite(pass, defs, pair[0], pair[1], s.Pos(), block)
 	}
-	for _, field := range lit.Type.Params.List {
-		if !isNamed(pass.TypesInfo.TypeOf(field.Type), contextPkg, "Context") || len(field.Names) == 0 {
+}
+
+func recordValueSpec(pass *analysis.Pass, defs map[types.Object][]contextDef, s *ast.ValueSpec, block *ast.BlockStmt) {
+	names := make([]ast.Expr, len(s.Names))
+	for i, name := range s.Names {
+		names[i] = name
+	}
+	for _, pair := range bindings(names, s.Values) {
+		recordWrite(pass, defs, pair[0], pair[1], s.Pos(), block)
+	}
+}
+
+// bindings pairs each bound name with the expression that supplies its value. A
+// single right-hand side bound to several names is a multi-value call, so every
+// name it binds comes from that expression; that is how
+// ctx, cancel := WithTimeout(...) is written. Other arities pair up element by
+// element, and a mismatch yields nothing.
+func bindings(lhs, rhs []ast.Expr) [][2]ast.Expr {
+	if len(lhs) == 0 || len(rhs) == 0 {
+		return nil
+	}
+	if len(rhs) != 1 && len(lhs) != len(rhs) {
+		return nil
+	}
+	pairs := make([][2]ast.Expr, len(lhs))
+	for i, left := range lhs {
+		if len(rhs) == 1 {
+			pairs[i] = [2]ast.Expr{left, rhs[0]}
 			continue
 		}
-		name := field.Names[0]
-		return name, pass.TypesInfo.Defs[name]
+		pairs[i] = [2]ast.Expr{left, rhs[i]}
 	}
-	return nil, nil
+	return pairs
+}
+
+func recordWrite(pass *analysis.Pass, defs map[types.Object][]contextDef, lhs ast.Expr, expr ast.Expr, pos token.Pos, block *ast.BlockStmt) {
+	id, ok := lhs.(*ast.Ident)
+	if !ok || id.Name == "_" {
+		return
+	}
+	obj := objectOf(pass, id)
+	if obj == nil {
+		return
+	}
+	defs[obj] = append(defs[obj], contextDef{expr: expr, pos: pos, block: block})
+}
+
+// enclosingBlock returns the innermost block on the traversal stack.
+func enclosingBlock(stack []ast.Node) *ast.BlockStmt {
+	for i := len(stack) - 1; i >= 0; i-- {
+		if block, ok := stack[i].(*ast.BlockStmt); ok {
+			return block
+		}
+	}
+	return nil
+}
+
+// contextParam returns the position the handler rule reports for the context
+// parameter of lit, the parameter's name when it has one, and the object that
+// name defines. An unnamed parameter cannot be used, so it has no object and
+// the rule still reports it.
+func contextParam(pass *analysis.Pass, lit *ast.FuncLit) (token.Pos, *ast.Ident, types.Object) {
+	if lit.Type == nil || lit.Type.Params == nil {
+		return token.NoPos, nil, nil
+	}
+	for _, field := range lit.Type.Params.List {
+		if !isNamed(pass.TypesInfo.TypeOf(field.Type), contextPkg, "Context") {
+			continue
+		}
+		if len(field.Names) == 0 {
+			return field.Type.Pos(), nil, nil
+		}
+		name := field.Names[0]
+		return name.Pos(), name, pass.TypesInfo.Defs[name]
+	}
+	return token.NoPos, nil, nil
 }
 
 // identUsed reports whether obj appears anywhere in body.
@@ -381,8 +519,17 @@ func streamIsReleased(pass *analysis.Pass, body *ast.BlockStmt, parents map[ast.
 			// Passed to another call, returned, or stored: ownership leaves this
 			// function, so the rule stops here.
 			released = true
-		case *ast.AssignStmt, *ast.ValueSpec:
-			// Copied into another variable, which may be closed elsewhere.
+		case *ast.AssignStmt:
+			// The left side overwrites the handle; the stream it held is still
+			// this function's to close. Only a right-hand use hands ownership
+			// over. Treating `stream = nil` as a release hid the leak it
+			// creates.
+			if !identInExprs(parent.Lhs, id) {
+				released = true
+			}
+		case *ast.ValueSpec:
+			// A name in a declaration is a definition, so a use here is on the
+			// right side: the handle is copied out.
 			released = true
 		case *ast.UnaryExpr:
 			// &stream: the address escapes.
@@ -469,12 +616,27 @@ func isNamed(t types.Type, pkg, name string) bool {
 	return named.Obj().Pkg().Path() == pkg && named.Obj().Name() == name
 }
 
-// allowed reports whether pos carries the allow marker on its line.
+// identInExprs reports whether id is one of exprs. The traversal gives an
+// identifier that is a direct child of an AssignStmt, so a match means it is an
+// assignment target rather than a value read.
+func identInExprs(exprs []ast.Expr, id *ast.Ident) bool {
+	for _, expr := range exprs {
+		if expr == id {
+			return true
+		}
+	}
+	return false
+}
+
+// allowed reports whether pos carries the allow marker on its line. The file
+// name must match too: a directive in another file that happens to sit on the
+// same line number must not silence this one.
 func allowed(pass *analysis.Pass, pos token.Pos) bool {
-	line := pass.Fset.Position(pos).Line
+	target := pass.Fset.Position(pos)
 	for _, file := range pass.Files {
 		for _, group := range file.Comments {
-			if pass.Fset.Position(group.End()).Line != line {
+			end := pass.Fset.Position(group.End())
+			if end.Filename != target.Filename || end.Line != target.Line {
 				continue
 			}
 			for _, comment := range group.List {

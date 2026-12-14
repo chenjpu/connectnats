@@ -6,9 +6,11 @@
 
 | 规则 | 报什么 | 不报什么 |
 |---|---|---|
-| `connectnatsstreamclose` | 在函数内创建、既没有 `Close` 也没有交给别人的 `connect.ClientStream`：它会一直占着并发名额与路由 | 已 `defer stream.Close()`、被 `return`、被传给别的函数、被存进变量/字段、或被闭包捕获（所有权可能已经转移） |
-| `connectnatsunaryctx` | 一元调用（生成的客户端方法或 `connect.Client.CallUnary`）与 `Transport.NewClientStream` 收到**没有 deadline** 的 ctx：`context.Background()`/`TODO()`，以及从它们派生的 `WithValue`/`WithoutCancel` | 调用方传入的 ctx；`WithTimeout`/`WithDeadline`；`WithCancel`（调用方拿到了 cancel 句柄） |
-| `connectnatshandlerctx` | 传给 `connect.NewUnaryHandler`/`NewServerStreamHandler`/`NewClientStreamHandler`/`NewBidiStreamHandler` 的 handler 字面量从不读 `ctx`，或把参数写成 `_`：取消与 deadline 都无法中止它 | 读过 ctx 的 handler；以命名函数注册的 handler（本规则只跟字面量） |
+| `connectnatsstreamclose` | 在函数内创建、既没有 `Close` 也没有交给别人的 `connect.ClientStream`：它会一直占着并发名额与路由。`:=` 与 `var stream, err = ...` 两种绑定形式都查；创建后用 `stream = nil` 覆盖掉句柄也算漏 | 已 `defer stream.Close()`、被 `return`、被传给别的函数、被赋给另一个变量/字段、或被闭包捕获（所有权可能已经转移） |
+| `connectnatsunaryctx` | 一元调用（接收者类型名以 `Client` 结尾、第二个参数是 `*connect.Request` 的方法）与 `Transport.NewClientStream` 收到**没有 deadline** 的 ctx：`context.Background()`/`TODO()`，以及从它们派生的 `WithValue`。`WithoutCancel` 无论包着什么都会丢掉 deadline，因此总是报 | 调用方传入的 ctx；`WithTimeout`/`WithDeadline`；`WithCancel`（调用方拿到了 cancel 句柄）；接收者不是 `...Client` 的同签名函数（服务端 handler、本地 helper） |
+| `connectnatshandlerctx` | 传给 `connect.NewUnaryHandler`/`NewServerStreamHandler`/`NewClientStreamHandler`/`NewBidiStreamHandler` 的 handler 字面量从不读 `ctx`，把参数写成 `_`，或干脆不写参数名：取消与 deadline 都无法中止它 | 读过 ctx 的 handler；以命名函数注册的 handler（本规则只跟字面量） |
+
+局部变量按「源码顺序 + 外层块」解析到调用点的定义：调用之后的赋值、兄弟分支里的赋值都不会被读回到这次调用，多值赋值（`ctx, cancel := ...`）与自引用赋值（`ctx = context.WithValue(ctx, ...)`）也按实际值跟踪。
 
 三条规则都**只查非测试文件**。测试里的 `context.Background()` 由 `-timeout` 兜底，测试里漏关的流由运行期断言 [`StreamTracker`](https://pkg.go.dev/github.com/chenjpu/connectnats#StreamTracker) 抓，两者分工不重叠。
 
@@ -37,6 +39,8 @@ CI 里挂两行即可：
 ```go
 ctx := context.Background() // connectnats:allow
 ```
+
+匹配同时要求行号与文件名一致：另一个文件恰好同一行的注释不会误伤。`connectnatshandlerctx` 报在 context 参数那一行，多行 handler 的注释写在参数行上，而不是 `func(` 那一行。
 
 不用 `//nolint`，避免把工具绑死在 golangci-lint 上。
 

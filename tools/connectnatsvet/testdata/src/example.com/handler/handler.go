@@ -55,3 +55,25 @@ func StreamHandlerIgnoresContext() connect.Handler {
 		return nil
 	})
 }
+
+// UnnamedContextParam cannot use its context because the parameter has no name.
+// The old lookup returned nil for it and missed the handler entirely.
+func UnnamedContextParam() connect.Handler {
+	return connect.NewUnaryHandler[req, res]("/app.Svc/Unnamed", func(
+		context.Context, // want `handler ignores its context`
+		*connect.Request[req],
+	) (*connect.Response[res], error) {
+		return &connect.Response[res]{}, nil
+	})
+}
+
+// SuppressedOnParameterLine opts out with the directive on the line the rule
+// reports, which is the parameter rather than the literal's opening line.
+func SuppressedOnParameterLine() connect.Handler {
+	return connect.NewUnaryHandler[req, res]("/app.Svc/Suppressed", func(
+		ctx context.Context, // connectnats:allow
+		r *connect.Request[req],
+	) (*connect.Response[res], error) {
+		return &connect.Response[res]{}, nil
+	})
+}

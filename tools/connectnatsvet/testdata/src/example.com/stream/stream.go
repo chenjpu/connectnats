@@ -69,4 +69,49 @@ func ClosesInClosure(t *connectnats.Transport, ctx context.Context) error {
 	return stream.Send(nil)
 }
 
+// LeaksDeclaredStream is the declaration form of the same leak: var binds the
+// stream exactly like := does, so skipping ValueSpec hid it.
+func LeaksDeclaredStream(t *connectnats.Transport, ctx context.Context) error {
+	var stream, err = t.NewClientStream(ctx, connect.Spec{}) // want `stream is never closed`
+	if err != nil {
+		return err
+	}
+	return stream.Send(nil)
+}
+
+// ClosesDeclaredStream closes the declared stream, so it is left alone.
+func ClosesDeclaredStream(t *connectnats.Transport, ctx context.Context) error {
+	var stream, err = t.NewClientStream(ctx, connect.Spec{})
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	return nil
+}
+
+// OverwritesStream drops the handle without closing it. Overwriting a variable
+// is not a release: the stream it held still needs a Close.
+func OverwritesStream(t *connectnats.Transport, ctx context.Context) error {
+	stream, err := t.NewClientStream(ctx, connect.Spec{}) // want `stream is never closed`
+	if err != nil {
+		return err
+	}
+	stream = nil
+	if stream != nil {
+		return stream.Send(nil)
+	}
+	return nil
+}
+
+// CopiesStreamToLocal hands the handle to another variable, so the rule stops.
+func CopiesStreamToLocal(t *connectnats.Transport, ctx context.Context) error {
+	stream, err := t.NewClientStream(ctx, connect.Spec{})
+	if err != nil {
+		return err
+	}
+	other := stream
+	defer other.Close()
+	return nil
+}
+
 func consume(connect.ClientStream) error { return nil }

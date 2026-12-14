@@ -2461,3 +2461,36 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **给帧式拒绝路径加计数器**：这条路径没有 `serverStream`，计数器无处安放；新增全局计数会把不同调用混在一起，交给日志更诚实。
 
 **后果与复查条件**：线协议、Go API、选项默认值均不变，`CHANGELOG` 不改、不发版本。`WithInboxPrefix` 含 `/` 的配置从「构造成功、调用必失败」改为「构造失败」，属于收紧非法输入。新增/更新用例：`TestMountRejectsInvalidOptions`（nil codec/compressor、含 `/` 的前缀）、`TestEnvelopeValidationMatchesBothForms/duplicate_timeout`、`TestClientCloseSendRetriesAfterPublishFailure`、`TestEncodeEndStreamDropsUnrepresentableTrailer`、`TestServerStreamDropsUnrepresentableTrailer`、`TestRejectDegradesToCodeOnlyOnMaxPayload`、`TestRejectPublishFailureIsLogged`、`TestTransportReportsRepeatedPoolDenial`、`TestMountReportsRepeatedPoolDenial`。复查条件：若 `nats.go` 给订阅错误补上 subject 或提供每订阅可读的错误，探针可以删除，`poolRejection` 直接按 subject 判定；若 `connect.Header` 允许非 token 键，第 3 条的过滤条件随之调整。
+
+---
+
+## ADR-077 `connectnats-vet` 的七处判定修正（细化 ADR-051 第 5、6 条，不改其结论）
+
+**背景**：同一轮扫描对 `tools/connectnatsvet` 提出 7 条，逐条按 `ec31b8f` 复核后确认成立。它们有一个共同点：规则声称只报「能证明的形状」，实际却因为实现偷懒同时产生误报与漏报。
+
+1. `WithoutCancel` 在 `deadlineLess` 里和 `WithValue` 一样递归父 ctx。它显式移除 deadline，无论父 ctx 有没有，结果都没有 deadline，于是 `WithoutCancel(WithTimeout(...))` 被当成有 deadline。
+2. `definingExprs` 只保留每个对象「源码顺序最后一次」的赋值，并跳过左右数量不等的赋值。这不是 reaching definition：`ctx, cancel := WithTimeout(ctx, ...)` 这种多值赋值被跳过而留下旧的 `Background`；`ctx = WithValue(ctx, ...)` 递归回同一赋值直至深度上限；调用之后的赋值又会被读回到调用之前。
+3. `streamIsReleased` 把所有 `AssignStmt`/`ValueSpec` 中的使用都当作所有权转移。`stream = nil` 只是覆盖句柄，流本身仍要 `Close`，却被判为已释放。
+4. `runStreamClose` 只识别 `AssignStmt`，`var stream, err = t.NewClientStream(...)` 完全漏报。
+5. `allowed` 只比较行号、不比较文件名，任意文件同一行的 `//connectnats:allow` 都能压掉本文件的诊断；handler 规则又在 `FuncLit.Pos()`（`func(` 那一行）检查抑制，而 `Reportf` 落在 context 参数那一行。
+6. `isRPCShape` 仅凭 `(context.Context, *connect.Request)` 就把函数当作 RPC，服务端 handler 与同签名的本地 helper 会被当成客户端方法调用。
+7. `contextParam` 要求参数有名字；`func(context.Context, *connect.Request[req])` 这种写法返回 nil，规则漏报，而未命名参数根本不可能使用 ctx。
+
+**决定**：
+
+1. **`WithoutCancel` 恒无 deadline**：`deadlineLess` 对它直接返回 true，不再递归。
+2. **按位置解析定义**：`definingExprs` 改为 `map[types.Object][]contextDef`，每项记录赋值表达式、语句位置与最内层块；`resolveDef` 取「位置严格在前、且块包含调用点」的最后一次写入。单右值多左值（多值调用）把同一个表达式绑定给所有左值；其余按位配对。赋值语句自身的右值按语句位置解析，因此自引用读到的是更早的写入。
+3. **左值不是释放**：`streamIsReleased` 遇到 `AssignStmt` 时，标识符若在该语句的 `Lhs` 中只表示句柄被覆盖，继续扫描；在 `Rhs` 中才是所有权转移。`ValueSpec` 中的使用必然在右值，仍按转移处理。
+4. **声明形式纳入检查**：`runStreamClose` 抽出 `reportUnclosedStream`，`AssignStmt` 与 `ValueSpec`（单值）都走同一条判定。
+5. **抑制按文件与行精确匹配**：`allowed` 同时比较 `Filename` 与行号；handler 规则在 `contextParam` 返回的报告位置检查抑制。
+6. **客户端方法需要接收者证据**：`isRPCShape` 要求 `fn` 是方法、接收者类型名以 `Client` 结尾，再检查第二个参数是 `*connect.Request`。`Transport.NewClientStream` 保留独立分支。
+7. **未命名参数照报**：`contextParam` 返回报告位置、名字（可能为 nil）与对象；没有名字时位置取 `field.Type.Pos()`，规则仍报「ignores its context」，因为这样的参数按语言规则无法使用。
+
+**已否决**：
+
+- **引入完整数据流/SSA**：规则只需要判断「这次调用的 ctx 是否源于 Background/TODO」，`go/analysis` 已带类型信息，按位置 + 外层块足够；接入 SSA 会把 `tools/` 的依赖与复杂度抬高一个量级，收益只是覆盖少数分支交错。
+- **`stream = nil` 视为释放**：那正是漏报本身；覆盖句柄不会关闭它持有的并发名额与路由。
+- **按签名区分客户端方法与服务端 handler**：两者的参数完全同形，只能靠接收者；包路径会随生成器与用户目录变化，不稳定。
+- **抑制只按行号**：跨文件同行误伤难以排查，而比较文件名没有成本。
+
+**后果与复查条件**：只影响 `tools/` 子模块，主模块的 Go API、线协议与选项默认值不变，`CHANGELOG` 不改、不发版本（`tools/` 按自己的 tag 线发布）。新增 fixture：`WithoutCancelContext`、`ReassignedByMultiValueCall`、`SelfReferentialValue`、`ReassignedAfterCall`、`TimedOnOneBranchOnly`、`ReassignedInBranch`、`LeaksDeclaredStream`、`ClosesDeclaredStream`、`OverwritesStream`、`CopiesStreamToLocal`、`UnnamedContextParam`、`SuppressedOnParameterLine`、`CallsHandlerWithBackground`/`CallsHandlerMethodWithBackground`，以及 `example.com/handler/directive.go`（同行跨文件抑制必须无效）。复查条件：若后续把规则迁到 SSA，第 2 条的位置/块模型由 SSA 的 reaching definition 取代；若生成的客户端方法改回 `*connect.Request` 之外的信封，第 6 条的第二个参数判断随之调整。
