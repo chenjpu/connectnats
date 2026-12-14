@@ -29,7 +29,8 @@ type frameQueue struct {
 	frames    chan *nats.Msg
 	overflow  chan struct{}
 	closeOnce sync.Once
-	// dropped counts the frames the demux discarded because frames was full.
+	// dropped counts the frames the demux discarded: the one that found frames
+	// full, and every later one that arrived before the reader unsubscribed.
 	dropped atomic.Int64
 }
 
@@ -42,10 +43,13 @@ func newFrameQueue(capacity int) *frameQueue {
 }
 
 // deliver hands one frame to the reader without blocking. A full queue wakes
-// the reader through overflow, which then fails the call, and counts the drop.
+// the reader through overflow, which then fails the call. Every frame the queue
+// cannot accept is counted: the one that finds it full and each later one that
+// arrives before the reader is gone, so the count reports the whole burst.
 func (q *frameQueue) deliver(msg *nats.Msg) {
 	select {
 	case <-q.overflow:
+		q.dropped.Add(1)
 		return
 	default:
 	}

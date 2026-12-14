@@ -732,7 +732,9 @@ func (s *serverStream) publishRawLocked(subject string, frame *frame, payload []
 	switch {
 	case errors.Is(err, nats.ErrMaxPayload):
 		return errorf(connect.CodeResourceExhausted, "frame exceeds the NATS maximum payload").WithCause(err)
-	case errors.Is(err, nats.ErrConnectionClosed):
+	case errors.Is(err, nats.ErrHeadersNotSupported):
+		return errorf(connect.CodeUnimplemented, "the NATS server does not support headers").WithCause(err)
+	case errors.Is(err, nats.ErrConnectionClosed), errors.Is(err, nats.ErrConnectionDraining):
 		return errorf(connect.CodeUnavailable, "NATS connection closed").WithCause(err)
 	default:
 		return errorf(connect.CodeUnavailable, "publish frame: %v", err).WithCause(err)

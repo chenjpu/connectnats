@@ -16,6 +16,8 @@ package connectnats
 
 import (
 	"context"
+	"errors"
+	"io"
 	"log/slog"
 	"strings"
 	"testing"
@@ -25,6 +27,7 @@ import (
 	"github.com/chenjpu/connectnats/internal/natstest"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 // newUnaryCallForTest builds the minimum state publishStatus and finish need.
@@ -229,5 +232,147 @@ func TestUnarySecondResponseIsCounted(t *testing.T) {
 	}
 	if !call.received {
 		t.Fatal("the first response was not recorded")
+	}
+}
+
+// blockingMarshalCodec stalls one MarshalWrite call until release is closed. It
+// stages the window between PublishMsg returning and Send marking sent, which is
+// otherwise too short to hit on purpose: the codec is the last thing that runs
+// before the request is published.
+type blockingMarshalCodec struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *blockingMarshalCodec) Name() string { return "blocking" }
+
+func (c *blockingMarshalCodec) MarshalWrite(_ context.Context, dst io.Writer, _ any) error {
+	close(c.started)
+	<-c.release
+	_, err := dst.Write([]byte{0})
+	return err
+}
+
+func (c *blockingMarshalCodec) UnmarshalRead(context.Context, io.Reader, any) error {
+	return errors.New("blockingMarshalCodec does not decode")
+}
+
+// TestUnaryCancelSurvivesCloseDuringSend covers the window between PublishMsg
+// returning and Send recording sent. A Close in that window has nothing to
+// cancel yet, so it must leave the token alone; Send publishes the request and
+// then sends the cancel. Before the fix the token was consumed by the early
+// Close and no later path could send it, so the handler kept running.
+func TestUnaryCancelSurvivesCloseDuringSend(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	transport, err := NewTransport(conn)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+
+	const (
+		subject  = "test.unary.cancel.window"
+		service  = "acme.ping.v1.PingService"
+		streamID = "cancel-window"
+	)
+	requestSub, err := conn.SubscribeSync(subject)
+	if err != nil {
+		t.Fatalf("subscribe request: %v", err)
+	}
+	t.Cleanup(func() { _ = requestSub.Unsubscribe() })
+	cancelSub, err := conn.SubscribeSync(cancelCallSubject(transport.opts.subjectPrefix, service, streamID))
+	if err != nil {
+		t.Fatalf("subscribe cancel: %v", err)
+	}
+	t.Cleanup(func() { _ = cancelSub.Unsubscribe() })
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	codec := &blockingMarshalCodec{started: make(chan struct{}), release: make(chan struct{})}
+	call := &unaryCall{
+		t:               transport,
+		opts:            transport.opts,
+		conn:            conn,
+		streamID:        streamID,
+		subject:         subject,
+		service:         service,
+		procedureHeader: []string{testPingProcedure},
+		respInbox:       transport.poolPrefix + streamID + "." + inboxResponseSuffix,
+		ctx:             context.Background(),
+		codec:           codec,
+		requestCoding:   encodingIdentity,
+		wake:            make(chan struct{}),
+	}
+	if err := transport.reserve(); err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	if err := transport.attach(call); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+
+	sendErr := make(chan error, 1)
+	go func() { sendErr <- call.Send(&wrapperspb.StringValue{Value: "hi"}) }()
+	select {
+	case <-codec.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Send never reached the codec")
+	}
+
+	// The request is still in the encoder, so Close has nothing to cancel.
+	if err := call.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	call.mu.Lock()
+	consumed := call.cancelSent
+	call.mu.Unlock()
+	if consumed {
+		t.Fatal("Close consumed the cancel token before the request was published")
+	}
+	if msg, err := cancelSub.NextMsg(testQuietTimeout); err == nil {
+		t.Fatalf("cancel was published before the request: %v", msg.Header)
+	}
+
+	close(codec.release)
+	select {
+	case err := <-sendErr:
+		if err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Send did not return after the codec was released")
+	}
+	if _, err := requestSub.NextMsg(2 * time.Second); err != nil {
+		t.Fatalf("request never reached the wire: %v", err)
+	}
+	msg, err := cancelSub.NextMsg(2 * time.Second)
+	if err != nil {
+		t.Fatalf("cancel was lost: %v", err)
+	}
+	if len(msg.Data) != 0 {
+		t.Fatalf("cancel payload = %q, want empty", msg.Data)
+	}
+}
+
+// TestUnarySendRejectsAFinishedCall pins the Send entry checks the frame path
+// also has: a released call reports io.EOF, a canceled context reports canceled
+// before the marshal, and a second request is still a programming error.
+func TestUnarySendRejectsAFinishedCall(t *testing.T) {
+	t.Parallel()
+	msg := &wrapperspb.StringValue{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceled := &unaryCall{ctx: ctx, wake: make(chan struct{})}
+	if err := canceled.Send(msg); connect.CodeOf(err) != connect.CodeCanceled {
+		t.Fatalf("Send on a canceled call = %v, want canceled", err)
+	}
+	finished := &unaryCall{ctx: context.Background(), wake: make(chan struct{}), terminal: true}
+	if err := finished.Send(msg); !errors.Is(err, io.EOF) {
+		t.Fatalf("Send on a released call = %v, want io.EOF", err)
+	}
+	sent := &unaryCall{ctx: context.Background(), wake: make(chan struct{}), sent: true}
+	if err := sent.Send(msg); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("second Send = %v, want internal", err)
 	}
 }

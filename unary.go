@@ -64,8 +64,12 @@ func parseConnectCode(name string) connect.Code {
 }
 
 // singleHeaderValue returns the only value of key, or "" when the key is absent
-// or repeated. Single-message optional headers use it where a repeated value
-// can only be ignored.
+// or repeated. A repeated value therefore reads as absent, so this helper is
+// only for headers where absent means "use the default" and the default still
+// validates: the single-message request headers. A scalar response header that
+// chooses between success and failure must go through headerSingle or
+// headerBool instead, or a peer that repeats the header could turn its error
+// response into a successful one (ADR-074).
 func singleHeaderValue(headers map[string][]string, key string) string {
 	if values := headers[key]; len(values) == 1 {
 		return values[0]

@@ -524,3 +524,27 @@ func TestTransportPoolDropKeepsAcceptingCalls(t *testing.T) {
 		t.Fatalf("response = %q, want %q", out.Value, "pong:hi")
 	}
 }
+
+// TestFrameQueueCountsEveryDiscardedFrame pins the drop counter. The frame that
+// finds the queue full triggers the overflow, and every frame that arrives
+// before the reader unsubscribes is discarded too, so DroppedMessages reports
+// the burst instead of just its first frame.
+func TestFrameQueueCountsEveryDiscardedFrame(t *testing.T) {
+	t.Parallel()
+	queue := newFrameQueue(1)
+	queue.deliver(&nats.Msg{Data: []byte("kept")})
+	for i := 0; i < 3; i++ {
+		queue.deliver(&nats.Msg{Data: []byte("late")})
+	}
+	if got := queue.dropped.Load(); got != 3 {
+		t.Fatalf("dropped = %d, want 3", got)
+	}
+	select {
+	case <-queue.overflow:
+	default:
+		t.Fatal("overflow was not signalled")
+	}
+	if got := len(queue.frames); got != 1 {
+		t.Fatalf("queued frames = %d, want 1", got)
+	}
+}

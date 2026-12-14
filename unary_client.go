@@ -273,12 +273,28 @@ func (c *unaryCall) SendHeaders() error { return nil }
 // direction.
 func (c *unaryCall) CloseSend() error { return nil }
 
+// sendBlockerLocked reports why Send cannot start, or nil. It runs before the
+// marshal so a call that already ended rejects the message without paying for
+// one, and it mirrors the frame path's writeBlockerLocked: a released call
+// reports io.EOF for a clean end. The caller must hold mu.
+func (c *unaryCall) sendBlockerLocked() error {
+	if c.terminal {
+		if c.terminalErr == nil {
+			return io.EOF
+		}
+		return c.terminalErr
+	}
+	if err := c.ctx.Err(); err != nil {
+		return contextError(err)
+	}
+	return nil
+}
+
 // Send publishes the single request message. A second Send is a programming
 // error and fails without touching the wire.
 func (c *unaryCall) Send(msg any) error {
 	c.mu.Lock()
-	if c.terminal {
-		err := c.terminalErr
+	if err := c.sendBlockerLocked(); err != nil {
 		c.mu.Unlock()
 		return err
 	}
@@ -342,10 +358,17 @@ func (c *unaryCall) Send(msg any) error {
 	}
 	c.mu.Lock()
 	c.sent = true
+	retryCancel := c.terminal && !c.cancelSent
 	if c.info != nil {
 		c.info.SendStats = stats
 	}
 	c.mu.Unlock()
+	// A Close, abort, or context end that ran while PublishMsg was in flight
+	// found sent still false and left the cancel token unused. The request is
+	// on the wire now, so this is the last chance to tell the peer to drop it.
+	if retryCancel {
+		c.publishCancel()
+	}
 	return nil
 }
 
@@ -409,6 +432,11 @@ func (c *unaryCall) Receive(msg any) (retErr error) {
 // call that received a message anyway. The frame path cancels because a
 // rejected frame can still have a live handler behind it.
 //
+// Every scalar header is read strictly. A repeated Connect-Error-Code or
+// compression header is a protocol error, not an absent header: reading a
+// repeat as absent would let a peer turn its error response into a successful
+// one.
+//
 //nolint:gocyclo // one branch per response shape; splitting it would repeat the header validation.
 func (c *unaryCall) decodeResponse(raw *nats.Msg, msg any) error {
 	// A NATS status message carries Status instead of Connect-Error-Code. It is
@@ -423,8 +451,16 @@ func (c *unaryCall) decodeResponse(raw *nats.Msg, msg any) error {
 	if err := checkHeaderBytes(header, c.opts.headerMaxBytes); err != nil {
 		return err
 	}
-	if codeName := singleHeaderValue(header, headerErrorCode); codeName != "" {
-		remote := connect.NewError(parseConnectCode(codeName), singleHeaderValue(header, headerErrorMessage))
+	codeName, hasCode, err := headerSingle(header, headerErrorCode)
+	if err != nil {
+		return err
+	}
+	if hasCode {
+		message, _, err := headerSingle(header, headerErrorMessage)
+		if err != nil {
+			return err
+		}
+		remote := connect.NewError(parseConnectCode(codeName), message)
 		// The body carries the end-stream payload, so a server that attached
 		// error details or debug info is not reduced to code and message here.
 		if len(raw.Data) > 0 {
@@ -441,7 +477,10 @@ func (c *unaryCall) decodeResponse(raw *nats.Msg, msg any) error {
 	if err := (streamBudget{limit: c.opts.streamMaxBytes}).admit(0, len(raw.Data)); err != nil {
 		return err
 	}
-	coding := singleHeaderValue(header, headerContentEncoding)
+	coding, _, err := headerSingle(header, headerContentEncoding)
+	if err != nil {
+		return err
+	}
 	if coding == "" {
 		coding = encodingIdentity
 	}
@@ -449,8 +488,12 @@ func (c *unaryCall) decodeResponse(raw *nats.Msg, msg any) error {
 	if decompressor == nil && coding != encodingIdentity {
 		return errorf(connect.CodeUnimplemented, "unknown response encoding %q", coding)
 	}
+	compressed, _, err := headerBool(header, headerCompressed)
+	if err != nil {
+		return err
+	}
 	decoded, err := decompressMessage(
-		streamMessage{raw: raw.Data, compressed: singleHeaderValue(header, headerCompressed) == "1"},
+		streamMessage{raw: raw.Data, compressed: compressed},
 		decompressor,
 		coding,
 		c.opts.readMaxBytes,
@@ -534,14 +577,20 @@ func (c *unaryCall) onContextDone() {
 // publishCancel publishes at most one best-effort cancellation. A call that
 // already received its response, or that never sent a request, has nothing to
 // cancel, and a publish without subscribers is dropped by NATS.
+//
+// The one chance to cancel is consumed only when the publish happens. A
+// terminal state that arrives before Send has published the request therefore
+// leaves the token for Send, which re-checks after publishing: a cancel
+// published before the request would reach the server with no route to drop and
+// let the handler run to its own deadline.
 func (c *unaryCall) publishCancel() {
 	c.mu.Lock()
-	skip := c.cancelSent || !c.sent || c.received
-	c.cancelSent = true
-	c.mu.Unlock()
-	if skip {
+	if c.cancelSent || !c.sent || c.received {
+		c.mu.Unlock()
 		return
 	}
+	c.cancelSent = true
+	c.mu.Unlock()
 	_ = c.conn.Publish(cancelCallSubject(c.opts.subjectPrefix, c.service, c.streamID), nil)
 }
 

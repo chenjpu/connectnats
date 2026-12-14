@@ -2373,3 +2373,28 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **去掉每流 reader goroutine 换更少 goroutine**：那会把解码搬回 demux，一条慢流就会阻塞全池，是倒退。共享连接靠部署形状解决，不靠删 goroutine。
 
 **后果与复查条件**：本轮不改变 API、线协议、选项默认值与任何运行时行为；唯一的生产建议是部署形状，唯一的新代码是 `example/` 下的压测器。方向 1 的触发条件是「单核 <10k rps 且 CPU 已满」「WAN 带宽或流量成本成为约束」「单节点目标 >50k rps」三者之一；方向 2 的触发条件是「GC 稳定 >15% 且 p99 出现与 GC 相关的抖动」。两条都以真实部署 profile 为准，本机合成数据不算满足。届时按 `optimization-plan.md` §3.4 的验收项重新复算，不在本条上追加例外。
+
+## ADR-074 单消息一元路径与帧路径的严格度对齐：取消令牌只在发布时消费、响应标量头严格读、丢帧全量计数
+
+**背景**：1.0 后对根包 32 个生产文件逐行评审了一次（记录见 `docs/code-review-tracker.md` §14）。帧路径与单消息一元路径是两套实现，一元路径在三个边界上比帧路径宽松：取消令牌的消费时机、响应标量头的读法、有界队列的丢帧计数。三处都不改线协议，但前两处会让调用方看到与事实相反的结果。
+
+**事实**：
+
+1. `unaryCall.publishCancel` 先把 `cancelSent` 置真再判断是否跳过，而 `Send` 在 `PublishMsg` 返回后才置 `sent`。`Close`/`abort`/ctx 结束落在这段窗口内时，取消被记成「已发送」却没有发布，之后任何路径都因 `cancelSent` 直接返回。服务端 handler 只在 `Connect-Timeout-Ms` 或 `WithMaxCallDuration` 下才有界，两者都没配时它会跑到自己返回，持续占一个并发槽，`Service.Shutdown` 等 `unaryLive` 也会被拖住。
+2. 响应侧用 `singleHeaderValue`（重复值读成「缺失」）读 `Connect-Error-Code`、`Connect-Error-Message`、`Connect-Content-Encoding`、`Connect-Compressed`。重复的 `Connect-Error-Code` 因此走成功分支：body 是 end-stream JSON 时调用方拿到 `InvalidArgument` 并丢掉真实 code；body 为空时 proto 把空 payload 解成空消息，调用方拿到 **nil error**，错误态被报成成功。反向验证：把四条读取换回宽松版后，新增用例分别得到 `decodeResponse = <nil>` 与端到端 `want code internal, got nil error`。
+3. `frameQueue.deliver` 只在「队列已满、本帧触发溢出」时 `dropped.Add(1)`，溢出后到达的帧走早退分支不计数。一次洪峰里后续被丢弃的帧全部漏计，`DroppedMessages` 恒为 1，低估慢消费者的严重程度。
+
+**决定**：
+
+1. `publishCancel` 只在真正发布时置 `cancelSent`；尚未发送时直接返回，保留唯一一次机会。`Send` 在置 `sent` 后重查 `terminal && !cancelSent`，命中就补发取消——请求已经上线，此时补发是告诉对端丢弃的最后机会。
+2. 响应侧四个标量头改用 `headerSingle`/`headerBool`，重复或非 `0`/`1` 一律 `CodeInternal` 结束调用；`singleHeaderValue` 的注释收窄为「仅用于缺失即取默认、且默认仍会校验失败的请求侧头」。帧路径本来就是严格读法，一元不再有例外。
+3. `frameQueue.deliver` 在早退分支同样计数：触发溢出的帧与溢出后到达的帧都是被有界队列丢弃的，指标按整段洪峰计数，字段注释同步说明范围。
+4. `Send` 入口补 `terminal`/`ctx` 检查（`sendBlockerLocked`），已结束的调用报 `io.EOF`、已取消的报 `Canceled`，不再白付一次 marshal 并把请求发出去。顺带修正 `token.go` 注释（CSPRNG 失败是进程级 panic，不是「让调用失败」），并把服务端 `publishRawLocked` 的错误映射补齐 `ErrConnectionDraining`/`ErrHeadersNotSupported`，与客户端及 `mapPublishError` 一致。
+
+**已否决**：
+
+- **把 `sent` 置真提前到 `PublishMsg` 之前**：取消可能先于请求到达，服务端 `dispatchCancel` 查不到路由而丢弃，随后请求照常执行，问题比不补发更糟。
+- **溢出后不再计数、只改注释**：`DroppedMessages` 会退化成「是否溢出」的布尔语义，与 `design.md` §9 和 `metrics.go` 的字段定义（丢弃帧数）不符。早退分支本来就在终止路径上，原子加的成本可忽略。
+- **给 `randomToken` 的 panic 加 recover 并转成 `CodeInternal`**：CSPRNG 失败是进程级故障，`randomToken` 也在 NATS dispatch goroutine 上运行；把它降级成单个调用失败只会让不可信的令牌继续流向后续调用，并不恢复可信性。
+
+**后果与复查条件**：线协议、Go API、选项默认值均不变，`CHANGELOG` 不改、不发版本。新增用例：`TestUnaryCancelSurvivesCloseDuringSend`、`TestUnarySendRejectsAFinishedCall`、`TestUnaryResponseScalarHeadersAreStrict`、`TestUnaryResponseScalarHeadersAcceptSingles`、`TestUnaryDuplicateErrorCodeIsAProtocolError`、`TestFrameQueueCountsEveryDiscardedFrame`。复查条件：若一元发送改成异步队列（ADR-069 的边界），`sent` 与 `PublishMsg` 的先后关系变化，决定 1 必须重算；若 `crypto/rand.Text` 改为返回错误，`randomToken` 的失败语义按新签名重新裁决。

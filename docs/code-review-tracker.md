@@ -829,3 +829,20 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 反向验证 | 全量 `-race` 通过；池化缓冲在 `PublishMsg` 返回前不跨 goroutine 可见 |
 | 判据 | 四道门禁全绿 + `TestBenchmarkBudgets`；协议、API、选项默认值不变 |
 | 边界 | payload 只在 `PublishMsg` 返回前有效，这是一元的硬前提；若一元发送改走异步队列必须撤销本条。ADR-060 对帧流的结论仍有效 |
+
+## 14. 全量评审：单消息一元路径的三处边界（2026-12-14）
+
+来源：对根包 32 个生产文件（10 462 行）与 `internal/natstest`、`internal/testgate` 生产代码的逐行评审；84 个测试文件（25 590 行）作行为证据抽查。结论：无 blocking 问题；两条 Medium、一条 Low、三条 nit 全部修复，裁决见 ADR-074。线协议、Go API、选项默认值不变，因此 `CHANGELOG` 不改、不发版本。
+
+| 项 | 内容 |
+|---|---|
+| F-1 取消丢失（Medium） | `publishCancel` 先置 `cancelSent` 再判断跳过，`Send` 发布后才置 `sent`；`Close`/`abort`/ctx 结束落在这段窗口内时取消被记成已发送却没发布，之后所有路径都直接返回。修法：令牌只在真正发布时消费；`Send` 置 `sent` 后重查 `terminal && !cancelSent` 并补发。用例 `TestUnaryCancelSurvivesCloseDuringSend`：阻塞 codec 停在 `PublishMsg` 之前，`Close` 后断言令牌未消费、无取消上线；放开后再断言请求先到、取消随后到。旧实现失败在「Close consumed the cancel token」 |
+| F-2 错误态 fail-open（Medium） | 响应侧 `Connect-Error-Code`/`-Message`/`Connect-Content-Encoding`/`Connect-Compressed` 用 `singleHeaderValue`，重复值读成缺失；重复 code 走成功分支，空 body 时 proto 解成空消息，调用方拿到 nil error。修法：四个标量头改 `headerSingle`/`headerBool`，重复或非 `0`/`1` 一律 `CodeInternal`；`singleHeaderValue` 注释收窄为仅限请求侧「缺失即默认」的头。用例 `TestUnaryResponseScalarHeadersAreStrict`、`TestUnaryResponseScalarHeadersAcceptSingles`、`TestUnaryDuplicateErrorCodeIsAProtocolError`；反向验证旧实现分别得到 `decodeResponse = <nil>` 与端到端 `want code internal, got nil error` |
+| F-3 丢帧少报（Low） | `frameQueue.deliver` 只在触发溢出的那一帧 `dropped.Add(1)`，溢出后到达的帧早退不计数，一次洪峰里 `DroppedMessages` 恒为 1。修法：早退分支同样计数，字段注释写明范围是「整段洪峰」。用例 `TestFrameQueueCountsEveryDiscardedFrame`：1 槽队列投 4 帧，断言 `dropped = 3`；旧实现为 1 |
+| N-1 `Send` 入口 | 不查 ctx，且 `terminalErr == nil` 时返回 nil。修法：抽 `sendBlockerLocked`，已结束报 `io.EOF`、已取消报 `Canceled`、第二次发送报 `Internal`，与 `writeBlockerLocked` 对齐。用例 `TestUnarySendRejectsAFinishedCall` |
+| N-2 注释与行为 | `token.go` 注释写「让调用失败」，实际 `crypto/rand.Text` 是 panic 且可发生在 NATS dispatch goroutine 上；改为「进程级故障，故意不 recover 成调用错误」 |
+| N-3 错误映射 | 服务端 `publishRawLocked` 补 `ErrConnectionDraining`/`ErrHeadersNotSupported`，与客户端 `publishRawLocked` 及 `mapPublishError` 一致；只影响错误文案与 code，不影响正确性 |
+| 已核对无问题 | 锁序（`attach` mu→routesMu、`detach` 先放 routesMu 再取 mu，无反向嵌套）、`pending`/并发槽配平、`Shutdown` 撤订阅→abort→flush→等 drained、`terminate`/`abortWith`/`finalize` 幂等且只发一个 end、keepalive 单 goroutine 共享堆、`canonicalizeHeaders` 撞键拒绝、`validateInbox` 双方向约束、Metrics 回调均在锁外且由 `recoverCallback` 包裹 |
+| 测试工程 | 423 个 Test/Benchmark/Fuzz，只有 1 处 `t.Skip`（`bench_budget_test.go`，`-race` 下分配数不可比，理由正当）；不变量/状态矩阵/终止优先级/生命周期四组用例是锁序结论的主要依据 |
+| 门禁 | `gofmt -l .` 空、`go vet ./...` 空、`golangci-lint run ./...` 0 issue、`go test -race -count=1 ./...` 全 ok（含 `TestDocumentationConsistency`、`TestBenchmarkBudgets`）；`example` 的 gofmt/vet/build/test 干净 |
+| 未覆盖 | 84 个测试文件未逐行评审，只作行为证据抽查；nightly #24 的 1h `soak` 未核对；真实跨机 WAN、route 切换、NATS 服务器间分区与 24h soak 仍只能本机近似 |

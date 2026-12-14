@@ -15,11 +15,14 @@
 package connectnats
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connectproto"
+	"github.com/chenjpu/connectnats/internal/natstest"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -188,4 +191,104 @@ func (c *rawUnaryCall) expectSilence() {
 	if !errors.Is(err, nats.ErrTimeout) {
 		c.t.Fatalf("waiting for silence: %v", err)
 	}
+}
+
+// TestUnaryResponseScalarHeadersAreStrict pins the fail-closed reading of the
+// single response's scalar headers: a repeated or non-boolean value is a
+// protocol error, never a reason to fall back to decoding the body as a
+// successful message. Before the fix a repeated Connect-Error-Code read as
+// absent, so an empty body unmarshaled into an empty successful response.
+func TestUnaryResponseScalarHeadersAreStrict(t *testing.T) {
+	t.Parallel()
+	codec := connectproto.NewBinaryCodec()
+	cases := []struct {
+		name   string
+		header nats.Header
+	}{
+		{"duplicate error code", nats.Header{headerErrorCode: {"not_found", "not_found"}}},
+		{
+			"duplicate error message",
+			nats.Header{headerErrorCode: {"not_found"}, headerErrorMessage: {"a", "b"}},
+		},
+		{"duplicate response encoding", nats.Header{headerContentEncoding: {"identity", "identity"}}},
+		{"non-boolean compressed flag", nats.Header{headerCompressed: {"true"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			call := &unaryCall{opts: &options{}, codec: codec}
+			response := &nats.Msg{Header: tc.header}
+			err := call.decodeResponse(response, &wrapperspb.StringValue{})
+			if code := connect.CodeOf(err); code != connect.CodeInternal {
+				t.Fatalf("decodeResponse = %v, want internal", err)
+			}
+		})
+	}
+}
+
+// TestUnaryResponseScalarHeadersAcceptSingles is the control for the strict
+// cases: one error code still reaches the caller as that code, and one
+// compression flag still selects the decode path.
+func TestUnaryResponseScalarHeadersAcceptSingles(t *testing.T) {
+	t.Parallel()
+	codec := connectproto.NewBinaryCodec()
+	call := &unaryCall{opts: &options{}, codec: codec}
+	err := call.decodeResponse(
+		&nats.Msg{Header: nats.Header{headerErrorCode: {"not_found"}, headerErrorMessage: {"missing"}}},
+		&wrapperspb.StringValue{},
+	)
+	if code := connect.CodeOf(err); code != connect.CodeNotFound {
+		t.Fatalf("decodeResponse = %v (code %v), want not_found", err, code)
+	}
+	if err := call.decodeResponse(
+		&nats.Msg{Header: nats.Header{headerCompressed: {"0"}}},
+		&wrapperspb.StringValue{},
+	); err != nil {
+		t.Fatalf("uncompressed response = %v, want success", err)
+	}
+}
+
+// TestUnaryDuplicateErrorCodeIsAProtocolError drives the same duplicate through
+// a real call: a peer that repeats Connect-Error-Code must fail the call with
+// Internal instead of handing the caller an empty success.
+func TestUnaryDuplicateErrorCodeIsAProtocolError(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	transport, err := NewTransport(conn)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+	subject, err := subjectForProcedure(testSubjectPrefix, testPingProcedure)
+	if err != nil {
+		t.Fatalf("subjectForProcedure: %v", err)
+	}
+	sub, err := conn.SubscribeSync(subject)
+	if err != nil {
+		t.Fatalf("subscribe request: %v", err)
+	}
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	go func() {
+		request, err := sub.NextMsg(5 * time.Second)
+		if err != nil {
+			return
+		}
+		_ = conn.PublishMsg(&nats.Msg{
+			Subject: request.Reply,
+			Header: nats.Header{
+				headerErrorCode: {"not_found", "not_found"},
+			},
+		})
+	}()
+	var res wrapperspb.StringValue
+	err = connect.NewClient(transport).CallUnary(
+		context.Background(),
+		testSpec(),
+		&wrapperspb.StringValue{Value: "hi"},
+		&res,
+	)
+	natstest.RequireCode(t, err, connect.CodeInternal)
 }

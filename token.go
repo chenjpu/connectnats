@@ -30,8 +30,10 @@ import "crypto/rand"
 //
 // randomToken panics if the system CSPRNG fails. Without unpredictable
 // identifiers the inbox isolation this package promises is void, so a degraded
-// fallback would silently reopen the hole; failing the call is the honest
-// outcome.
+// fallback would silently reopen the hole; letting the panic escape is the
+// honest outcome. The panic is deliberately not converted into a call error:
+// randomToken also runs on NATS dispatch goroutines, and a failed CSPRNG is a
+// process-level fault, not one call's failure.
 func randomToken() string {
 	return rand.Text()
 }
