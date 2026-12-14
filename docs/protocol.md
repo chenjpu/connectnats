@@ -56,7 +56,7 @@ respInbox    : <inboxPrefix>.<transportToken>.<streamToken>.resp
 - `serviceToken` = procedure 去掉前导 `/` 后、第一个 `/` 之前的部分。
 - `methodToken` = 第一个 `/` 之后的部分，将其中的每个 `/` 替换为 `.`（保护 subject 层级）；**原始方法部分 MUST NOT 含 `.`**（替换产生的 `.` 不受此限）。
 - `serviceToken`、`methodToken` MUST 非空，MUST NOT 含空白、`*`、`>`。
-- `inboxPrefix` 默认 `_INBOX`。
+- `inboxPrefix` 默认 `_INBOX`，MUST 不含空白、通配符与 `/`。配置值在 `Mount`/`NewTransport` 构造期校验：前缀会拼进每个 inbox，若含 `/`，构造能通过却让之后每次调用都被 `validateInbox` 拒绝。
 - `instanceToken` 为每个服务端 `Service` 一个的 22 字符以上不可预测随机串，在 `Service` 生命周期内不变。
 - `routeToken` 为每个 RPC 一个的 22 字符以上不可预测随机串，**由服务端生成**。客户端不能选择或碰撞它，因此一次 `open` 无法把后续帧路由到另一个调用。
 - `transportToken` 为每个客户端 `Transport` 一个的 22 字符以上不可预测随机串，在 `Transport` 生命周期内不变。它把同一个 `Transport` 的全部响应 inbox 聚到 `<inboxPrefix>.<transportToken>.*.resp` 下，使客户端只需一条通配订阅（§2.2）。
@@ -93,7 +93,7 @@ open        connect.rpc.acme.Admin.Users.List
 - 服务端 MUST 按 **service 子树**订阅（一个服务一个订阅），并在进程内按完整 open subject 路由到 `connect.Spec`。
 - 服务端 MUST NOT 同时订阅「每个方法一个精确 subject」与「catch-all 通配」，因为 NATS 无最长匹配，同一条消息会被多个订阅各投递一次。
 - 服务端 MUST 在同一个订阅上使用 queue group，使 `open` 只在实例间负载均衡一次。
-- 服务端 MUST 每个 `Service` 只订阅一次 `<inboxPrefix>.<instanceToken>.*.req`，并在进程内按 `routeToken` 分发给对应调用；MUST NOT 为每个 RPC 单独订阅请求 inbox。池订阅 MUST 在 `Mount` 返回前建立并 flush；被 NATS 拒绝（ACL 或 `max_subscriptions`）时 MUST 让 `Mount` 失败，而不是留到第一次调用时静默挂起。
+- 服务端 MUST 每个 `Service` 只订阅一次 `<inboxPrefix>.<instanceToken>.*.req`，并在进程内按 `routeToken` 分发给对应调用；MUST NOT 为每个 RPC 单独订阅请求 inbox。池订阅 MUST 在 `Mount` 返回前建立并 flush；被 NATS 拒绝（ACL 或 `max_subscriptions`）时 MUST 让 `Mount` 失败，而不是留到第一次调用时静默挂起。`nats.go` 把这类拒绝记在连接级的 `LastError` 上，且同类拒绝共用一个哨兵，因此当连接已经带着同类错误时，实现 MUST 用一个落在池 subject 上的探针确认订阅是否真的存在，再决定失败还是放行（ADR-076）。
 - `open` MUST NOT 被再次转发；同一 RPC 的后续帧 MUST 只出现在 `reqInbox` / `respInbox` 上，其中 `reqInbox` 取自 `ready`。
 - 客户端 MUST 每个 `Transport` 只订阅一次 `<inboxPrefix>.<transportToken>.*.resp`，并在进程内按 `streamToken` 分发；MUST NOT 为每个 RPC 单独订阅响应 inbox。
 - 客户端通配订阅 MUST 以 `.resp` 结尾，MUST NOT 使用 `>`：NATS 会把发布者自己的消息投递给它的匹配订阅，`>` 会让 `cancel` / `credit` 等发往 `.req` 的帧回流到客户端。
@@ -430,7 +430,7 @@ payload 为空（零长度）等价于「成功、无 trailer」，用于省略�
 - 客户端 MUST 在 `Receive` 返回 `io.EOF` **之前**把 `metadata` 写入 `ResponseTrailer`，因为 connect 约定「读到 `io.EOF` 后 trailer 可用」（`connect.go:437` 起）。
 - 服务端在 handler 返回后读取 `CallInfo.ResponseTrailer()` 并序列化；之后的修改 MUST 被忽略。
 - trailer 不参与压缩，也不进入 header，因此不受 header 总字节预算限制。
-- `metadata` 的键 MUST 是合法 header 名（RFC 7230 token）；不合法时接收方 MUST 丢弃该键，而不是终止调用。值不得含 CR、LF 或 NUL；违反时接收方 MUST 判为 `InvalidArgument`。帧式与一元路径使用同一条规则。
+- `metadata` 的键 MUST 是合法 header 名（RFC 7230 token）；不合法时接收方 MUST 丢弃该键，而不是终止调用。值不得含 CR、LF 或 NUL；违反时接收方 MUST 判为 `InvalidArgument`。帧式与一元路径使用同一条规则。发送方因此 MUST 在序列化前丢弃这类条目并记 WARN：留着它们会让接收方把整条 `end` 判为 `InvalidArgument`，handler 的 `code`、`message` 与其余 trailer 一起丢失。
 
 ---
 
@@ -671,7 +671,8 @@ server: ← end
 - `end`/`headers` 这类终结帧发布失败时，调用仍然结束。`end` 在 `ErrMaxPayload` 时会先用 code-only 载荷重试一次（§7.2 规则 5）；重试仍失败、或失败原因不是超限时，记一条 WARN（`connectnats: failed to publish a control frame`，含 stream、procedure、帧类型与错误）并计入内部 `publishFailures`，解释对端为何没看到终止帧。
 - 单消息一元没有帧通道：唯一响应发布失败时记同一条 WARN（`frame=status`），由该调用自己计数。首次发布若报 `ErrMaxPayload`，状态响应与成功响应都会先去掉 metadata/trailer 重试一次（状态保留 code 与 message，成功响应保留正文）；重试仍失败才 WARN + 计数。`StreamEnded` 仍报 handler 的终态，降级只改变对端看到的内容，不改变调用结果。
 - 请求还没成为调用时的拒绝（协议校验、缺 procedure、预算/并发/关停、未知方法）由 `rejectUnary` 发布一条状态：拒绝文案会嵌入 procedure 与 subject，可能让 `len(payload)+len(headers)` 超过 `max_payload`。首次发布报 `ErrMaxPayload` 时改用 code-only header 与 code-only 正文重试一次（§7.2 规则 5），保留 `error.code`、丢弃 message 与 details；仍失败才 WARN（`frame=status`）+ 计数。这条路径没有 `StreamEnded` 回调，调用方只能从收到的 code 或自己的 deadline 推断结果。
-- 一元响应的 `Connect-Res-*` 与 `Connect-Trailer-*` 无法表示为 header 时（名字非法，或值含 CR/LF/NUL），逐条丢弃并记一条 WARN（`connectnats: dropping unrepresentable response metadata`，含 `kind`、`name` 与原因）；若整条消息因这些 header 超过 `max_payload`，则整体去掉 metadata/trailer 后重试一次（§7.2 规则 5），响应本身照发。这与帧路径丢弃非法 trailer 键的取向一致，也避免把 handler 的命名错误报成调用方的 `InvalidArgument`。
+- 请求还没成为调用时的帧式拒绝（协议校验、缺 procedure、预算/并发/关停、未知方法）由 `reject` 发布一条 `end`：拒绝文案会嵌入 procedure 与 subject，可能让 `len(payload)+len(headers)` 超过 `max_payload`。首次发布报 `ErrMaxPayload` 时改用 code-only 载荷重试一次（§7.2 规则 5），保留 `error.code`、丢弃 message；这条路径没有每调用对象，重试仍失败、或失败原因不是超限时只记 WARN（`frame=end`，含 stream 与 procedure），不计数。调用方只能从收到的 code 或自己的 deadline 推断结果。
+- 一元响应的 `Connect-Res-*` 与 `Connect-Trailer-*` 无法表示为 header 时（名字非法，或值含 CR/LF/NUL），逐条丢弃并记一条 WARN（`connectnats: dropping unrepresentable response metadata`，含 `kind`、`name` 与原因）；若整条消息因这些 header 超过 `max_payload`，则整体去掉 metadata/trailer 后重试一次（§7.2 规则 5），响应本身照发。这与帧路径丢弃非法 trailer 键与值的取向一致（§7.3），也避免把 handler 的命名错误报成调用方的 `InvalidArgument`。
 - `opening` 阶段的取消不是迟到帧：按 §10.5 的宽限期处理，宽限期内收到 `ready` 仍会发布 `cancel`。
 
 `lateFrames` 与 `publishFailures` 目前是内部计数，不对外暴露 API；1.0 只冻结日志消息与字段名（含 `stream`、`procedure`、`frame`，以及元数据丢弃记录的 `kind`、`name` 与 `error`），不冻结计数方法。
@@ -704,6 +705,8 @@ server: ← end
 | 压缩/解压失败 | 双方 | `Internal` |
 | `reqInbox` 上出现 `Connect-Res-*`（或反之） | 双方 | `Internal` |
 | header 值含 CR/LF | 接收方 | `InvalidArgument` |
+| 标量 header 重复出现（含 `Connect-Timeout-Ms`、`Connect-Window`） | 双方 | `Internal` |
+| 池订阅被拒（ACL / `max_subscriptions`），包括连接此前已报过同类错误 | 双方 | `PermissionDenied` / `ResourceExhausted`（判定见 §2.2） |
 
 ### 12.6 终止后的行为
 

@@ -85,6 +85,14 @@ func TestEnvelopeValidationMatchesBothForms(t *testing.T) {
 			wantMessage: `header "Connect-Content-Encoding" must appear at most once, got 2 values`,
 		},
 		{
+			name: "duplicate timeout",
+			mutate: func(h map[string][]string) {
+				h[headerTimeoutMs] = []string{"1000", "1000"}
+			},
+			code:        connect.CodeInternal,
+			wantMessage: `header "Connect-Timeout-Ms" must appear at most once, got 2 values`,
+		},
+		{
 			name: "accept list element with whitespace",
 			mutate: func(h map[string][]string) {
 				h[headerAcceptEncoding] = []string{"gzip, br o"}

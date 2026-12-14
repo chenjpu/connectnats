@@ -2427,3 +2427,37 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **按条目字节数而不是槽数设阈值**：阈值只需挡住「一次洪峰留下的数组」，1024 槽约 32 KiB；按字节算只多一层换算和一个可调参数。
 
 **后果与复查条件**：线协议、Go API、选项默认值均不变，`CHANGELOG` 不改、不发版本。`BenchmarkBidiPingPong` 的队列深度恒为 1，不会触发收缩，预算 42 / 2570 B 不变。复查条件：若 `WithWindow(0)` 的真实 profile 显示收缩后的重新分配成为热点，再调阈值或改成按字节计算；若 ADR-068 的复查条件被真实部署满足，重新评估 R-2/R-3。
+
+---
+
+## ADR-076 一批正确性修复：构造期校验、可重试的 close-send、终态 trailer 过滤、池订阅探针
+
+**背景**：一轮对照 1.0.0 的全仓扫描提出 82 条，其中 7 条落在核心正确性上。逐条按 `ec31b8f` 复核后确认成立：
+
+1. `WithCodecs(nil)`/`WithCompressors(nil)` 在构造期不报错，`buildCodecNames`/`buildCompressionNames` 遍历到 nil 元素时 panic；调用方拿到的是进程崩溃而不是配置错误。
+2. `CloseSend` 先把 `sendClosed` 置真再发布：发布失败后重试直接返回 nil，服务端永远等不到请求方向结束。
+3. 帧式流的 `metadataToMap` 原样拷贝 trailer。值含 CR/LF 时接收方 `decodeEndStream` 判 `InvalidArgument`，整条 `end`（含 handler 的 code、message 与其余 trailer）被丢弃；ADR-046 第 3 条只覆盖了解码侧。
+4. `parseTimeoutHeader` 走 `headerInt` 后把「重复出现」的 `Internal` 改写成 `InvalidArgument + must be a decimal integer`，与 `Connect-Codec`、`Connect-Content-Encoding`、`Connect-Window` 的报告方式不一致。
+5. `validateSubjectPrefix` 允许 `/`，而 `validateInbox` 拒绝 `/`，于是 `WithInboxPrefix("a/b")` 构造成功、之后每次调用都失败。
+6. `dispatch` 的 `reject` 只发布一次且丢弃错误。拒绝文案嵌入 procedure 与 subject，`len(payload)+len(headers)` 超过 `max_payload` 时对端收不到任何终态，也没有 WARN；`rejectUnary` 早已有重试与 WARN。
+7. `poolRejection` 用 `errors.Is(current, previous)` 判断是否是新错误，而 `nats.go` 对同类拒绝共用同一个哨兵且从不清理 `LastError`：同一连接上的第二次 mount 既可能把旧错误当成本次拒绝，也可能把本次拒绝当成旧错误而静默放行。
+
+**决定**：
+
+1. **构造期拒绝 nil 编解码器**：`validateEncoding` 先遍历 `codecs`/`compressors`，nil 元素分别报 `codec N is nil` / `compressor N is nil`。`newOptions` 在校验之后才构建名字缓存，因此错误不会退化成 panic。
+2. **`CloseSend` 发布成功后才置位**：`ready` 分支先 `publishLocked` 再置 `sendClosed`，失败直接返回错误并保持可重试；outbox 分支 append 后置位；`terminal` 分支不变。重复发布 `close-send` 对服务端是幂等的，而谎报成功会让服务端一直等一个不可能到来的结束。
+3. **终态 trailer 在编码与发布两侧过滤**：新增 `trailerDropReason`（键不是合法 header 名，或值含 CR/LF/NUL）、`metadataToMap` 静默丢弃、`representableTrailer` 在 `finalize` 锁外过滤并逐条 `logDroppedMetadata`。编码侧的过滤是兜底：即使调用方绕过帧路径，也不会让对端丢掉整条 `end`。
+4. **标量 header 的重复一律 `Internal`**：`parseTimeoutHeader` 改用 `headerSingle` + `parseDecimal`；不是十进制整数仍是 `InvalidArgument`，重复出现保留 `headerSingle` 的 `Internal` 文案。一元与帧式两个入口因此一致。
+5. **配置期校验 inbox 前缀**：新增 `validateInboxPrefix`（`validateSubjectPrefix` + 拒绝 `/`），由 `validateSubjects` 使用。构造成功但每次调用都失败的配置，必须在拿到连接之前失败。
+6. **帧式拒绝的重试与 WARN**：`reject` 增加 `streamID`/`procedure` 两个参数（只用于日志），首次 `ErrMaxPayload` 时用 `minimalEndPayload` 重试一次，仍失败才 `logControlPublishFailure(..., "end", err)`。这条路径没有每调用对象，不计数；WARN 是唯一信号。
+7. **池订阅用探针判定重复拒绝**：`flushPool`/`flushMount` 发现 `LastError` 与上次相同且属于 `max_subscriptions` 或 ACL 拒绝时，调用 `probePoolSubscription`：把池 subject 的通配 token 换成 `randomToken()` 后发布，`Flush` 后按 `Delivered()` 轮询最多 1s。收到即放行（连接上的旧错误与本次无关），收不到才记 `msgPoolRejectionAmbiguous` 并返回原来的 `ResourceExhausted`/`PermissionDenied`。探针消息没有对应路由，两侧 demux 都按未知 token 丢弃。
+
+**已否决**：
+
+- **只把重复的 `LastError` 当作旧错误而放行**：`LastError` 从不清理，一次拒绝之后这台连接上每次 mount 都会放行，池缺失时所有调用挂到 deadline，日志也会在每次 mount 重复。
+- **用 `NumSubscriptions()`/`sub.IsValid()`/`Pending()` 判定**：实测被拒的 `ChanSubscribe` 仍返回 `IsValid() == true`，`NumSubscriptions()` 把未确认的订阅也算进去；只有探针的 `Delivered()` 能区分。
+- **探针失败时也放行**：`Flush` 成功说明连接可用，此时「探针没回来」只可能是这条订阅不存在；放行等于把静默挂起写进契约。
+- **放宽 `validateInbox` 允许 `/`**：它是防止对端把服务端发布导向 `$SYS.>` 或通配 subject 的校验（ADR-038），为一个可疑的配置值削弱它不划算。
+- **给帧式拒绝路径加计数器**：这条路径没有 `serverStream`，计数器无处安放；新增全局计数会把不同调用混在一起，交给日志更诚实。
+
+**后果与复查条件**：线协议、Go API、选项默认值均不变，`CHANGELOG` 不改、不发版本。`WithInboxPrefix` 含 `/` 的配置从「构造成功、调用必失败」改为「构造失败」，属于收紧非法输入。新增/更新用例：`TestMountRejectsInvalidOptions`（nil codec/compressor、含 `/` 的前缀）、`TestEnvelopeValidationMatchesBothForms/duplicate_timeout`、`TestClientCloseSendRetriesAfterPublishFailure`、`TestEncodeEndStreamDropsUnrepresentableTrailer`、`TestServerStreamDropsUnrepresentableTrailer`、`TestRejectDegradesToCodeOnlyOnMaxPayload`、`TestRejectPublishFailureIsLogged`、`TestTransportReportsRepeatedPoolDenial`、`TestMountReportsRepeatedPoolDenial`。复查条件：若 `nats.go` 给订阅错误补上 subject 或提供每订阅可读的错误，探针可以删除，`poolRejection` 直接按 subject 判定；若 `connect.Header` 允许非 token 键，第 3 条的过滤条件随之调整。

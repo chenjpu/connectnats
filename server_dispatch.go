@@ -97,13 +97,13 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 		// The message embedded in open occupies the stream budget before a
 		// handler exists; reject it here so no slot or route is created.
 		if budgetErr := (streamBudget{limit: s.opts.streamMaxBytes}).admit(0, len(req.payload)); budgetErr != nil {
-			s.reject(msg.Reply, budgetErr)
+			s.reject(req.streamID, req.procedure, msg.Reply, budgetErr)
 			return
 		}
 	}
 
 	if !s.acquire() {
-		s.reject(msg.Reply, errorf(
+		s.reject(req.streamID, req.procedure, msg.Reply, errorf(
 			connect.CodeResourceExhausted,
 			"server is already handling %d concurrent calls",
 			s.opts.maxConcurrent,
@@ -136,7 +136,7 @@ func (s *Service) adopt(stream *serverStream, reply string) bool {
 	}
 	stream.cancel()
 	s.release()
-	s.reject(reply, errorf(connect.CodeUnavailable, "server is not accepting calls"))
+	s.reject(stream.streamID, stream.spec.Procedure, reply, errorf(connect.CodeUnavailable, "server is not accepting calls"))
 	return false
 }
 
@@ -156,7 +156,7 @@ func (s *Service) rejectOpen(msg *nats.Msg, err error) {
 		procedure = values[0]
 	}
 	s.opts.logProtocolError(streamID, procedure, msg.Subject, err)
-	s.reject(msg.Reply, err)
+	s.reject(streamID, procedure, msg.Reply, err)
 }
 
 // reject terminates a call before any stream state exists: ready was never
@@ -166,7 +166,13 @@ func (s *Service) rejectOpen(msg *nats.Msg, err error) {
 // The reply subject came from the peer, so it is validated before it is used as
 // a publish target. An invalid reply is dropped silently: there is no safe
 // place to send the error.
-func (s *Service) reject(reply string, err error) {
+//
+// The rejection message embeds the procedure and subject, so payload plus
+// headers can exceed max_payload. The first publish is retried once with the
+// code-only payload (protocol.md §7.2 rule 5); a failure that survives the
+// retry is logged, because the peer otherwise waits for its own deadline.
+// streamID and procedure only label that record.
+func (s *Service) reject(streamID, procedure, reply string, err error) {
 	if invalid := validateInbox(s.opts.inboxPrefix, reply, serverToClient); invalid != nil {
 		if s.opts.logger != nil {
 			s.opts.logger.Warn(
@@ -178,15 +184,34 @@ func (s *Service) reject(reply string, err error) {
 		return
 	}
 	frame := newFrame(frameEnd)
-	payload, encodeErr := encodeEndStream(connectErrorOf(err), nil, int(s.conn.MaxPayload()))
+	final := connectErrorOf(err)
+	payload, encodeErr := encodeEndStream(final, nil, int(s.conn.MaxPayload()))
 	if encodeErr != nil {
-		payload = []byte(`{"error":{"code":"internal"}}`)
+		payload = minimalEndPayload(final)
 	}
-	_ = s.conn.PublishMsg(&nats.Msg{
+	pubErr := s.conn.PublishMsg(&nats.Msg{
 		Subject: reply,
 		Header:  nats.Header(frame.header),
 		Data:    payload,
 	})
+	if errors.Is(pubErr, nats.ErrMaxPayload) {
+		// encodeEndStream sizes the payload alone, but nats.go rejects on the
+		// payload plus the serialized headers. The rejection message embeds the
+		// procedure and subject, so it is the part that overflows first. Retry
+		// once with the code-only payload (protocol.md §7.2 rule 5): the caller
+		// can still branch on the code instead of waiting for its deadline.
+		pubErr = s.conn.PublishMsg(&nats.Msg{
+			Subject: reply,
+			Header:  nats.Header(frame.header),
+			Data:    minimalEndPayload(final),
+		})
+	}
+	if pubErr != nil {
+		// The peer will never learn why the call ended. There is no per-call
+		// object on this path to count the failure, so the WARN is the only
+		// signal, exactly as rejectUnary reports its own.
+		s.opts.logControlPublishFailure(streamID, procedure, "end", pubErr)
+	}
 }
 
 // acquire takes one concurrency slot without blocking. A call that finds every

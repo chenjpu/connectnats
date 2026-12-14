@@ -17,6 +17,7 @@ package connectnats
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -168,6 +169,54 @@ func TestServicePoolFootprintAtHighConcurrency(t *testing.T) {
 		if err := stream.Receive(&res); connect.CodeOf(err) != connect.CodeCanceled {
 			t.Fatalf("stream %d Receive after Close = %v, want canceled", i, err)
 		}
+	}
+}
+
+// TestMountReportsRepeatedPoolDenial is the server half of the probe decision:
+// the connection already carries the identical max_subscriptions error from the
+// previous Mount, so only the probe can show that this Mount's pool is missing
+// too. Without it Mount would return success and every later open would wait for
+// its deadline.
+func TestMountReportsRepeatedPoolDenial(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServerWithOptions(t, func(opts *server.Options) {
+		opts.MaxSubs = 1
+	})
+	warm, err := conn.SubscribeSync("warm.up")
+	if err != nil {
+		t.Fatalf("warm subscribe: %v", err)
+	}
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	logs := &syncBuffer{}
+	logger := WithLogger(slog.New(slog.NewTextHandler(logs, nil)))
+	rpc := connect.NewServer()
+	rpc.Register(echoMethod(testPingProcedure, "pong:"))
+	for attempt := 1; attempt <= 2; attempt++ {
+		service, err := Mount(conn, rpc, logger)
+		if service != nil {
+			_ = service.Shutdown(context.Background())
+			t.Fatalf("Mount attempt %d over the limit returned a service", attempt)
+		}
+		if code := connect.CodeOf(err); code != connect.CodeResourceExhausted {
+			t.Fatalf("Mount attempt %d over the limit = %v, want resource_exhausted", attempt, err)
+		}
+	}
+	requireLogged(t, logs.String(),
+		`msg="`+msgPoolRejectionAmbiguous+`"`,
+		`pool="service subscriptions"`,
+	)
+
+	if err := warm.Unsubscribe(); err != nil {
+		t.Fatalf("warm unsubscribe: %v", err)
+	}
+	service, err := Mount(conn, rpc, logger)
+	if err != nil {
+		t.Fatalf("Mount after freeing a slot: %v", err)
+	}
+	if err := service.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
 	}
 }
 

@@ -152,6 +152,102 @@ func TestEndPublishRetriesWithoutTrailerOnMaxPayload(t *testing.T) {
 	}
 }
 
+// TestRejectDegradesToCodeOnlyOnMaxPayload covers the pre-stream rejection
+// path: the message names the procedure and the subject, so payload plus header
+// can exceed max_payload even though the payload alone fits. The retry must
+// still deliver the code, which is what the caller branches on.
+func TestRejectDegradesToCodeOnlyOnMaxPayload(t *testing.T) {
+	t.Parallel()
+	const maxPayload = 512
+	conn, _ := natstest.RunServerWithOptions(t, func(options *server.Options) {
+		options.MaxPayload = maxPayload
+	})
+	const inbox = defaultInboxPrefix + ".pool.stream.resp"
+	sub, err := conn.SubscribeSync(inbox)
+	if err != nil {
+		t.Fatalf("SubscribeSync: %v", err)
+	}
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	logs := &syncBuffer{}
+	service := &Service{
+		conn: conn,
+		opts: &options{
+			inboxPrefix: defaultInboxPrefix,
+			logger:      slog.New(slog.NewTextHandler(logs, nil)),
+		},
+	}
+	// Size the message so the payload fills the limit exactly; the serialized
+	// frame header is what pushes the publish over.
+	empty, err := encodeEndStream(errorf(connect.CodeResourceExhausted, ""), nil, 0)
+	if err != nil {
+		t.Fatalf("encodeEndStream: %v", err)
+	}
+	one, err := encodeEndStream(errorf(connect.CodeResourceExhausted, "x"), nil, 0)
+	if err != nil {
+		t.Fatalf("encodeEndStream: %v", err)
+	}
+	messageField := len(one) - len(empty) - 1
+	message := strings.Repeat("m", maxPayload-len(empty)-messageField)
+	final := errorf(connect.CodeResourceExhausted, "%s", message)
+	payload, err := encodeEndStream(final, nil, maxPayload)
+	if err != nil {
+		t.Fatalf("encodeEndStream: %v", err)
+	}
+	if len(payload) != maxPayload {
+		t.Fatalf("payload = %d bytes, want %d", len(payload), maxPayload)
+	}
+
+	service.reject("reject-retry", testPingProcedure, inbox, final)
+
+	msg, err := sub.NextMsg(2 * time.Second)
+	if err != nil {
+		t.Fatalf("rejection did not arrive: %v", err)
+	}
+	decoded, _, err := decodeEndStream(msg.Data)
+	if err != nil {
+		t.Fatalf("decode rejection: %v", err)
+	}
+	if decoded == nil || decoded.Code() != connect.CodeResourceExhausted {
+		t.Fatalf("decoded = %v, want resource_exhausted", decoded)
+	}
+	if decoded.Message() != "" {
+		t.Fatalf("message = %q, want the code-only retry", decoded.Message())
+	}
+	if strings.Contains(logs.String(), msgPublishFailure) {
+		t.Fatalf("the retry succeeded, so no publish failure may be logged:\n%s", logs.String())
+	}
+}
+
+// TestRejectPublishFailureIsLogged covers the case the retry cannot save: the
+// peer gets no end frame, so the warning is the only record that the call was
+// rejected at all.
+func TestRejectPublishFailureIsLogged(t *testing.T) {
+	t.Parallel()
+	// A payload limit this small rejects the code-only retry too.
+	conn, _ := natstest.RunServerWithOptions(t, func(options *server.Options) {
+		options.MaxPayload = 8
+	})
+	logs := &syncBuffer{}
+	service := &Service{
+		conn: conn,
+		opts: &options{
+			inboxPrefix: defaultInboxPrefix,
+			logger:      slog.New(slog.NewTextHandler(logs, nil)),
+		},
+	}
+	service.reject("reject-failed", testPingProcedure,
+		defaultInboxPrefix+".pool.stream.resp", errorf(connect.CodeResourceExhausted, "over budget"))
+
+	requireLogged(t, logs.String(),
+		"level=WARN",
+		`msg="`+msgPublishFailure+`"`,
+		"stream=reject-failed",
+		"procedure="+testPingProcedure,
+		"frame=end",
+		"error=",
+	)
+}
+
 // TestIdleEndPublishFailureIsLoggedAndCounted covers the idle-timeout path: its
 // end frame is a terminal control frame too, so a failed publish must be logged
 // and counted exactly like the finalize path's (ADR-038 rule 6).

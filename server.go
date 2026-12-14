@@ -330,7 +330,10 @@ func (s *Service) flushMount(previous error) error {
 	if flushErr != nil {
 		return errorf(connect.CodeUnavailable, "flush service subscriptions: %v", flushErr).WithCause(flushErr)
 	}
-	return poolRejection(previous, s.conn.LastError(), "service subscriptions")
+	if s.poolSub == nil {
+		return nil
+	}
+	return poolRejection(s.opts, s.conn, s.poolSub, s.poolSub.Subject, previous, s.conn.LastError(), "service subscriptions")
 }
 
 // onPoolClosed records that the subscription is gone. It runs on the

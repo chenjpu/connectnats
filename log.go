@@ -34,6 +34,11 @@ const (
 	msgDroppedMetadata = "connectnats: dropping unrepresentable response metadata"
 	msgShutdownResidue = "connectnats: shutdown timed out with calls still running"
 	msgMemoryBudget    = "connectnats: default memory budget is large"
+	// msgPoolRejectionAmbiguous reports a pool subscription that received
+	// neither the probe nor a distinguishing error: nats.go reuses one sentinel
+	// per rejection class, so a second rejection compares equal to the first.
+	// The probe is what decided the subscription is not receiving.
+	msgPoolRejectionAmbiguous = "connectnats: pool subscription was rejected again after the connection had already reported the same error"
 )
 
 // logProtocolFieldMaxBytes bounds each peer-controlled field in a protocol
@@ -151,6 +156,23 @@ func (o *options) logControlPublishFailure(streamID, procedure, kind string, err
 		"stream", truncateLogValue(streamID, logProtocolFieldMaxBytes),
 		"procedure", truncateLogValue(procedure, logProtocolFieldMaxBytes),
 		"frame", kind,
+		"error", truncateLogValue(err.Error(), errorFieldMaxBytes),
+	)
+}
+
+// logPoolRejectionAmbiguous records a pool subscription that did not receive
+// its probe while the connection's last error was already a rejection of the
+// same class. nats.go keeps one sentinel per class, so the value alone cannot
+// say whether this subscription was rejected; the probe says it was. This
+// record names the pool and is written before Mount or NewTransport returns the
+// mapped error.
+func (o *options) logPoolRejectionAmbiguous(what string, err error) {
+	if o == nil || o.logger == nil {
+		return
+	}
+	o.logger.Warn(
+		msgPoolRejectionAmbiguous,
+		"pool", what,
 		"error", truncateLogValue(err.Error(), errorFieldMaxBytes),
 	)
 }

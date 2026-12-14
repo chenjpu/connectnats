@@ -124,6 +124,20 @@ func validateSubjectPrefix(prefix string) error {
 	return nil
 }
 
+// validateInboxPrefix applies the inbox rules to a configured prefix. It is
+// stricter than validateSubjectPrefix: an inbox may not contain '/', and the
+// prefix is part of every inbox, so a prefix with '/' would pass construction
+// and then make every call fail validateInbox.
+func validateInboxPrefix(prefix string) error {
+	if err := validateSubjectPrefix(prefix); err != nil {
+		return err
+	}
+	if strings.Contains(prefix, "/") {
+		return errorf(connect.CodeInvalidArgument, "inbox prefix %q must not contain '/'", prefix)
+	}
+	return nil
+}
+
 // validateInbox checks that subject is a well-formed inbox for the given
 // direction under inboxPrefix. The server validates the response inbox before
 // publishing to it, so a lax check would let a peer make the server publish

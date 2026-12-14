@@ -16,6 +16,7 @@ package connectnats
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -224,6 +225,50 @@ func TestTransportRejectsWhenPoolIsDenied(t *testing.T) {
 
 	// The connection keeps working: an older asynchronous error must not turn
 	// the next pool attempt into a false rejection.
+	if err := warm.Unsubscribe(); err != nil {
+		t.Fatalf("warm unsubscribe: %v", err)
+	}
+	transport, err := NewTransport(conn)
+	if err != nil {
+		t.Fatalf("NewTransport after freeing a slot: %v", err)
+	}
+	if err := transport.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// TestTransportReportsRepeatedPoolDenial pins the case the connection's
+// LastError cannot express: nats.go keeps one sentinel per rejection class, so
+// the second rejection compares equal to the first. Only a probe of the pool
+// itself can tell a repeated rejection from a healthy subscription after an
+// older error; without it the second NewTransport would silently succeed and
+// every later call would wait for its deadline.
+func TestTransportReportsRepeatedPoolDenial(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServerWithOptions(t, func(opts *server.Options) {
+		opts.MaxSubs = 1
+	})
+	warm, err := conn.SubscribeSync("warm.up")
+	if err != nil {
+		t.Fatalf("warm subscribe: %v", err)
+	}
+	if err := conn.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	logs := &syncBuffer{}
+	for attempt := 1; attempt <= 2; attempt++ {
+		_, err := NewTransport(conn, WithLogger(slog.New(slog.NewTextHandler(logs, nil))))
+		if code := connect.CodeOf(err); code != connect.CodeResourceExhausted {
+			t.Fatalf("NewTransport attempt %d over the limit = %v, want resource_exhausted", attempt, err)
+		}
+	}
+	requireLogged(t, logs.String(),
+		`msg="`+msgPoolRejectionAmbiguous+`"`,
+		`pool="response inbox pool"`,
+	)
+
+	// The probe must not turn the recovery path into a false rejection: the
+	// connection still has the old error, but the pool now exists.
 	if err := warm.Unsubscribe(); err != nil {
 		t.Fatalf("warm unsubscribe: %v", err)
 	}

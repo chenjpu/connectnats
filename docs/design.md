@@ -395,7 +395,7 @@ type clientStream struct {
 |---|---|
 | `SendHeaders` | 首次调用发布 `open`（无 payload）；之后幂等返回 nil。header 在 open 发布后即视为冻结（connect 约定） |
 | `Send` | 未 open：发布 `open` 并把本条消息放进 payload（`HasMsg=1`）；已 open 未 ready：阻塞等 ready；已 `send-closed`：`io.EOF`；收到远端 `end`：`io.EOF`；本地已 aborted：返回终止错误；窗口满：阻塞等 credit |
-| `CloseSend` | 发一次 `close-send`（未 ready 时排队）；幂等；已 terminal 则 no-op。server-stream 的调用方同样会发，服务端把 `close-send` 当作请求方向结束 |
+| `CloseSend` | 发一次 `close-send`（未 ready 时排队）；发布成功后才置 `sendClosed`，因此发布失败可安全重试；幂等；已 terminal 则 no-op。server-stream 的调用方同样会发，服务端把 `close-send` 当作请求方向结束 |
 | `Receive` | 首次调用也会触发 `open`（connect 契约：第一个 `Send` **或** `Receive` 都会 flush 请求头并开流，`connect.go:437` 起）；取一条 `msg` 解码；到达 `end` 时先把 `metadata` 写入 trailer，再返回 `endErr` 或 `io.EOF`；客户端流做「恰好一条」校验 |
 | `Close` | 若已 ready 则发 `cancel` + 释放路由 + `cancel()` ctx；未 ready 时进入 §10.5 的宽限期——宽限在后台协程执行，`Close` 立即返回，宽限结束（或先收到 `ready`/`end`）后再发 `cancel` 并回收；幂等；唤醒 pending 调用 |
 | 并发 | `Send` 与 `Receive` 可并发；`Send` 自身串行化；`Close` 可并发于 `Receive` |
@@ -489,7 +489,7 @@ func (s *Service) Shutdown(ctx context.Context) error
 
 - 遍历 `server.Specs()`，按“服务子树”分组；
 - 每个服务一个 `QueueSubscribe(serviceSubject, queueGroup, callback)`；
-- 每个 `Service` 再建立一次实例级请求池 `ChanSubscribe(<inboxPrefix>.<instanceToken>.*.req)`，每调用用服务端生成的 `routeToken` 分发；**订阅足迹与并发无关**（ADR-029）。池在 `Mount` 内 flush 并比较前后 `LastError()`，被 ACL 或 `max_subscriptions` 拒绝时直接让 `Mount` 失败（`PermissionDenied` / `ResourceExhausted`），不在运行期静默挂起；
+- 每个 `Service` 再建立一次实例级请求池 `ChanSubscribe(<inboxPrefix>.<instanceToken>.*.req)`，每调用用服务端生成的 `routeToken` 分发；**订阅足迹与并发无关**（ADR-029）。池在 `Mount` 内 flush 并比较前后 `LastError()`，被 ACL 或 `max_subscriptions` 拒绝时直接让 `Mount` 失败（`PermissionDenied` / `ResourceExhausted`），不在运行期静默挂起；若连接此前已带着同类拒绝，`LastError()` 无法区分「这次也失败」与「还是上次那条」，此时向池 subject 发布一条带随机 token 的探针并按 `Delivered()` 判定（ADR-076）；
 - **队列组名按服务加后缀**（`<queueGroup>-<service>`）：NATS 对一条消息只投递给「每个匹配的队列组」中的一个成员，如果两个服务的 subject 子树重叠（如 `acme.ping.>` 与 `acme.ping.v1.>`）而共用同一个队列组，消息会被其中一个订阅抢走，另一个服务即使才是真正的属主也收不到。按服务后缀后，每个重叠服务各收到一份副本，非属主静默丢弃（见 §6.2 第 1 步），既保留同一服务内的负载均衡，又不会互相抢消息；
 - 进程内维护 `map[fullSubject]connect.Spec`；
 - `dispatch` 先看消息是否带 `Connect-Frame`：带帧走 §6.2 的帧式 `open` 路径；不带帧是单消息一元，走 `dispatchUnary`（版本/过程/codec 校验 → 并发名额 → `Server.Call` → 恰好一条响应或错误响应），不生成 `routeToken`、不发 `ready`（`server_dispatch.go:35-39`、`unary_server.go`）；
@@ -963,6 +963,7 @@ func WithMetrics(Metrics) Option
 
 - `msg.Reply`（respInbox）必须以配置的 inbox 前缀开头；
 - 不得包含 `*`、`>`、空白、`/`，不得以 `.` 结尾；
+- 配置的 `inboxPrefix` 同样不得含 `/`，在 `Mount`/`NewTransport` 构造期即拒绝：前缀会拼进每个 inbox，放宽到调用期只会让每次调用都失败；
 - 去掉 inbox 前缀后至少要有 3 个非空 token（`<transport>.<stream>.resp`），且最后一个 token 为 `resp`；
 - `open` 里的 `Connect-Request-Subject` 不参与校验，1.0 直接忽略（一元没有这个 header）；
 - 服务端生成的 `reqInbox` 形如 `<inboxPrefix>.<instanceToken>.<routeToken>.req`，必然无通配符，且与 `respInbox` 不同；

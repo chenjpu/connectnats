@@ -205,13 +205,66 @@ func validJSONOrNil(raw []byte) json.RawMessage {
 }
 
 // metadataToMap snapshots a header for the end payload. connect.Header keys are
-// already canonical.
+// already canonical. An entry the JSON metadata form cannot carry is dropped: a
+// key that is not a valid header name, or a value containing CR, LF, or NUL.
+// decodeEndStream rejects such a value with InvalidArgument, so keeping one
+// would make the peer discard the whole end frame, including the handler's code
+// and message.
 func metadataToMap(header *connect.Header) map[string][]string {
 	out := make(map[string][]string, header.Len())
 	for key, values := range header.All() {
+		name, reason := trailerDropReason(key, values)
+		if reason != "" {
+			continue
+		}
 		copied := make([]string, len(values))
 		copy(copied, values)
-		out[key] = copied
+		out[name] = copied
 	}
 	return out
+}
+
+// trailerDropReason reports why one trailer entry cannot ride in the end payload,
+// or "" when it can. The returned name is the canonical form.
+func trailerDropReason(key string, values []string) (string, string) {
+	name, ok := canonicalHeaderName(key)
+	if !ok {
+		return key, "not a valid header name"
+	}
+	for _, value := range values {
+		if !validHeaderValue(value) {
+			return name, "value contains CR, LF, or NUL"
+		}
+	}
+	return name, ""
+}
+
+// droppedTrailer names one end-payload entry that the wire cannot carry.
+type droppedTrailer struct {
+	name   string
+	reason string
+}
+
+// representableTrailer returns a copy of trailer with the entries the end
+// payload cannot carry removed, together with those entries, so the caller can
+// log each drop outside its lock. It returns trailer itself when nothing has to
+// be dropped. The encoder drops the same entries silently as a backstop.
+func representableTrailer(trailer *connect.Header) (*connect.Header, []droppedTrailer) {
+	if trailer == nil || trailer.Len() == 0 {
+		return trailer, nil
+	}
+	clean := &connect.Header{}
+	var dropped []droppedTrailer
+	for key, values := range trailer.All() {
+		name, reason := trailerDropReason(key, values)
+		if reason != "" {
+			dropped = append(dropped, droppedTrailer{name: name, reason: reason})
+			continue
+		}
+		clean.SetValues(name, values)
+	}
+	if len(dropped) == 0 {
+		return trailer, nil
+	}
+	return clean, dropped
 }

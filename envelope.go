@@ -74,19 +74,28 @@ func parseRequestEncoding(
 }
 
 // parseTimeoutHeader decodes Connect-Timeout-Ms and applies the shared bound.
-// Malformed values are InvalidArgument for both forms: the header is peer
-// input, so the client's mistake must not be reported as an internal error.
-// Zero and absent both mean "no deadline".
+// A value that is not a decimal integer is InvalidArgument for both forms: the
+// header is peer input, so the client's mistake must not be reported as an
+// internal error. A repeated header is a protocol violation instead, and keeps
+// the Internal error every other scalar header reports. Zero and absent both
+// mean "no deadline".
 func parseTimeoutHeader(header map[string][]string) (time.Duration, error) {
-	millis, ok, err := headerInt(header, headerTimeoutMs)
+	value, ok, err := headerSingle(header, headerTimeoutMs)
 	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, nil
+	}
+	millis, parseErr := parseDecimal(value)
+	if parseErr != nil {
 		return 0, errorf(
 			connect.CodeInvalidArgument,
 			"%s must be a decimal integer",
 			headerTimeoutMs,
 		)
 	}
-	if !ok || millis == 0 {
+	if millis == 0 {
 		return 0, nil
 	}
 	if millis > maxTimeoutMillis {

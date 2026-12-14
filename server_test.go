@@ -311,12 +311,15 @@ func TestMountRejectsInvalidOptions(t *testing.T) {
 		{"wildcard subject prefix", WithSubjectPrefix("connect.>")},
 		{"empty inbox prefix", WithInboxPrefix("")},
 		{"wildcard inbox prefix", WithInboxPrefix("_INBOX.*")},
+		{"inbox prefix with a slash", WithInboxPrefix("_INBOX/a")},
 		{"negative window", WithWindow(-1)},
 		{"negative header limit", WithHeaderMaxBytes(-1)},
 		{"negative concurrency", WithMaxConcurrentCalls(-1)},
 		{"unknown send codec", WithSendCodec("thrift")},
 		{"unknown send compression", WithSendCompression("snappy")},
 		{"no codecs", WithCodecs()},
+		{"nil codec element", WithCodecs(nil)},
+		{"nil compressor element", WithCompressors(nil)},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {

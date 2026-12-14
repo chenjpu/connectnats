@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"github.com/nats-io/nats.go"
@@ -175,7 +176,7 @@ func poolQueueCapacity(opts *options) int {
 // openPool creates and flushes the one subscription every call shares.
 func (t *Transport) openPool() error {
 	subject := t.poolPrefix + "*." + inboxResponseSuffix
-	sub, err := openPoolSubscription(t.conn, subject, t.poolFrames, func(string) {
+	sub, err := openPoolSubscription(t.opts, t.conn, subject, t.poolFrames, func(string) {
 		t.onPoolClosed()
 	}, "response inbox pool")
 	if err != nil {
@@ -208,7 +209,7 @@ func subscribePool(
 // rejected subscription to a Connect error. previous is conn.LastError taken
 // before the subscription was requested. On failure the subscription is
 // removed, so the caller does not have to.
-func flushPool(conn *nats.Conn, previous error, what string, subject string, sub *nats.Subscription) error {
+func flushPool(opts *options, conn *nats.Conn, previous error, what string, subject string, sub *nats.Subscription) error {
 	flushCtx, flushCancel := context.WithTimeout(context.Background(), mountFlushTimeout)
 	flushErr := conn.FlushWithContext(flushCtx)
 	flushCancel()
@@ -216,11 +217,50 @@ func flushPool(conn *nats.Conn, previous error, what string, subject string, sub
 		_ = sub.Unsubscribe()
 		return errorf(connect.CodeUnavailable, "flush %s %q: %v", what, subject, flushErr).WithCause(flushErr)
 	}
-	if rejected := poolRejection(previous, conn.LastError(), what); rejected != nil {
+	if rejected := poolRejection(opts, conn, sub, subject, previous, conn.LastError(), what); rejected != nil {
 		_ = sub.Unsubscribe()
 		return rejected
 	}
 	return nil
+}
+
+// poolProbeTimeout bounds the probe that tells a repeated pool rejection apart
+// from the one LastError already recorded. A healthy pool answers within one
+// round trip, so the bound only limits how long a genuinely rejected pool
+// delays the error it must report.
+const poolProbeTimeout = time.Second
+
+// poolProbePoll is how often the probe checks whether the message arrived.
+const poolProbePoll = time.Millisecond
+
+// probePoolSubscription reports whether sub receives a message published to its
+// own subject. It resolves the case where the connection's LastError cannot: a
+// second rejection of the same class compares equal to the older value, because
+// nats.go stores one sentinel per class. The probe replaces the subscription's
+// wildcard with a fresh random token, so no call can own the address; every
+// demux drops the message as an unknown token. A rejected subscription never
+// receives it, which is the point.
+func probePoolSubscription(conn *nats.Conn, sub *nats.Subscription, subject string) (bool, error) {
+	probe := strings.Replace(subject, "*", randomToken(), 1)
+	before, _ := sub.Delivered()
+	if err := conn.Publish(probe, nil); err != nil {
+		return false, err
+	}
+	// Flush proves the server processed the PUB, so a message that the
+	// subscription is entitled to has already been written to this connection.
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), mountFlushTimeout)
+	flushErr := conn.FlushWithContext(flushCtx)
+	flushCancel()
+	if flushErr != nil {
+		return false, flushErr
+	}
+	for waited := time.Duration(0); waited < poolProbeTimeout; waited += poolProbePoll {
+		if delivered, _ := sub.Delivered(); delivered > before {
+			return true, nil
+		}
+		time.Sleep(poolProbePoll)
+	}
+	return false, nil
 }
 
 // openPoolSubscription creates one inbox-pool subscription and flushes it, so
@@ -230,6 +270,7 @@ func flushPool(conn *nats.Conn, previous error, what string, subject string, sub
 // flush and a LastError comparison are the only signal. what names the pool in
 // messages.
 func openPoolSubscription(
+	opts *options,
 	conn *nats.Conn,
 	subject string,
 	frames chan *nats.Msg,
@@ -243,7 +284,7 @@ func openPoolSubscription(
 	if err != nil {
 		return nil, err
 	}
-	if err := flushPool(conn, previous, what, subject, sub); err != nil {
+	if err := flushPool(opts, conn, previous, what, subject, sub); err != nil {
 		return nil, err
 	}
 	return sub, nil
@@ -253,9 +294,35 @@ func openPoolSubscription(
 // subscription was being set up. nats.go delivers both codes connection-wide,
 // without a subject, so this is the only point where a rejected pool can be
 // detected. what names the pool in the error message.
-func poolRejection(previous, current error, what string) error {
-	if current == nil || (previous != nil && errors.Is(current, previous)) {
+//
+// current is compared with previous, the connection's LastError before the
+// subscription was requested, so an older unrelated error is not blamed. The
+// comparison cannot be exact: nats.go stores one sentinel for every rejection of
+// a class, so a repeated rejection compares equal to the older value. Only a
+// probe of the subscription itself can tell the two apart, and it must, because
+// LastError never clears: without it, a mount on such a connection would either
+// fail a healthy pool or accept a missing one.
+func poolRejection(o *options, conn *nats.Conn, sub *nats.Subscription, subject string, previous, current error, what string) error {
+	if current == nil {
 		return nil
+	}
+	if previous != nil && errors.Is(current, previous) {
+		switch {
+		case errors.Is(current, nats.ErrMaxSubscriptionsExceeded),
+			errors.Is(current, nats.ErrPermissionViolation):
+			delivered, probeErr := probePoolSubscription(conn, sub, subject)
+			if probeErr != nil {
+				return errorf(connect.CodeUnavailable, "probe %s %q: %v", what, subject, probeErr).WithCause(probeErr)
+			}
+			if delivered {
+				return nil
+			}
+			o.logPoolRejectionAmbiguous(what, current)
+		default:
+			// A repeated connection-level error is not a subscription
+			// rejection; the flush above would have failed if it mattered.
+			return nil
+		}
 	}
 	switch {
 	case errors.Is(current, nats.ErrMaxSubscriptionsExceeded):

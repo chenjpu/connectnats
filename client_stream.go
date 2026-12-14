@@ -354,6 +354,11 @@ func (s *clientStream) sendLocked(payload []byte, stats connect.MessageStats) er
 // CloseSend closes the request direction. It is idempotent and returns before
 // the frame is published if ready has not arrived yet: close-send must not
 // reach the request inbox before the server subscribes to it.
+//
+// The send direction is only marked closed after the frame reached the wire. A
+// failed publish therefore leaves CloseSend retryable: publishing close-send
+// twice is not an error, while reporting success for a frame that never left
+// would strand the server waiting for a request end that cannot follow.
 func (s *clientStream) CloseSend() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -369,12 +374,16 @@ func (s *clientStream) CloseSend() error {
 			return err
 		}
 	}
-	s.sendClosed = true
 	frame := newFrame(frameCloseSend)
 	if s.ready {
-		return s.publishLocked(frame, nil)
+		if err := s.publishLocked(frame, nil); err != nil {
+			return err
+		}
+		s.sendClosed = true
+		return nil
 	}
 	s.outbox = append(s.outbox, outboundFrame{frame: frame})
+	s.sendClosed = true
 	return nil
 }
 

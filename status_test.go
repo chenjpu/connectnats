@@ -196,6 +196,37 @@ func TestEncodeEndStreamLimit(t *testing.T) {
 	}
 }
 
+// TestEncodeEndStreamDropsUnrepresentableTrailer pins the drop policy for the
+// end payload: a trailer entry the JSON metadata form cannot carry is removed
+// instead of making the peer reject the whole frame. decodeEndStream fails with
+// InvalidArgument on a CR/LF value, so keeping one would replace the handler's
+// code and message with a decoding error and lose every other trailer too.
+func TestEncodeEndStreamDropsUnrepresentableTrailer(t *testing.T) {
+	t.Parallel()
+	trailer := &connect.Header{}
+	trailer.Set("X-Good", "one")
+	trailer.SetValues("X-Crlf", []string{"a\r\nb"})
+	trailer.SetValues("Bad Name", []string{"v"})
+
+	payload, err := encodeEndStream(connect.NewError(connect.CodeNotFound, "gone"), trailer, 0)
+	if err != nil {
+		t.Fatalf("encodeEndStream: %v", err)
+	}
+	decoded, gotTrailer, err := decodeEndStream(payload)
+	if err != nil {
+		t.Fatalf("decodeEndStream: %v", err)
+	}
+	if decoded == nil || decoded.Code() != connect.CodeNotFound || decoded.Message() != "gone" {
+		t.Fatalf("decoded = %v, want not_found %q", decoded, "gone")
+	}
+	if got := gotTrailer.Values("X-Good"); len(got) != 1 || got[0] != "one" {
+		t.Fatalf("X-Good = %v, want [one]", got)
+	}
+	if gotTrailer.Has("X-Crlf") || gotTrailer.Has("Bad Name") || gotTrailer.Len() != 1 {
+		t.Fatalf("unrepresentable trailer entries survived: %v", gotTrailer.All())
+	}
+}
+
 func TestEncodeEndStreamDegradesOversizedTrailerToSuccess(t *testing.T) {
 	t.Parallel()
 	trailer := &connect.Header{}

@@ -802,8 +802,12 @@ func (s *serverStream) abortWith(err *connect.Error) {
 // finalize publishes the end frame exactly once and tears the stream down.
 func (s *serverStream) finalize(handlerErr error) {
 	s.finishOnce.Do(func() {
+		// The handler has returned, so its trailers are final. Filtering them
+		// here lets each drop be logged after the lock is released.
+		trailer, dropped := representableTrailer(s.info.ResponseTrailer())
 		s.mu.Lock()
 		var headerErr, endErr error
+		attemptedEnd := false
 		if !s.aborted && !s.endSent {
 			final := scrubHandlerError(handlerErr)
 			if s.terminating != nil {
@@ -817,9 +821,15 @@ func (s *serverStream) finalize(handlerErr error) {
 			if !s.headersFlushed && s.info.ResponseHeader().Len() > 0 {
 				headerErr = s.flushHeadersLocked()
 			}
-			endErr = s.publishEndLocked(final, s.info.ResponseTrailer())
+			endErr = s.publishEndLocked(final, trailer)
+			attemptedEnd = true
 		}
 		s.mu.Unlock()
+		if attemptedEnd {
+			for _, entry := range dropped {
+				s.opts.logDroppedMetadata(s.streamID, s.spec.Procedure, "trailer", entry.name, entry.reason)
+			}
+		}
 		s.logControlPublishFailure("headers", headerErr)
 		s.logControlPublishFailure("end", endErr)
 		s.cleanup()

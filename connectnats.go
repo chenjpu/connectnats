@@ -223,7 +223,7 @@ func (o *options) validateSubjects() error {
 	if err := validateSubjectPrefix(o.subjectPrefix); err != nil {
 		return err
 	}
-	if err := validateSubjectPrefix(o.inboxPrefix); err != nil {
+	if err := validateInboxPrefix(o.inboxPrefix); err != nil {
 		return fmt.Errorf("inbox prefix: %w", err)
 	}
 	if o.queueGroup != "" {
@@ -239,6 +239,19 @@ func (o *options) validateSubjects() error {
 func (o *options) validateEncoding() error {
 	if len(o.codecs) == 0 {
 		return errors.New("connectnats: at least one codec is required")
+	}
+	// A nil element has no name, so it would panic the first time the codec or
+	// compressor list is walked. WithCodecs(nil) is a caller mistake and must
+	// surface here, before the option that caused it is out of reach.
+	for i, codec := range o.codecs {
+		if codec == nil {
+			return fmt.Errorf("connectnats: codec %d is nil", i)
+		}
+	}
+	for i, compressor := range o.compressors {
+		if compressor == nil {
+			return fmt.Errorf("connectnats: compressor %d is nil", i)
+		}
 	}
 	if o.codec(o.sendCodec) == nil {
 		return fmt.Errorf("connectnats: send codec %q is not registered", o.sendCodec)

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -178,6 +179,61 @@ func TestServerStreamSendHeaders(t *testing.T) {
 	if got := info.ResponseTrailer().Get("x-stream-trailer"); got != "done" {
 		t.Errorf("trailer = %q, want done", got)
 	}
+}
+
+// TestServerStreamDropsUnrepresentableTrailer checks the frame path mirrors the
+// unary one: a trailer value containing CR/LF cannot ride in the end payload
+// (decodeEndStream rejects it with InvalidArgument), so it is dropped with a
+// warning and the handler's status still reaches the caller.
+func TestServerStreamDropsUnrepresentableTrailer(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: serverStreamSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			info, _ := connect.CallInfoForServerContext(ctx)
+			info.ResponseTrailer().Set("x-good", "kept")
+			info.ResponseTrailer().SetValues("x-crlf", []string{"a\r\nb"})
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			return connect.NewError(connect.CodeAborted, "handler failed")
+		},
+	})
+	logs := &syncBuffer{}
+	client := connect.NewClient(startService(t, server, WithLogger(slog.New(slog.NewTextHandler(logs, nil)))))
+
+	ctx, info := connect.NewClientContext(context.Background())
+	stream, err := client.CallServerStream(
+		ctx,
+		serverStreamSpec(),
+		&wrapperspb.StringValue{Value: "req"},
+	)
+	if err != nil {
+		t.Fatalf("CallServerStream: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	var msg wrapperspb.StringValue
+	receiveErr := stream.Receive(&msg)
+	if connect.CodeOf(receiveErr) != connect.CodeAborted {
+		t.Fatalf("Receive = %v, want aborted", receiveErr)
+	}
+	if got := receiveErr.Error(); !strings.Contains(got, "handler failed") {
+		t.Fatalf("error = %q, want the handler message", got)
+	}
+	if got := info.ResponseTrailer().Get("x-good"); got != "kept" {
+		t.Errorf("trailer x-good = %q, want kept", got)
+	}
+	if info.ResponseTrailer().Has("x-crlf") {
+		t.Errorf("trailer x-crlf survived: %v", info.ResponseTrailer().All())
+	}
+	requireLogged(t, logs.String(),
+		`msg="`+msgDroppedMetadata+`"`,
+		"kind=trailer",
+		"name=X-Crlf",
+	)
 }
 
 // TestServerStreamEarlyError checks that messages sent before a handler error

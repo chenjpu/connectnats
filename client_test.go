@@ -486,6 +486,34 @@ func TestClientNewClientStreamConnectionClosed(t *testing.T) {
 	}
 }
 
+// TestClientCloseSendRetriesAfterPublishFailure pins that the send direction is
+// only marked closed once the frame reached the wire. Reporting success for a
+// close-send that never left would strand the server waiting for the end of a
+// request stream that cannot follow; a failed publish must stay retryable.
+func TestClientCloseSendRetriesAfterPublishFailure(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	conn.Close()
+	// The stream is ready and opened, so CloseSend publishes directly instead
+	// of queueing in the outbox. A closed connection makes every publish fail.
+	stream := &clientStream{
+		conn:     conn,
+		ready:    true,
+		opened:   true,
+		reqInbox: defaultInboxPrefix + ".pool.stream.req",
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		err := stream.CloseSend()
+		if err == nil {
+			t.Fatalf("CloseSend attempt %d on a closed connection = nil, want an error", attempt)
+		}
+		natstest.RequireCode(t, err, connect.CodeUnavailable)
+	}
+	if stream.sendClosed {
+		t.Fatal("sendClosed is set although no close-send frame was published")
+	}
+}
+
 func TestClientStreamCancelDuringOpening(t *testing.T) {
 	t.Parallel()
 	started := make(chan struct{}, 1)
