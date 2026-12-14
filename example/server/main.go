@@ -26,6 +26,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -35,6 +36,12 @@ import (
 	"github.com/chenjpu/connectnats/example/ping/v1/pingv1connect"
 	"github.com/nats-io/nats.go"
 )
+
+// maxCountUpMessages bounds one CountUp call. The request number is client
+// input, so without a cap one call can hold a goroutine and the NATS link for
+// an arbitrarily long time; counting to MaxInt64 would also overflow int64 and
+// never terminate.
+const maxCountUpMessages = 1000
 
 // pingServer implements pingv1connect.PingServiceHandler. Embedding
 // UnimplementedPingServiceHandler keeps it forward compatible: a method added
@@ -66,7 +73,12 @@ func (pingServer) Sum(_ context.Context, stream pingv1connect.PingServiceSumServ
 
 // CountUp is server-streaming: it sends one message per number and returns.
 func (pingServer) CountUp(_ context.Context, req *v1.CountUpRequest, stream pingv1connect.PingServiceCountUpServerStream) error {
-	for i := int64(1); i <= req.Number; i++ {
+	n := req.GetNumber()
+	if n < 0 || n > maxCountUpMessages {
+		return connect.NewError(connect.CodeInvalidArgument,
+			fmt.Sprintf("number must be between 0 and %d", maxCountUpMessages))
+	}
+	for i := int64(1); i <= n; i++ {
 		if err := stream.Send(&v1.CountUpResponse{Number: i}); err != nil {
 			return err
 		}
@@ -116,9 +128,27 @@ func run() error {
 	if url == "" {
 		url = nats.DefaultURL
 	}
-	conn, err := nats.Connect(url)
+	// The nats.go defaults (60 retries two seconds apart) turn an outage longer
+	// than about two minutes into a permanently closed connection: the service
+	// subscriptions, the cancel subtree and the request inbox pool are gone, and
+	// run would keep waiting for a signal while serving nothing. Retry forever
+	// instead, log async errors, and turn the one close nats.go will not retry
+	// into an exit the operator can see.
+	closed := make(chan struct{}, 1)
+	conn, err := nats.Connect(url,
+		nats.MaxReconnects(-1),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			log.Printf("nats: %v", err)
+		}),
+		nats.ClosedHandler(func(*nats.Conn) {
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}),
+	)
 	if err != nil {
-		return fmt.Errorf("connect to NATS at %s: %w", url, err)
+		return fmt.Errorf("connect to NATS at %s: %w", redactURL(url), err)
 	}
 	defer conn.Close()
 
@@ -143,13 +173,17 @@ func run() error {
 	log.Printf(
 		"serving %s on %s with %d NATS subscriptions",
 		pingv1connect.PingServiceName,
-		url,
+		redactURL(url),
 		service.SubscriptionCount(),
 	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-closed:
+		return errors.New("NATS connection closed; the service is no longer receiving calls")
+	}
 
 	// Shutdown stops accepting calls, ends the ones in flight with
 	// CodeUnavailable, and removes the service subscriptions. It does not close
@@ -160,4 +194,17 @@ func run() error {
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	return nil
+}
+
+// redactURL drops the userinfo, so a NATS_URL like nats://user:pass@host never
+// reaches a log line or a returned error.
+func redactURL(raw string) string {
+	at := strings.LastIndex(raw, "@")
+	if at < 0 {
+		return raw
+	}
+	if schemeEnd := strings.Index(raw, "://"); schemeEnd >= 0 && schemeEnd < at {
+		return raw[:schemeEnd+3] + raw[at+1:]
+	}
+	return raw[at+1:]
 }

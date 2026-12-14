@@ -2531,3 +2531,46 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **把凭据文件名写进文档而不加忽略**：`git add .` 不读文档。
 
 **后果与复查条件**：只动两个 workflow 与 `.gitignore`，Go API、线协议、选项默认值与测试都不变，`CHANGELOG` 不改、不发版本。这些改动要在 GitHub 上跑过才算数；本地只能证明 actionlint 通过，以及时长校验对 `1h`/`10s` 放行、对 `90m`/`2h`/`abc` 拒绝。复查条件：若 `govulncheck-action` 支持固定 govulncheck 版本，第 4 条去掉对 `@latest` 的依赖；若 `nats` 镜像固定到 digest（发布清单里的已知问题），第 1 条的地址与端口一并核对；若 job 时限调整，75m/85m/90m 三个数字一起改，并同步手动长跑的注释。
+
+---
+
+## ADR-079 `example/` 的十处修正：调用 deadline、错误口径、凭据脱敏与有界 handler
+
+**背景**：同一轮扫描对 `example/` 提出 10 条，逐条复核后全部成立。示例是用户照抄的模板，这里的每一处都会被复制进真实服务：
+
+1. `client/` 的四种调用共用 `context.Background()`，没有 deadline；响应丢失时一元 `Receive` 永久阻塞，服务端未启动或没有订阅者时示例只能 Ctrl-C。`otel/` 早已用 30 秒 deadline，两个示例不一致。
+2. `client/` 与 `loadgen/` 在 `CloseSend` 之后只判断 `err != nil`：服务端多发一条消息被静默丢弃并当作正常结束，恰好掩盖了示例要演示的 `io.EOF` 契约。
+3. `loadgen` 的 `record` 每次调用都拿方法级互斥锁，即使既没有错误也没有命中 1/16 采样；高并发下统计代码把同一方法的 worker 串行化。
+4. `loadgen` 的失败判定只用同步错误数，异步 NATS 错误只打印；权限或慢消费者错误时进程仍以 0 退出，与 README「错误率超过 `-max-error-percent` 时非零退出」不符。异步计数也不在预热后清零。
+5. `loadgen` 的 `redact` 只在地址带 scheme 时去掉 userinfo；`user:pass@host:4222` 会把密码原样打进启动行。
+6. `otel` 的 `CountUp` 按请求里的数字循环且无上限；超大值长时间占用 goroutine 与 NATS 带宽，`MaxInt64` 时 `i++` 溢出成负值、循环不终止。`server/` 的同一段逻辑有同样的问题。
+7. 生成的 `PingServiceSumClientStream` 没有 `Close`，`CloseAndReceive` 在 `CloseSend` 失败时也不关闭；调用方在 `Send` 失败时无法释放流。
+8. `server/` 用裸 `nats.Connect`，默认重连预算（60 次、间隔 2 秒）在约两分钟中断后永久关闭连接；订阅、取消子树与 inbox 池消失而进程仍在等信号。
+9. `NATS_URL` 可含 `user:pass@host`，`server/` 的启动日志与连接错误、`otel/` 的连接错误、`client/` 的连接错误都会原样输出。
+10. `loadgen` 只校验 `-duration`/`-conns`；负的 `-max-errors` 会在预热路径上生成 `%!w(<nil>)`，`-timeout<=0` 让每次调用立刻超时，负的 `-max-error-percent` 让所有运行最终失败。
+
+**决定**：
+
+1. **示例的每个调用都带 deadline**：`client/` 用一条 30 秒的 `context.WithTimeout` 覆盖四种调用，与 `otel/` 一致；`loadgen` 保持每次调用的 `-timeout`。
+2. **`CloseSend` 之后只接受 `io.EOF`**：`client/` 与 `loadgen/` 都把「收到一条消息」当作协议违规返回错误，而不是当作结束。`server/main_test.go` 本来就这样断言，示例与之对齐。
+3. **只在需要写时加锁**：`record` 在「没有错误且未命中采样」时直接返回，锁只保护 `first` 与 `samples`。吞吐与错误数仍然精确。
+4. **异步错误计入错误率**：最终比率 =（调用错误 + 异步 NATS 错误）/ 调用数，flag 帮助、输出行、README 与失败信息四处一起改；预热之后两类计数一起清零，口径一致。
+5. **脱敏覆盖无 scheme 的地址**：`redact` 在 `at >= 0` 且没有 scheme 时截掉 `@` 之前的部分；`server/`、`otel/`、`client/` 各加一个单地址的 `redactURL`，日志与错误都走它。
+6. **`CountUp` 有界**：`n < 0 || n > 1000` 返回 `InvalidArgument`，`server/` 与 `otel/` 用同一个上限常量。上限同时挡住 int64 溢出。
+7. **生成代码的缺口写进文档**：不手改 `DO NOT EDIT` 文件（下次 `go generate` 会覆盖，且会与生成器版本产生无法解释的 diff）。README 说明该包装没有 `Close`、错误路径靠调用 deadline 释放，并把「生成器升级后补 `Close`」列为复查条件。
+8. **断线要么重连要么退出**：`server/` 改用 `nats.MaxReconnects(-1)`，异步错误进日志，`ClosedHandler` 通过缓冲 channel 让 `run` 在「不可重试的关闭」时以非零码退出；`select` 同时等信号与关闭。
+9. **凭据不进日志**：同第 5 条。`client/` 与 `otel/` 的连接错误也一并改，避免只修被点名的一处。
+10. **数值参数一起校验**：`-max-errors`、`-timeout`、`-max-error-percent` 与 `-duration`/`-conns` 在同一处校验，错误信息直接说明哪个边界不对。
+
+**顺带修复门禁**：`example` 子模块的 lint 在 `loadgen` 入库后一直是红的，本轮一并改绿——`gci` 的导入排序、`errorlint` 的 `%w`、`net.Listen` 改 `net.ListenConfig`（`noctx`）、`http.Serve` 改带 `ReadHeaderTimeout` 的 `http.Server`（G114）、pprof 导入按 `-pprof` 语义加带理由的 `//nolint:gosec`（G108）。
+
+**已否决**：
+
+- **手改 `ping.connect.go` 给流补 `Close`**：它是 `protoc-gen-connect-go` v2.1.0 的输出，仓库提交生成文件正是为了可复现；改了会在下次 `go generate` 静默丢失，也会让「版本一致」的说明失效。
+- **`redact` 改用 `url.Parse`**：`user:pass@host:4222` 会被解析成 scheme `user`、opaque `pass@host:4222`，`u.User` 为 nil，密码照样输出。按 `@` 与 `://` 的位置截断才能两种形态都覆盖。
+- **异步错误只写文档不计入判定**：README 已经承诺按错误率非零退出，而权限/慢消费者不一定会让调用失败，进程会以 0 退出，恰好是最需要报警的场景。
+- **保留 nats.go 默认重连并让进程继续等信号**：两分钟中断后连接永久关闭，进程看起来在跑、实际不再服务；这才是要找的「静默僵尸」。
+- **给 G114 加 `//nolint` 而不设超时**：慢客户端占住连接是真实风险，加 `ReadHeaderTimeout` 是实际修复；只有「按 `-pprof` 显式开启 pprof」这种设计选择用带理由的 nolint。
+- **只给 `otel` 的 `CountUp` 加校验**：`server/` 是同一份 handler 逻辑的参考实现，两处必须一致，否则读者会抄到没修的那份。
+
+**后果与复查条件**：只影响 `example/` 子模块与 `example/README.md`；库的 Go API、线协议与选项默认值不变，主模块的 `CHANGELOG` 不动、不发版本。`loadgen` 的错误率口径变化只影响这个演示工具：只有异步错误的运行以前退出 0，现在会失败。复查条件：`protoc-gen-connect-go` 升级后删除 README 的 `Close` 说明，并给 `Sum` 流补上释放路径；nats.go 若改动默认重连策略，重新核对 README「运行」一节的说明；错误率口径再变时，flag 帮助、README、输出行与本 ADR 四处同步。

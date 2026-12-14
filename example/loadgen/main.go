@@ -45,7 +45,7 @@ import (
 	"math"
 	"net"
 	"net/http"
-	_ "net/http/pprof"
+	_ "net/http/pprof" //nolint:gosec // G108: the pprof endpoints are opt-in through -pprof and are never registered otherwise.
 	"os"
 	"sort"
 	"strconv"
@@ -106,6 +106,12 @@ func (s *methodStats) record(d time.Duration, err error) {
 				break
 			}
 		}
+	}
+	// Only two things below need the lock: the first error and the sampled
+	// durations. Taking it on every call would serialize the workers of one
+	// method and make the measurement part of what it measures.
+	if err == nil && n%sampleEvery != 0 {
+		return
 	}
 	s.mu.Lock()
 	if err != nil && s.first == nil {
@@ -259,9 +265,16 @@ func (w *worker) call(parent context.Context, method int) error {
 			_ = stream.Close()
 			return err
 		}
-		if _, err := stream.Receive(); err != nil && !errors.Is(err, io.EOF) {
+		// The contract after CloseSend is io.EOF; a message is a protocol
+		// violation, counted as an error rather than accepted as a result.
+		if _, err := stream.Receive(); err != nil {
+			if !errors.Is(err, io.EOF) {
+				_ = stream.Close()
+				return err
+			}
+		} else {
 			_ = stream.Close()
-			return err
+			return errors.New("cum-sum: got a message after close-send")
 		}
 		return stream.Close()
 	}
@@ -293,19 +306,26 @@ func run() error {
 		warmup      = flag.Duration("warmup", 5*time.Second, "warm-up before each level's measurement")
 		callTimeout = flag.Duration("timeout", 10*time.Second, "per-call deadline")
 		maxErrors   = flag.Int64("max-errors", 1000, "abort a level after this many errors")
-		maxErrorPct = flag.Float64("max-error-percent", 0.1, "exit non-zero above this total error rate")
+		maxErrorPct = flag.Float64("max-error-percent", 0.1, "exit non-zero above this total error rate: call errors plus async NATS errors, over calls")
 		pprofAddr   = flag.String("pprof", "", "if set, serve net/http/pprof on this address (for example 127.0.0.1:6061)")
 	)
 	flag.Parse()
 
 	if *pprofAddr != "" {
-		listener, err := net.Listen("tcp", *pprofAddr)
+		var listenConfig net.ListenConfig
+		listener, err := listenConfig.Listen(context.Background(), "tcp", *pprofAddr)
 		if err != nil {
 			return fmt.Errorf("pprof listen on %s: %w", *pprofAddr, err)
 		}
 		log.Printf("pprof listening on %s", listener.Addr())
+		// ReadHeaderTimeout bounds a client that connects and never sends a
+		// request. The pprof handlers register themselves on the default mux.
+		server := &http.Server{
+			Handler:           http.DefaultServeMux,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
 		go func() {
-			if err := http.Serve(listener, nil); err != nil {
+			if err := server.Serve(listener); err != nil {
 				log.Printf("pprof server stopped: %v", err)
 			}
 		}()
@@ -320,6 +340,15 @@ func run() error {
 	}
 	if *conns < 0 {
 		return errors.New("-conns must not be negative")
+	}
+	if *maxErrors < 0 {
+		return errors.New("-max-errors must not be negative")
+	}
+	if *callTimeout <= 0 {
+		return errors.New("-timeout must be positive")
+	}
+	if *maxErrorPct < 0 {
+		return errors.New("-max-error-percent must not be negative")
 	}
 	perLevel := *duration / time.Duration(len(levels))
 	if perLevel <= 0 {
@@ -355,6 +384,15 @@ func run() error {
 		}
 		asyncMu.Unlock()
 	}
+	// Async errors are excluded from the measurement the same way call errors
+	// are: warm-up is not the measured phase. They still count toward the final
+	// rate, so a run that only trips async faults can no longer exit zero.
+	resetAsync := func() {
+		asyncErrors.Store(0)
+		asyncMu.Lock()
+		firstAsync = ""
+		asyncMu.Unlock()
+	}
 
 	baseCtx := context.Background()
 	for i, workers := range levels {
@@ -381,6 +419,7 @@ func run() error {
 					i+1, level.totalErrors.Load(), firstErrorOf(&level))
 			}
 			level.reset()
+			resetAsync()
 		}
 		start := time.Now()
 		elapsed := runPhase(ctx, pool, start.Add(perLevel), &level, *maxErrors, cancel)
@@ -394,14 +433,15 @@ func run() error {
 			return fmt.Errorf("level %d: no calls completed in %s", i+1, elapsed.Round(time.Millisecond))
 		}
 		if level.totalErrors.Load() > *maxErrors {
-			return fmt.Errorf("level %d aborted after %d errors (limit %d); first: %v",
+			return fmt.Errorf("level %d aborted after %d errors (limit %d); first: %w",
 				i+1, level.totalErrors.Load(), *maxErrors, firstErrorOf(&level))
 		}
 	}
 
+	failures := totalErrors + asyncErrors.Load()
 	rate := 0.0
 	if totalCalls > 0 {
-		rate = 100 * float64(totalErrors) / float64(totalCalls)
+		rate = 100 * float64(failures) / float64(totalCalls)
 	}
 	fmt.Printf("\ntotal: calls=%d errors=%d async_errors=%d (%.4f%%)\n",
 		totalCalls, totalErrors, asyncErrors.Load(), rate)
@@ -412,7 +452,8 @@ func run() error {
 		fmt.Printf("first async error: %s\n", asyncMsg)
 	}
 	if rate > *maxErrorPct {
-		return fmt.Errorf("error rate %.4f%% exceeds -max-error-percent %.4f%%", rate, *maxErrorPct)
+		return fmt.Errorf("error rate %.4f%% (%d call errors + %d async errors over %d calls) exceeds -max-error-percent %.4f%%",
+			rate, totalErrors, asyncErrors.Load(), totalCalls, *maxErrorPct)
 	}
 	fmt.Printf("error rate within -max-error-percent %.4f%%\n", *maxErrorPct)
 	return nil
@@ -565,16 +606,20 @@ func parseLevels(value string) ([]int, error) {
 }
 
 // redact keeps the host list but drops any userinfo, so evidence can be pasted
-// without leaking the account password.
+// without leaking the account password. A bare user:pass@host has no scheme to
+// keep, so only the host survives there too.
 func redact(urls string) string {
 	parts := strings.Split(urls, ",")
 	for i, part := range parts {
 		at := strings.LastIndex(part, "@")
-		schemeEnd := strings.Index(part, "://")
-		if at < 0 || schemeEnd < 0 {
+		if at < 0 {
 			continue
 		}
-		parts[i] = part[:schemeEnd+3] + part[at+1:]
+		if schemeEnd := strings.Index(part, "://"); schemeEnd >= 0 && schemeEnd < at {
+			parts[i] = part[:schemeEnd+3] + part[at+1:]
+			continue
+		}
+		parts[i] = part[at+1:]
 	}
 	return strings.Join(parts, ",")
 }

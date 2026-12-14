@@ -26,6 +26,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -40,6 +41,12 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// maxCountUpMessages bounds one CountUp call. The request number is client
+// input, so without a cap one call can hold a goroutine and the NATS link for
+// an arbitrarily long time; counting to MaxInt64 would also overflow int64 and
+// never terminate.
+const maxCountUpMessages = 1000
+
 // pingServer serves two of the four RPC shapes. The rest stay unimplemented so
 // the example stays focused on instrumentation.
 type pingServer struct {
@@ -51,7 +58,12 @@ func (pingServer) Ping(_ context.Context, req *v1.PingRequest) (*v1.PingResponse
 }
 
 func (pingServer) CountUp(_ context.Context, req *v1.CountUpRequest, stream pingv1connect.PingServiceCountUpServerStream) error {
-	for i := int64(1); i <= req.GetNumber(); i++ {
+	n := req.GetNumber()
+	if n < 0 || n > maxCountUpMessages {
+		return connect.NewError(connect.CodeInvalidArgument,
+			fmt.Sprintf("number must be between 0 and %d", maxCountUpMessages))
+	}
+	for i := int64(1); i <= n; i++ {
 		if err := stream.Send(&v1.CountUpResponse{Number: i}); err != nil {
 			return err
 		}
@@ -139,12 +151,12 @@ func run() error {
 
 	serverConn, err := nats.Connect(url)
 	if err != nil {
-		return fmt.Errorf("connect to NATS at %s: %w", url, err)
+		return fmt.Errorf("connect to NATS at %s: %w", redactURL(url), err)
 	}
 	defer serverConn.Close()
 	clientConn, err := nats.Connect(url)
 	if err != nil {
-		return fmt.Errorf("connect client to NATS at %s: %w", url, err)
+		return fmt.Errorf("connect client to NATS at %s: %w", redactURL(url), err)
 	}
 	defer clientConn.Close()
 
@@ -218,4 +230,17 @@ func run() error {
 		}
 	}
 	return nil
+}
+
+// redactURL drops the userinfo, so a NATS_URL like nats://user:pass@host never
+// reaches a log line or a returned error.
+func redactURL(raw string) string {
+	at := strings.LastIndex(raw, "@")
+	if at < 0 {
+		return raw
+	}
+	if schemeEnd := strings.Index(raw, "://"); schemeEnd >= 0 && schemeEnd < at {
+		return raw[:schemeEnd+3] + raw[at+1:]
+	}
+	return raw[at+1:]
 }

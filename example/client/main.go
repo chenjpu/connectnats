@@ -25,6 +25,8 @@ import (
 	"io"
 	"log"
 	"os"
+	"strings"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"github.com/chenjpu/connectnats"
@@ -54,7 +56,7 @@ func run() error {
 	}
 	conn, err := nats.Connect(url)
 	if err != nil {
-		return fmt.Errorf("connect to NATS at %s: %w", url, err)
+		return fmt.Errorf("connect to NATS at %s: %w", redactURL(url), err)
 	}
 	defer conn.Close()
 
@@ -66,7 +68,11 @@ func run() error {
 	}
 	defer func() { _ = transport.Close() }()
 
-	ctx := context.Background()
+	// Every RPC carries a deadline. A unary response that is lost would block
+	// Receive forever, and a stream keeps its NATS subscription and concurrency
+	// slot until its context ends. The otel example uses the same shape.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	client := pingv1connect.NewPingServiceClient(
 		connect.NewClient(transport, clientLoggingInterceptor),
 	)
@@ -89,6 +95,7 @@ func run() error {
 			break
 		}
 		if err != nil {
+			_ = countUp.Close()
 			return fmt.Errorf("count-up receive: %w", err)
 		}
 		log.Printf("CountUp: %d", msg.Number)
@@ -120,20 +127,45 @@ func run() error {
 	}
 	for i := int64(1); i <= 3; i++ {
 		if err := cumSum.Send(&v1.CumSumRequest{Number: i}); err != nil {
+			_ = cumSum.Close()
 			return fmt.Errorf("cum-sum send: %w", err)
 		}
 		msg, err := cumSum.Receive()
 		if err != nil {
+			_ = cumSum.Close()
 			return fmt.Errorf("cum-sum receive: %w", err)
 		}
 		log.Printf("CumSum: sent %d, running total %d", i, msg.Sum)
 	}
 	if err := cumSum.CloseSend(); err != nil {
+		_ = cumSum.Close()
 		return fmt.Errorf("cum-sum close-send: %w", err)
 	}
-	if _, err := cumSum.Receive(); err != nil && !errors.Is(err, io.EOF) {
-		return fmt.Errorf("cum-sum: want io.EOF after close-send: %w", err)
+	// The contract after CloseSend is io.EOF. A message is a protocol
+	// violation; stopping at the first Receive result would also hide a server
+	// that sent one after the request direction ended.
+	if _, err := cumSum.Receive(); err != nil {
+		if !errors.Is(err, io.EOF) {
+			_ = cumSum.Close()
+			return fmt.Errorf("cum-sum: want io.EOF after close-send: %w", err)
+		}
+	} else {
+		_ = cumSum.Close()
+		return errors.New("cum-sum: got a message after close-send")
 	}
 	_ = cumSum.Close()
 	return nil
+}
+
+// redactURL drops the userinfo, so a NATS_URL like nats://user:pass@host never
+// reaches a log line or a returned error.
+func redactURL(raw string) string {
+	at := strings.LastIndex(raw, "@")
+	if at < 0 {
+		return raw
+	}
+	if schemeEnd := strings.Index(raw, "://"); schemeEnd >= 0 && schemeEnd < at {
+		return raw[:schemeEnd+3] + raw[at+1:]
+	}
+	return raw[at+1:]
 }

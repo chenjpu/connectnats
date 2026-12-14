@@ -100,6 +100,8 @@ CumSum: sent 3, running total 6
 
 服务端收到 `Ctrl+C`（或 `SIGTERM`）后调用 `Service.Shutdown`：停止接收新调用、把在飞调用以 `Unavailable` 结束、移除订阅，但不关闭 `*nats.Conn`。客户端退出时 `Transport.Close` 结束在飞调用并释放响应订阅，同样不动连接本身。
 
+服务端用 `nats.MaxReconnects(-1)` 无限重连，并把异步错误写进日志。nats.go 的默认预算（60 次、每次间隔 2 秒）会在约两分钟的中断后把连接永久关闭：服务订阅、取消子树与请求 inbox 池随之消失，而进程仍在等信号、看起来还活着。真正不可重试的关闭会触发 `ClosedHandler`，示例以非零码退出，而不是静默地不再服务。`client/` 的四个调用共用一条 30 秒 deadline，一元的响应丢失不会让 `Receive` 永久阻塞。
+
 订阅足迹与并发无关：服务端固定为「每个服务一条 queue-group 订阅 + 一条取消子树的普通订阅 + 一条请求 inbox 池」，这里就是 3；开启 micro 发现再多一条 `$SRV.>`，共 4。客户端固定为一条响应 inbox 池。可以用 `Service.SubscriptionCount()` 在运行时核对。
 
 ## 压测
@@ -114,8 +116,8 @@ go run ./loadgen -url nats://127.0.0.1:4222 -duration 3m
 - `-concurrency 10,50,100`：每档的并发调用数；`-duration` 平均分给各档，预热另算。
 - `-conns N`：这些并发共享的连接数。省略或 `0` 表示每个 worker 一条连接、各自一个 `Transport`，与[发布清单](../docs/v1.0-release-checklist.md) §2.1 的口径一致；设为 `1` 就是「整个进程一个 `Transport`」，即生产部署建议的形状（[`docs/production-deployment.md`](../docs/production-deployment.md) §7）。
 - `-pprof 127.0.0.1:6061`：额外暴露 `net/http/pprof` 供抓 CPU/堆 profile，默认关闭。
-- 输出里的 URL 已脱敏（去掉 userinfo）；吞吐与错误数是精确值，延迟分位数来自每方法 1/16 采样。
-- 错误率超过 `-max-error-percent`（默认 0.1%）时进程以非零码退出，可直接串进脚本。
+- 输出里的 URL 已脱敏（去掉 userinfo，带不带 `nats://` 都一样）；吞吐与错误数是精确值，延迟分位数来自每方法 1/16 采样。
+- 错误率超过 `-max-error-percent`（默认 0.1%）时进程以非零码退出，可直接串进脚本。错误率 =（调用错误 + 异步 NATS 错误）/ 调用数，两者都只统计测量阶段：预热之后一起清零。
 
 ## 生成代码
 
@@ -129,6 +131,8 @@ go generate ./...
 
 需要 `protoc`（生成文件记录为 v6.33.5）、`protoc-gen-go` 与 `protoc-gen-connect-go` 都在 `PATH` 上。版本要与 `ping.pb.go` 头部的注释一致，否则重新生成会产生与语义无关的 diff。生成命令在
 [`generate.go`](generate.go)，采用 `paths=source_relative`，输出位置与 `.proto` 目录对应。
+
+v2.1.0 生成的客户端流包装没有 `Close`：`PingServiceSumClientStream` 只有 `SendHeaders`/`Send`/`CloseAndReceive`，而 `CloseAndReceive` 在 `CloseSend` 失败时直接返回，`Send` 失败或业务提前返回时调用方也无从释放。示例的应对是给每次调用一个 deadline（`client/` 30 秒、`loadgen` 的 `-timeout`），流最迟到 ctx 结束由 transport 回收；包装类型补 `Close` 要等生成器版本更新，手改生成文件会在下次 `go generate` 时被覆盖。
 
 ## 测试
 
