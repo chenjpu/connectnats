@@ -15,3 +15,15 @@ coverage.html
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Local secrets and connection credentials. The examples and the load generator
+# read NATS_URL / NATS_USER / NATS_PASS / NATS_CREDS, and the cluster tests take
+# credentials from CONNECTNATS_CLUSTER_USER/PASS, so a development checkout is a
+# natural place for a .env file or a downloaded nats.creds / JWT key. A
+# credentials file or a signing key is access to the cluster; a git add . must
+# not pick one up. No tracked file matches these patterns today.
+.env
+.env.*
+*.creds
+*.pem
+*.key

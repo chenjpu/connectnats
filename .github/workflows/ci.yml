@@ -9,6 +9,12 @@ on:
     branches: [main]
   pull_request:
 
+# A pull request is superseded by its next push, so cancel it there. A push to
+# main keeps its run: the branch result is the one the release depends on.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -66,13 +72,55 @@ jobs:
 
   vuln:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      # One job scans every module in the tree: ./... stops at a module
+      # boundary, so tools/ and example/ need their own invocation. The action
+      # is pinned, but it installs govulncheck itself, so each module is scanned
+      # with the same tool.
+      #
+      # go-version-input must be emptied explicitly. The action defaults it to
+      # "stable" and forwards it to setup-go as go-version, and setup-go prefers
+      # go-version over go-version-file, so passing the file alone would still
+      # install the latest stable toolchain. Stdlib vulnerability verdicts depend
+      # on that toolchain, and the build/test jobs use go.mod's version.
+      # repo-checkout: false avoids a second checkout of the repository already
+      # above. One cache key covers all three go.sum files: the action calls
+      # setup-go once per step, and a key per module would leave the later two
+      # restores cold.
       - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
+        with:
+          go-version-input: ''
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
+            example/go.sum
+          repo-checkout: false
+      - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
+        with:
+          go-version-input: ''
+          go-version-file: tools/go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
+            example/go.sum
+          work-dir: tools
+          repo-checkout: false
+      - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
+        with:
+          go-version-input: ''
+          go-version-file: example/go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
+            example/go.sum
+          work-dir: example
+          repo-checkout: false
 
   # tools/ is a nested module, so the jobs above never see it: ./... stops at a
   # module boundary. This job builds the vet tool, runs its fixtures, and then
@@ -84,7 +132,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          # The nested module has its own go.mod and go.sum: the default key
+          # would hash the library's dependencies, so an upgrade here would
+          # never invalidate the cache.
+          go-version-file: tools/go.mod
+          cache-dependency-path: tools/go.sum
       - run: go build ./...
         working-directory: tools
       - run: go vet ./...
@@ -113,6 +165,9 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: example/go.mod
+          # example/go.sum carries the OpenTelemetry stack, which the root
+          # go.sum does not mention.
+          cache-dependency-path: example/go.sum
       - run: go build ./...
         working-directory: example
       - run: go vet ./...

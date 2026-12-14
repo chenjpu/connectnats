@@ -29,12 +29,19 @@ on:
   workflow_dispatch:
     inputs:
       soak_duration:
-        description: 'Soak duration as a Go duration (hosted runners cap a job at 6h)'
+        description: 'Soak duration as a Go duration; the CI budget is 75m, longer runs are local'
         required: false
         default: '1h'
 
 permissions:
   contents: read
+
+# One nightly at a time: a workflow-file push or a dispatch that starts while a
+# scheduled run is still soaking would otherwise duplicate hours of cluster and
+# soak work. The newer run is the one whose inputs and commit are current.
+concurrency:
+  group: nightly
+  cancel-in-progress: true
 
 jobs:
   cluster:
@@ -93,13 +100,24 @@ jobs:
       # only proves pooling if the deployment actually enforces 64.
       - name: Verify the cluster formed
         run: |
+          set -euo pipefail
           for addr in 127.0.0.1:18225 127.0.0.1:18226 127.0.0.1:18227; do
+            # varz is per node. A file left by the previous iteration would
+            # make an unreachable node inherit its neighbour's routes and
+            # max_subscriptions, so drop it and require this iteration to write
+            # a fresh one. --max-time keeps an unresponsive endpoint from
+            # hanging the step until the job timeout.
+            rm -f /tmp/varz.json
             for i in $(seq 1 30); do
-              if curl -fsS "http://$addr/varz" -o /tmp/varz.json 2>/dev/null; then
+              if curl -fsS --max-time 5 "http://$addr/varz" -o /tmp/varz.json 2>/dev/null; then
                 break
               fi
               sleep 1
             done
+            if [ ! -s /tmp/varz.json ]; then
+              echo "::error::$addr monitoring endpoint did not respond"
+              exit 1
+            fi
             # varz is pretty-printed with a space after the colon, so a regex
             # over the raw bytes never matches "routes": 2. Parse it.
             routes=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["routes"])' /tmp/varz.json 2>/dev/null || echo 0)
@@ -130,7 +148,7 @@ jobs:
           CONNECTNATS_REQUIRE_CLUSTER: '1'
 
       - name: Cluster benchmarks
-        run: go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 .
+        run: go test -run '^$' -bench 'Cluster' -benchtime=2000x -count=5 -timeout=30m .
         env:
           CONNECTNATS_CLUSTER_URL: ${{ secrets.CONNECTNATS_CLUSTER_URL || 'nats://127.0.0.1:4225,nats://127.0.0.1:4226,nats://127.0.0.1:4227' }}
           CONNECTNATS_CLUSTER_USER: ${{ secrets.CONNECTNATS_CLUSTER_USER }}
@@ -182,10 +200,42 @@ jobs:
       # the run. Race detection is affordable because the run is bounded by
       # wall-clock time.
       #
+      # The job timeout is fixed, so the input has to fit inside it: 75 minutes
+      # of soak, an 85-minute go test timeout that leaves room for startup and
+      # teardown, and the rest of the 90-minute job for checkout and the leak
+      # check. Without this, a dispatch of 2h would be killed by go test's
+      # timeout and look like a product failure instead of an oversized input.
+      - name: Validate the soak duration
+        env:
+          SOAK_DURATION: ${{ inputs.soak_duration || '1h' }}
+        run: |
+          cat >"$RUNNER_TEMP/soak-duration.go" <<'EOF'
+          package main
+
+          import (
+              "fmt"
+              "os"
+              "time"
+          )
+
+          func main() {
+              d, err := time.ParseDuration(os.Args[1])
+              if err != nil {
+                  fmt.Fprintf(os.Stderr, "soak_duration %q is not a Go duration: %v\n", os.Args[1], err)
+                  os.Exit(1)
+              }
+              if d > 75*time.Minute {
+                  fmt.Fprintf(os.Stderr, "soak_duration %s exceeds the 75m CI budget; run longer soaks manually\n", d)
+                  os.Exit(1)
+              }
+          }
+          EOF
+          go run "$RUNNER_TEMP/soak-duration.go" "$SOAK_DURATION"
+
       # A 24h pass is a manual run on a long-lived machine:
       #   CONNECTNATS_SOAK_DURATION=24h go test -race -run '^TestSoak$' -timeout=25h .
       - name: Soak
-        run: go test -race -count=1 -run '^TestSoak$' -timeout=75m .
+        run: go test -race -count=1 -run '^TestSoak$' -timeout=85m .
         env:
           CONNECTNATS_SOAK_DURATION: ${{ inputs.soak_duration || '1h' }}
 

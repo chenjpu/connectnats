@@ -2494,3 +2494,40 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **抑制只按行号**：跨文件同行误伤难以排查，而比较文件名没有成本。
 
 **后果与复查条件**：只影响 `tools/` 子模块，主模块的 Go API、线协议与选项默认值不变，`CHANGELOG` 不改、不发版本（`tools/` 按自己的 tag 线发布）。新增 fixture：`WithoutCancelContext`、`ReassignedByMultiValueCall`、`SelfReferentialValue`、`ReassignedAfterCall`、`TimedOnOneBranchOnly`、`ReassignedInBranch`、`LeaksDeclaredStream`、`ClosesDeclaredStream`、`OverwritesStream`、`CopiesStreamToLocal`、`UnnamedContextParam`、`SuppressedOnParameterLine`、`CallsHandlerWithBackground`/`CallsHandlerMethodWithBackground`，以及 `example.com/handler/directive.go`（同行跨文件抑制必须无效）。复查条件：若后续把规则迁到 SSA，第 2 条的位置/块模型由 SSA 的 reaching definition 取代；若生成的客户端方法改回 `*connect.Request` 之外的信封，第 6 条的第二个参数判断随之调整。
+
+---
+
+## ADR-078 CI 与 nightly 的八处门禁修正：逐节点 varz、soak 时长上限、三模块漏洞扫描、并发控制
+
+**背景**：同一轮扫描对两个 workflow 与 `.gitignore` 提出 8 条，逐条复核后全部成立。它们不是风格问题：有三条会让门禁给出「假绿」或「假红」——不可达节点的 varz 校验、超长 soak 被 `go test` 超时杀掉、`tools`/`example` 的漏洞从未被扫描；其余是缓存键、缺 `-timeout`、缺并发控制与凭据忽略。
+
+1. 集群校验循环在每次尝试前不删除 `/tmp/varz.json`。某个节点 30 次都失败时，Python 读的是上一个节点留下的文件，不可达节点用邻居的 routes/max_subscriptions 通过校验；`curl` 也没有 `--max-time`，监控端点不响应时会挂到 job 超时。
+2. `soak_duration` 接受任意 Go duration，但 `go test -timeout=75m` 与 job 的 90m 是写死的。dispatch 传 2h 会被 `go test` 杀掉，看起来像产品失败而不是输入越界。
+3. `vuln` 作业只扫根模块：`./...` 在模块边界停下，`tools`（`x/tools`）与 `example`（OTel）的漏洞永远不会被报告。
+4. `govulncheck-action` 没有 `go-version-file`，用自身的 stable 工具链；而 stdlib 漏洞判定与工具链版本强相关。该 action 默认还会自己 checkout 一遍。
+5. `tools` 作业的 `go-version-file` 指向根 `go.mod`，两个子模块作业也没有 `cache-dependency-path`，`tools/go.sum`、`example/go.sum` 的变化不会让缓存失效。
+6. 集群基准没有 `-timeout`，默认 10m 可能被 `-count=5` 提前杀死。
+7. `.gitignore` 不含 `.env`、`*.creds`、`*.pem`、`*.key`，而示例与负载生成器读 `NATS_*` 环境变量、集群测试读 `CONNECTNATS_CLUSTER_USER`/`_PASS`，本地联调留下的凭据文件会被 `git add .` 带走。
+8. 两个 workflow 都没有 `concurrency`。
+
+**决定**：
+
+1. **varz 每次重新取**：循环内 `rm -f /tmp/varz.json`，`curl -fsS --max-time 5`，循环后要求文件非空，否则 `::error::` 并非零退出；整步加 `set -euo pipefail`。
+2. **时长上限显式校验**：新增一步，用仓库工具链 `go run` 一个内联小程序，按 `time.ParseDuration` 解析输入，超过 75m 直接失败并提示「更长的 soak 在本地跑」。job 仍是 90m、`go test` 仍是 85m，留 10m 给启动、泄漏检查与收尾；24h 的跑法保留在注释里，属于手动长跑。
+3. **三个模块都扫**：`vuln` 作业在根模块之外追加 `work-dir: tools` 与 `work-dir: example` 两次扫描。
+4. **工具链跟随 go.mod**：每次调用都显式传 `go-version-input: ''`——action 的默认值是 `stable`，它作为 setup-go 的 `go-version` 传下去，而 setup-go 在两者同时存在时优先 `go-version`，只传 `go-version-file` 等于没改。`repo-checkout: false` 省掉重复 checkout。三次调用共用一个包含三份 `go.sum` 的 `cache-dependency-path`：action 每步都会调一次 setup-go，按模块分键会让后两次恢复落空。
+5. **子模块用子模块的 go.mod/go.sum**：`tools` 作业改 `go-version-file: tools/go.mod`，`tools` 与 `examples` 各自设 `cache-dependency-path`。
+6. **基准显式超时**：集群基准加 `-timeout=30m`，与 job 的 90m 留出余量。
+7. **忽略本地凭据**：`.gitignore` 增加 `.env`、`.env.*`、`*.creds`、`*.pem`、`*.key`，并注明当前没有任何已跟踪文件命中（否则会被静默移出索引）。
+8. **并发控制**：`ci` 以 `github.ref` 分组，只在 `pull_request` 上 `cancel-in-progress`；推 `main` 改为排队而不是互相取消，分支结果始终对应当前 head 的完整运行。`nightly` 单组、`cancel-in-progress: true`，workflow 文件推送与定时运行不再叠加数小时。
+
+**已否决**：
+
+- **只给 `govulncheck-action` 传 `go-version-file`**：setup-go 的实现是 `go-version` 优先，action 的默认值 `stable` 会赢，等于没改；必须同时把 `go-version-input` 置空。
+- **用 `go install govulncheck@vX` 取代 action**：能一次固定工具版本，但偏离 F-6「Actions 按 SHA 固定」的记录，还要额外维护一个版本号；action 安装 `@latest` 的代价登记在复查条件里。
+- **把 75m 上限写进 `TestSoak`**：本地 `CONNECTNATS_SOAK_DURATION=24h` 是文档化的手动长跑，写进测试会把它一起拦掉。上限是 CI 作业的边界，不是测试的性质。
+- **用表达式从 duration 推导 `timeout-minutes`**：GitHub 表达式没有 duration 解析，凑不出来。
+- **`main` 上也 `cancel-in-progress: true`**：会让被取代的提交留下 cancelled 的运行，而 release 只认 head；排队的代价是一次 30 分钟以内的等待。
+- **把凭据文件名写进文档而不加忽略**：`git add .` 不读文档。
+
+**后果与复查条件**：只动两个 workflow 与 `.gitignore`，Go API、线协议、选项默认值与测试都不变，`CHANGELOG` 不改、不发版本。这些改动要在 GitHub 上跑过才算数；本地只能证明 actionlint 通过，以及时长校验对 `1h`/`10s` 放行、对 `90m`/`2h`/`abc` 拒绝。复查条件：若 `govulncheck-action` 支持固定 govulncheck 版本，第 4 条去掉对 `@latest` 的依赖；若 `nats` 镜像固定到 digest（发布清单里的已知问题），第 1 条的地址与端口一并核对；若 job 时限调整，75m/85m/90m 三个数字一起改，并同步手动长跑的注释。
