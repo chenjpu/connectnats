@@ -2,6 +2,38 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.3] - 2026-12-15
+
+> **1.0.3（已发布）**：兼容补丁，不改线协议、Go API 或选项默认值。汇总 1.0.2 之后的一元/流式边界修复、构造期校验与可观测性修正；部分非法配置的失败点从首次调用提前到构造期，关停窗口内的请求改为返回 `Unavailable`。证据由作者本地 `trustlab` 生成、可按需提供；route/leaf 跨主机、跨机器 WAN 与网络分区仍未验证。
+
+### 修复
+
+- **一元发送与终止的竞态**：取消令牌只在真正发布时消费，`Send` 在 `PublishMsg` 返回后复查终止态并补发取消；`Receive` 在同一临界区内判定「已收响应」与「ctx 终止」，已到达的响应不再被 ctx 错误覆盖；`Send` 入口拒绝已结束（`io.EOF`）、已取消（`Canceled`）与并发第二次发送（`Internal`）的调用，不再白付一次 marshal 或重复上线请求。帧式客户端流的 `CloseSend` 改为发布成功后才置位，失败后可重试，不再谎报成功让服务端永久等待结束帧。
+- **一元请求与响应标量头严格读取**：请求的 `Connect-Compressed` 以及响应的 `Connect-Error-Code`/`-Message`/`Connect-Content-Encoding`/`Connect-Compressed` 改用严格读法；重复值或非 `0`/`1` 返回 `Internal`，不再把重复错误码读成成功或让压缩体绕过解压。`parseTimeoutHeader` 对重复值同样报 `Internal`，不再改写成 `InvalidArgument`。
+- **帧式 unary 判定以注册表为准**：注册为 unary 的方法走帧式 `open` 时一律拒绝；注册为流方法却被声明为 unary 时按注册表正常服务。
+- **请求体与接收队列资源**：一元响应 `Receive` 同时清指针与内嵌的 `requestData.raw`；接收队列排空后按阈值收缩（小数组复用，超过 1024 槽置 nil）；`WithInboxPrefix` 含 `/` 的请求前缀在构造期拒绝。
+- **严格输入校验与上界**：`WithCodecs`/`WithCompressors` 的 nil 元素、非法 compressor 名、非 token 的 `Connect-Accept-Encoding` 元素、空 subject token 在构造期或解析期拒绝；`WithWindow`/`WithReadBuffer` 超过 `maxBufferCount`（2^31−9）改为构造失败（此前构造成功后建流时 panic）；`open` 缺失或为空的 `Connect-Stream` 按规范返回 `InvalidArgument`。
+- **终态与 trailer 清洗**：帧式 `end` 不可表示的 trailer（非法键名或值含 CR/LF/NUL）在编码侧丢弃，发布前再逐条过滤并记日志，避免对端丢弃整条 `end`；两个拼写规范化到同一 trailer 名时返回 `Internal`；header 副本与日志值统一清洗 CR/LF/NUL。
+- **拒绝路径与池订阅**：帧式 `open` 拒绝在首次报 `ErrMaxPayload` 时降级重试一次并记 WARN；池订阅的重复拒绝改用探针区分旧错误与本次拒绝，避免把旧 `LastError` 当成本次失败或静默放行。
+- **关停与配置告警**：关停窗口内到达的帧式 `open` 回 `end` 帧、单消息请求回 `Unavailable`（此前静默丢弃）；`Service.Shutdown` 的并发调用等待 flush 完成（自身 ctx 到期则放行），`Transport.Shutdown` 成功路径等待池 demux 退出，`finalize` 先置 `finished` 再取消，避免发布失败被改写成 `Canceled`；`WithMaxConcurrentCalls(0)` 且配置 logger 时新增一条无界预算 WARN。
+- **流式解码与统计一致性**：流式响应解码改用调用方 ctx，clean end 释放调用 ctx 后已排队响应不再被取消感知 codec 误判为取消；`WithCodecs` 未指定发送 codec 时回退到列表首个 codec（默认仍为 proto；显式 `WithSendCodec` 继续严格校验）；一元重复响应计入 `ProtocolErrors`；`DroppedMessages`/`NumRequests`/`NumErrors` 在 32 位平台饱和而非回绕；`StreamTracker.Live` 单次原子读；`frameQueue` 溢出后到达的丢帧同样计数；`StreamStarted`/`StreamEnded` 先判空回调再构造快照。
+- **micro 与错误映射**：`micro` 扇出对单服务失败继续其余服务，仅连接级错误中断；`publishRawLocked` 补齐 `ErrConnectionDraining`/`ErrHeadersNotSupported` 映射。
+
+### 性能与内部
+
+- 一元调用不再为每次调用常驻 watcher goroutine（`wake` 通道 + `Once` 字段取代 `sync.Cond`/闭包）；常量 header 值共享、路由表改普通 map + 锁、procedure/subject 缓存、接收队列复用底层数组、一元编码缓冲池化（`PublishMsg` 返回即归还，上限 64 KiB）。`BenchmarkUnary` 与 `BenchmarkBidiPingPong` 的分配预算随之下调。
+- 测试、门禁与文档：新增文档一致性测试、复杂度与 `nolint` 门禁、分配预算断言、C6 锁持有探针与 leaf/WAN 可复现测试；`connectnats-vet` 的七处判定修正、`example/` 示例的 deadline/错误口径/凭据脱敏修正、CI 与 nightly 的逐节点 varz/soak 上限/三模块漏洞扫描修正（`example/`、`tools/` 为独立模块，各自按自己的 tag 线发布）。
+
+### 兼容性说明
+
+- 可见行为大部分收紧：非法配置由「构造成功后运行期失败/panic」改为「构造期失败」；关停窗口内请求由静默丢弃改为 `Unavailable`；帧式 `open` 缺失或为空 `Connect-Stream` 由容忍改为 `InvalidArgument`。唯一放宽是 `WithCodecs` 未指定发送 codec 且列表不含 proto 时由构造失败改为使用首个 codec。
+- 一元调用不再派生 ctx、无常驻 watcher：ctx 结束且调用方既不 `Receive` 也不 `Close` 时，库不再自行释放资源；按 connect 契约在放弃时 `Close`（`CallUnary` 自带 `defer stream.Close()`）。`Send` 中阻塞的自定义 codec 也不再观察到本地取消（调用方 ctx 仍是上界；标准 codec 都在内存 buffer 上、不会阻塞）。
+- 已知限制不变：C6（背压时网络 I/O 在流状态锁内）、P1-01（`max_subscriptions` 苛刻条件下的静默放行）、`Shutdown` 不排空、`Connect-Req-*` 可伪造；route/leaf 跨主机、跨机器 WAN 与网络分区未验证。详见 `docs/code-review-tracker.md` §16 与 ADR-082。
+
+### 证据
+
+- 默认规格 `35 gate(s), 49 mutation(s), 33 claim(s)`；默认与夜间证据在打 tag 的冻结提交上重跑。
+
 ## [1.0.2] - 2026-12-10
 
 > **1.0.2（已发布）**：兼容补丁，不改线协议、Go API 或选项默认值。1.0.1 已覆盖 `end` 帧、一元状态与一元成功响应；本版补上最后一条对端可见的终态路径——被拒绝的一元请求。

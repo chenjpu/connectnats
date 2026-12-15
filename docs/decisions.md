@@ -2697,3 +2697,28 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **后果与复查条件**：Go API、线协议、选项默认值不变，`CHANGELOG` 不动、不发版本。可见行为变化四处：`window`/`readBuffer` 超过 2^31-9 由「构造成功后在建流时 panic」变为「构造失败」；帧式 unary 拒绝、以及「注册为流方法却被声明为 unary」的判定改为按注册表；一元请求的重复/非布尔 `Connect-Compressed` 由「读成未压缩」变为 `Internal`。P1-01 的静默放行仍是已知限制，只在「连接已满 + 腾出一个槽 + 此前已有 `max_subscriptions` 错误」时可达。复查条件：若 `nats.go` 提供每订阅可读的拒绝原因，删除池探针并直接按订阅判定，同时关闭 P1-01；若 32 位平台不再支持，`maxBufferCount` 可放宽；若 `Connect-Window` 的语义从「un-consumed 条数」改为其它单位，队列容量公式与本上界一起改。
 
 **证据**：`TestUnaryRequestCompressedFlagIsStrict`（重复与非布尔值；修前两者都被当作未压缩并成功响应）；`TestServerRejectsFrameOpenForRegisteredUnaryDeclaredAsStream` 与 `TestServerServesRegisteredServerStreamDeclaredAsUnary`（修前前者放行 handler、后者回 `Unimplemented`）；`TestMountRejectsInvalidOptions` 新增两个超上界用例（修前构造成功，`NewClientStream` 时 panic）；`TestServerRejectsFrameUnaryOpen` 保持通过；P1-02 无失败前用例，`TestUnaryCancelSurvivesCloseDuringSend`、`TestClientInvariantsAcrossTerminationPaths`、`TestClientInvariantsUnderConcurrentTermination` 与全量 `-race` 作回归。
+
+---
+
+## ADR-083 1.0.3 发布裁决：1.0.2 后累积的用户可见兼容修复进入单一补丁
+
+**背景**：1.0.2 之后 `main` 累积了 38 个提交（`v1.0.2..73c32f8`），从内部门禁与 profile 收敛（ADR-057–073）过渡到多批对模块使用者可见的正确性修复（ADR-074–082）。各 ADR 在「后果」中分别写了「不发版本 / `CHANGELOG` 不动」，其含义是各批不单独开版本；`code-review-tracker.md` §13 也写明改动「随下一次有实质内容的发布一起进入 tag」。本轮已确认线协议、Go API 与选项默认值不变，但行为收紧与修复已足够构成实质内容；继续让这些提交停在未版本化的 `main` 上，会让使用者无法通过模块版本获得修复。
+
+**决定**：
+
+1. **作为 1.0.3 兼容补丁发布**：`v1.0.3` 覆盖 `v1.0.2` 之后的全部累积提交，不改线协议、Go API 或选项默认值；按发布清单 §3.1 在冻结提交上重跑默认与夜间证据，`ci` 与 `nightly` 在该提交上通过后打签名 tag 并创建 Release。
+2. **CHANGELOG 汇总可见变化**：`[1.0.3]` 按主题归并 ADR-074–082 的可见修复与兼容性说明；`example/` 与 `tools/` 改动只注明为独立模块变更，仍按各自 tag 线发布，`tools/v1.0.0` 不动。
+3. **仅作废各批「不发版本」的处置**：本 ADR supersede ADR-057–082 中「不发版本 / `CHANGELOG` 不改」的按批处置（仅此句），使这些改动随本兼容补丁进入 `CHANGELOG` 与 `v1.0.3`。各 ADR 的技术裁决、既有 supersede 关系、C6 排除（ADR-055/056）、测试/性能范围（ADR-070/071/072/073）、`tools`/`example` 独立发布与线协议/API/默认值不变的结论全部保持有效。
+4. **已知限制不因发布而关闭**：C6（背压时网络 I/O 在流状态锁内，缺真实部署 pprof/trace 触发）、P1-01（`max_subscriptions` 苛刻条件下静默放行）、`Shutdown` 不排空、无调用方身份、nightly `nats:2` 镜像浮动与跨主机 route/leaf、WAN、网络分区未验证，继续按 `code-review-tracker.md` §16 与发布清单 §6 登记，Release notes 保留。
+5. **发布锚点后置**：冻结提交只写 CHANGELOG、ADR、README 与发布清单 §9 正文；证据目录名、`ci`/`nightly` run id 与 Release id 落在 tag 之后的文档锚点提交，不回头改被 tag 的树。
+
+**已否决**：
+
+- **等下一次改 API/线协议/默认值的版本再一起发**：这批修复包含调用方可观察的竞态、错误码、资源释放与配置校验修正，不是纯内部门禁；继续累积只会扩大一次发布要承担的行为面与回滚难度。
+- **为每批修复单独开版本**：单批已有各自测试与 ADR，但每个 tag 都要重跑全量证据与夜间 1h soak，按批发布只会把同一棵树的验证成本重复支付；合并为一个兼容补丁更符合 1.0.1/1.0.2 的节奏。
+- **把 C6 或 P1-01 作为发布前置一起修**：两者都缺触发证据或可靠探针（ADR-055/056、ADR-082 决策 5），本版不扩大范围；已知限制照常保留。
+- **只改 `CHANGELOG` 而不追加 ADR**：与 ADR-057–082 的「不发版本」处置直接冲突，违反 `decisions.md` 只追加与 supersede 须显式记录的规则。
+
+**后果与复查条件**：1.0.3 是兼容补丁，1.0.0–1.0.3 可混用；Go API、线协议、选项默认值不变。`example/`/`tools/` 仍独立发布，工具使用者需等 tools 自己的 tag。若后续发布再次改变「按批不发版本」的节奏，应在新 ADR 中说明；C6 的第一条件（真实部署 pprof/trace 证明锁内 I/O 影响）满足前不重开。
+
+**证据**：`CHANGELOG.md` 的 `[1.0.3]` 条目；冻结提交上默认规格（当前为 35 gate / 49 mutation / 33 claim）与夜间规格（8/8/8）的 `trustlab run`、`verify`、`score -max-rate 0`；`ci` 与 `nightly` 在冻结提交上的 run id 与证据目录名在 tag 后的发布清单 §9 与 tracker §17 记录。

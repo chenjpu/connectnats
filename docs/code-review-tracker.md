@@ -875,3 +875,18 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 报告事实核对 | 根包生产文件 32 个、测试文件 90 个（含 `example`/`tools`）属实；测试/基准/Fuzz 函数我数到 456（报告 457，差 1）；`README.md:261` 已有 Go 1.27.4 要求；nightly 浮动 `nats:2` 已在 `.github/workflows/nightly.yml:73-76` 注明为有意选择。报告未区分「机制存在」与「给定路径可复现」，P1-01 的定级偏高 |
 | 文档同步 | `protocol.md` §5.3 拒绝条件改为按注册表；`design.md` §6.1 写明池探针只覆盖池；ADR-082 追加在 `decisions.md` 末尾。线协议行为、Go API、选项默认值不变，`CHANGELOG` 不动 |
 | 门禁 | `gofmt -l .` 空、`go vet ./...` 空、`go test -race -count=1 ./...` 全绿（含 `TestDocumentationConsistency`、`TestBenchmarkBudgets`）；`example` 与 `tools` 子模块同跑 |
+
+## 17. 1.0.3 兼容补丁：1.0.2 后的累积修复（2026-12-15）
+
+来源：`v1.0.2`（`db65f1d`）之后 `main` 累积的 38 个提交（至 `73c32f8`），包括 ADR-057–082。ADR-083 作废各批「不发版本」的按批处置，把这些对模块使用者可见的修复并入 1.0.3；线协议、Go API 与选项默认值不变，C6 与 P1-01 仍排除。
+
+| 项 | 内容 |
+|---|---|
+| 范围 | `v1.0.2..73c32f8`，38 个提交；库、`example/`、`tools/`、CI 与文档 |
+| 修复（可见行为） | 一元取消/终止竞态、并发第二次 `Send`、帧式 `CloseSend` 发布失败可重试、请求压缩与响应标量头严格读取、流式解码用调用方 ctx、帧式 unary 按注册表判定、请求体释放、接收队列收缩、构造期校验（nil codec/compressor、非 token、`/` 前缀、`window`/`readBuffer` 上界、缺失/空 `Connect-Stream`）、帧式拒绝降级重试与池订阅探针、trailer 与 header 清洗、关停窗口 `Unavailable`、codec 回退首项、32 位计数器饱和、micro 扇出继续、`frameQueue` 丢帧全量计数、`StreamTracker.Live` 单次读；见 ADR-074–082 |
+| 性能/内部 | 一元无常驻 watcher、常量 header 共享、路由表普通 map、队列复用、编码缓冲池化；分配预算随之下调（ADR-058/061/062/067/068/069） |
+| 测试/门禁/示例/工具 | 文档一致性、复杂度与 `nolint` 门禁、分配预算断言、C6 探针、leaf/WAN 可复现测试；`connectnats-vet` 七处判定；`example/` deadline/错误口径/脱敏；CI/nightly 逐节点 varz、soak 上限、三模块漏洞扫描（ADR-077–079） |
+| 兼容性 | 多数收紧：非法配置提前到构造期失败、关停窗口返回 `Unavailable`、缺 `Connect-Stream` 为 `InvalidArgument`；放宽仅 `WithCodecs` 未指定发送 codec 时回退列表首项。一元 ctx 结束且调用方不 `Receive`/`Close` 时不再自行释放（README 已知限制），阻塞的自定义 codec 不再看到本地取消；`tools/v1.0.0` 不动 |
+| 文档 | `CHANGELOG.md` `[1.0.3]`、ADR-083、README、`docs/README.md`、发布清单 §9 |
+| 验证 | 冻结提交上重跑本地四道门禁、子模块门禁、`trustlab` 默认/夜间证据与 `ci`/`nightly`；结果见发布清单 §9 |
+| 剩余/未验证 | route/leaf 跨主机、route 切换、NATS 间分区、真实跨机器 WAN、24h soak 未验证；C6、P1-01、`Shutdown` 不排空、无调用方身份、`nats:2` 镜像浮动仍登记；nightly `#24` 的 1h `soak` 未核对，本版以冻结提交上的新 run 为准 |
