@@ -887,6 +887,6 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 性能/内部 | 一元无常驻 watcher、常量 header 共享、路由表普通 map、队列复用、编码缓冲池化；分配预算随之下调（ADR-058/061/062/067/068/069） |
 | 测试/门禁/示例/工具 | 文档一致性、复杂度与 `nolint` 门禁、分配预算断言、C6 探针、leaf/WAN 可复现测试；`connectnats-vet` 七处判定；`example/` deadline/错误口径/脱敏；CI/nightly 逐节点 varz、soak 上限、三模块漏洞扫描（ADR-077–079） |
 | 兼容性 | 多数收紧：非法配置提前到构造期失败、关停窗口返回 `Unavailable`、缺 `Connect-Stream` 为 `InvalidArgument`；放宽仅 `WithCodecs` 未指定发送 codec 时回退列表首项。一元 ctx 结束且调用方不 `Receive`/`Close` 时不再自行释放（README 已知限制），阻塞的自定义 codec 不再看到本地取消；最低 Go 补丁版本提升到 1.27.5（标准库安全修复）；`tools/v1.0.0` 不动 |
-| 文档 | `CHANGELOG.md` `[1.0.3]`、ADR-083、ADR-084、README、`docs/README.md`、发布清单 §9 |
-| 验证 | 冻结提交上重跑本地四道门禁、子模块门禁、`trustlab` 默认/夜间证据与 `ci`/`nightly`；结果见发布清单 §9 |
-| 剩余/未验证 | route/leaf 跨主机、route 切换、NATS 间分区、真实跨机器 WAN、24h soak 未验证；C6、P1-01、`Shutdown` 不排空、无调用方身份、`nats:2` 镜像浮动仍登记；nightly `#24` 的 1h `soak` 未核对，本版以冻结提交上的新 run 为准 |
+| 文档 | `CHANGELOG.md` `[1.0.3]`、ADR-083、ADR-084、README、`docs/README.md`、发布清单 §9；签名 tag `v1.0.3` → `ecd3696` |
+| 验证 | 冻结提交 `ecd3696e44e14f091d8e002998ec3dfa109e6ec4`：本地四道门禁、子模块门禁；`trustlab` 默认证据 `20261215T013245Z-ecd3696e44e1`（35 gate 含 1 观测、49 变异全杀、33/33 claim）与夜间证据 `20261215T015850Z-ecd3696e44e1`（8/8/8），`verify` 与 `score -max-rate 0` 通过，源码锚点 `sha256:75cf755d1fd0ab3c2cacb5d5bf6625832b2045a478c3f87d9ab7e1fc48f2d20e`；`ci` run `49439157273` 与 `nightly` run `49439177116`（1h soak）success；Release `482589753`；干净 `GOMODCACHE` 拉取 `@v1.0.3` 并编译空程序通过 |
+| 剩余/未验证 | route/leaf 跨主机、route 切换、NATS 间分区、真实跨机器 WAN、24h soak 未验证；C6、P1-01、`Shutdown` 不排空、无调用方身份、`nats:2` 镜像浮动仍登记；nightly `#24` 未核对，本版 1h `soak` 由冻结提交上 run `49439177116` 覆盖 |
