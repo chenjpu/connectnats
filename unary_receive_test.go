@@ -59,3 +59,52 @@ func TestUnaryReceiveReleasesTheRequestPayload(t *testing.T) {
 		t.Fatalf("call.requestData.raw still holds %d bytes after Receive", len(call.requestData.raw))
 	}
 }
+
+// TestUnaryReceiveEarlyReturnReleasesTheRequestPayload covers the other exit
+// from Receive: when the call was aborted or the peer canceled it before the
+// handler read the request, the early return must release the buffered body
+// just like the decode path does.
+func TestUnaryReceiveEarlyReturnReleasesTheRequestPayload(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		aborted      bool
+		peerCanceled bool
+	}{
+		{name: "aborted", aborted: true},
+		{name: "peer canceled", peerCanceled: true},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			opts, err := newOptions(nil)
+			if err != nil {
+				t.Fatalf("newOptions: %v", err)
+			}
+			call := &serverUnaryCall{
+				opts:          opts,
+				info:          &connect.CallInfo{},
+				codec:         opts.codec(opts.sendCodec),
+				requestCoding: encodingIdentity,
+				ctx:           context.Background(),
+				aborted:       testCase.aborted,
+				peerCanceled:  testCase.peerCanceled,
+				err:           errorf(connect.CodeCanceled, "call is over"),
+			}
+			call.requestData = streamMessage{raw: []byte{0x08, 0x2a}}
+			call.request = &call.requestData
+
+			var got wrapperspb.Int32Value
+			err = call.Receive(&got)
+			if connect.CodeOf(err) != connect.CodeCanceled {
+				t.Fatalf("Receive error = %v, want canceled", err)
+			}
+			if call.request != nil {
+				t.Fatal("call.request still points at the buffered request")
+			}
+			if call.requestData.raw != nil {
+				t.Fatalf("call.requestData.raw still holds %d bytes after the early return", len(call.requestData.raw))
+			}
+		})
+	}
+}

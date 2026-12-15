@@ -175,7 +175,7 @@ func TestMetricsClientOpenLatency(t *testing.T) {
 	// pause makes the value clearly larger than a clock tick.
 	time.Sleep(readyDelay)
 	ready := map[string][]string{}
-	setHeader(ready, headerFrame, string(frameReady))
+	setHeader(ready, headerFrame, frameReady.String())
 	setHeaderInt(ready, headerProtocolVersion, protocolVersion)
 	setHeader(ready, headerCodec, connect.CodecNameProto)
 	setHeader(ready, headerContentEncoding, encodingIdentity)
@@ -189,7 +189,7 @@ func TestMetricsClientOpenLatency(t *testing.T) {
 	}
 	if err := conn.PublishMsg(&nats.Msg{
 		Subject: open.Reply,
-		Header:  nats.Header{headerFrame: {string(frameEnd)}},
+		Header:  nats.Header{headerFrame: {frameEnd.String()}},
 	}); err != nil {
 		t.Fatalf("publish end: %v", err)
 	}

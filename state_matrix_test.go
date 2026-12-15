@@ -36,7 +36,7 @@ import (
 func publishMatrixFrame(t *testing.T, conn *nats.Conn, subject string, kind frameKind, mutate func(map[string][]string), payload []byte) {
 	t.Helper()
 	headers := map[string][]string{}
-	setHeader(headers, headerFrame, string(kind))
+	setHeader(headers, headerFrame, kind.String())
 	if mutate != nil {
 		mutate(headers)
 	}
@@ -284,12 +284,12 @@ func TestServerRejectsUnexpectedRequestFrames(t *testing.T) {
 	t.Parallel()
 	cases := []frameKind{frameReady, frameHeaders, frameEnd}
 	for _, kind := range cases {
-		t.Run(string(kind), func(t *testing.T) {
+		t.Run(kind.String(), func(t *testing.T) {
 			t.Parallel()
 			call := newMatrixServer(t, drainServerStream)
 			call.open(nil, nil)
 			call.expect(frameReady)
-			call.publish(call.reqInbox, "", map[string][]string{headerFrame: {string(kind)}}, nil)
+			call.publish(call.reqInbox, "", map[string][]string{headerFrame: {kind.String()}}, nil)
 
 			endErr, _ := call.expectEnd()
 			natstest.RequireCode(t, endErr, connect.CodeInternal)
@@ -308,7 +308,7 @@ func TestServerCreditWithoutConsumed(t *testing.T) {
 	call := newMatrixServer(t, drainServerStream)
 	call.open(nil, nil)
 	call.expect(frameReady)
-	call.publish(call.reqInbox, "", map[string][]string{headerFrame: {string(frameCredit)}}, nil)
+	call.publish(call.reqInbox, "", map[string][]string{headerFrame: {frameCredit.String()}}, nil)
 
 	endErr, _ := call.expectEnd()
 	natstest.RequireCode(t, endErr, connect.CodeInternal)
@@ -326,7 +326,7 @@ func TestServerRejectsCreditBeyondSent(t *testing.T) {
 	call.open(nil, nil)
 	call.expect(frameReady)
 
-	headers := map[string][]string{headerFrame: {string(frameCredit)}}
+	headers := map[string][]string{headerFrame: {frameCredit.String()}}
 	setHeaderInt(headers, headerConsumed, 1)
 	call.publish(call.reqInbox, "", headers, nil)
 

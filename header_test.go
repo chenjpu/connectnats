@@ -175,6 +175,75 @@ func TestCanonicalizeHeaders(t *testing.T) {
 	requireCode(t, err, connect.CodeInternal)
 }
 
+// TestCanonicalizeHeadersWithResponseMetadata checks the single-pass count the
+// client uses for its response-metadata budget: canonical keys, keys that need
+// canonicalization, and unparsable metadata names with a valid header-name
+// prefix must all be counted.
+func TestCanonicalizeHeadersWithResponseMetadata(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		headers     map[string][]string
+		wantPresent bool
+		wantBytes   int
+	}{
+		{
+			name:    "no metadata",
+			headers: map[string][]string{headerFrame: {"msg"}, "X-Other": {"v"}},
+		},
+		{
+			name: "canonical metadata",
+			headers: map[string][]string{
+				headerFrame:                {"msg"},
+				headerResponsePrefix + "X": {"a", "bc"},
+			},
+			wantPresent: true,
+			wantBytes:   len(headerResponsePrefix) + len("X") + len("a") + len("bc"),
+		},
+		{
+			name: "canonicalized metadata",
+			headers: map[string][]string{
+				"connect-frame":        {"msg"},
+				"connect-res-X-Trace":  {"v"},
+				"unrelated-lower-case": {"w"},
+			},
+			wantPresent: true,
+			wantBytes:   len(headerResponsePrefix) + len("X-Trace") + len("v"),
+		},
+		{
+			name: "unparsable metadata name still counts",
+			headers: map[string][]string{
+				headerResponsePrefix: {"v"},
+			},
+			wantPresent: true,
+			wantBytes:   len(headerResponsePrefix) + len("v"),
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			_, present, size, err := canonicalizeHeadersWithResponseMetadata(testCase.headers)
+			if err != nil {
+				t.Fatalf("canonicalizeHeadersWithResponseMetadata: %v", err)
+			}
+			if present != testCase.wantPresent || size != testCase.wantBytes {
+				t.Fatalf("metadata = (%v, %d), want (%v, %d)", present, size, testCase.wantPresent, testCase.wantBytes)
+			}
+		})
+	}
+
+	frame, err := parseFrame(map[string][]string{
+		headerFrame:                {"msg"},
+		headerResponsePrefix + "X": {"v"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("parseFrame: %v", err)
+	}
+	if !frame.responseMetaPresent || frame.responseMetaBytes != len(headerResponsePrefix)+len("X")+len("v") {
+		t.Fatalf("frame metadata = (%v, %d)", frame.responseMetaPresent, frame.responseMetaBytes)
+	}
+}
+
 // TestCanonicalizeHeadersAliasesCanonicalInput pins the zero-copy fast path:
 // when every key is already canonical the input map is returned unchanged, so
 // a received message is not copied. Callers must treat the result as read-only.

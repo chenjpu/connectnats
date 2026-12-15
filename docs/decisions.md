@@ -2744,3 +2744,30 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **后果与复查条件**：`tools/v1.0.0` 保持不动；`example/` 与 `tools/` 随各自 tag 线发布时继承 1.27.5 下限。若未来 Go 标准库再出现影响传入依赖的 CVE，按同一方式提升 `go` 指令并重新冻结。热路径新增任何校验都必须在 linux/amd64 上通过 `TestBenchmarkBudgets`；若确实无法避免新增分配，应另立 ADR 说明并重新测量，而不是静默放宽。
 
 **证据**：新冻结提交上的 `go test -run '^TestBenchmarkBudgets$' -count=1 -v .`（linux/amd64：`BenchmarkParseFrame` 1 alloc / 48 B；`BenchmarkUnary` 52 alloc / 不超过 5000 B；`BenchmarkBidiPingPong` 在 42 alloc / 2570 B 以内）与 `govulncheck ./...`（`No vulnerabilities found.`）；`trustlab` 与 `ci`/`nightly` 结果按 ADR-083 记录在 tag 后的锚点提交。
+
+---
+
+## ADR-085 1.0.3 后四项低危修正：无回复请求静默丢弃、一元提前返回释放请求体、暴露 `StreamMetrics.PublishFailures`、响应元数据预算并入规范化遍历
+
+**背景**：1.0.3 发布后复核发现四处低危问题。①（N12）`Service.rejectClosed` 在关停窗口内对没有 `Reply` inbox 的请求仍调用 `rejectUnary`/`reject`，因无法回复而写入 `msgDroppedStatus`/`msgDroppedEnd` WARN；正常路径的 `dispatchUnary` 对空 `Reply` 早已静默丢弃，两者不一致。②（N13）`serverUnaryCall.Receive` 在 `aborted || peerCanceled` 分支直接返回，没有清空 `request` 与内嵌的 `requestData.raw`，handler 从未读取请求时载荷会随调用保留到释放。③ 服务端 `publishFailures` 只写不读，调用方无法按调用聚合「终态没送达」，WARN 日志也无法接入告警；同时暴露出两处计数与 `StreamEnded` 的竞态：帧流的 `timeout`/`abortWith`/`keepaliveIdleExpired` 在解锁后才计数，一元 `abortWith` 在取消 handler 后才发布并计数状态，handler 可能先进入清理并上报 `StreamEnded`。④（N11 复开）客户端 `mergeResponseMetadataLocked` 对每条消息调用 `responseMetadataUsage` 扫描全部 header 计算响应元数据存在性与字节数；之前「不修」的理由是校验遍历同时完成拷贝与方向校验，但无响应元数据的普通数据消息上，这次扫描是独立于 `decodeMetadata` 的额外遍历。
+
+**决定**：
+
+1. **N12 关闭窗口的拒绝路径与正常路径对齐**：`rejectClosed` 在 `msg.Reply == ""` 时立即返回，既不发布也不写 `msgDroppedStatus`/`msgDroppedEnd` WARN。带 `Reply` 的帧式与单消息请求仍按原行为回复 `Unavailable`。只影响日志噪声，不改变对端可见结果。
+2. **N13 提前返回也释放请求体**：`serverUnaryCall.Receive` 的 `aborted || peerCanceled` 分支在解锁前清空 `c.request = nil` 与 `c.requestData = streamMessage{}`，与解码路径的 `defer` 一致。
+3. **暴露服务端每调用发布失败数**：`StreamMetrics` 新增兼容字段 `PublishFailures int`，只在服务端 `StreamEnded` 报告每个调用终态发布失败的次数：帧流统计 `headers` 与 `end` 控制帧（一次失败计 1，二者都失败可为 2；含单次 `ErrMaxPayload` 重试后的失败），单消息一元统计唯一的 `status` 响应（最多 1）。`StreamStarted` 与客户端回调恒为零，其余字段口径不变，计数经 `saturateInt` 饱和。不新增回调、不改 wire、不改选项默认值。此条只取代 ADR-038 决策 6、ADR-040 决策 4 中「`publishFailures` 计数不对外暴露」的边界，以及 ADR-047、ADR-053 边界说明中「只用 WARN 与内部计数观察」的对应表述；日志文案、计数对象与重试语义不变。`duplicateResponses` 与 `lateFrames` 仍不暴露：前者是防御性计数，后者属于池级、无法归属到单流。
+4. **消除计数与 `StreamEnded` 的竞态**：帧流把计数拆到 `countControlPublishFailure`，`timeout`/`abortWith`/`keepaliveIdleExpired` 在持有 `mu` 时、`cancel`/`Broadcast` 之前计数，`finalize` 在 `cleanup` 之前计数，因此 `service.finish` 读取 `publishFailures` 时不会漏掉本次终止的失败。一元 `abortWith` 在取消 handler 前设置 `statusPublishDone`，`publishStatus` 返回后关闭；`cleanup` 在注销与 `StreamEnded` 前等待该通道（`finish`/`finishSend` 与 handler 同 goroutine，发布先于 `cleanup`，无需等待）。`abortWith` 仍在锁外发布，不引入新的锁内网络 I/O，C6 的取舍不变；等待只发生在被中止调用的清理路径。
+5. **N11 将响应元数据预算并入既有规范化遍历**：新增 `canonicalizeHeadersWithResponseMetadata`，在 `parseFrame` 校验 header 名的同一次遍历中统计 `Connect-Res-*` 的存在性与 key+value 字节数（需要重新规范化的键按规范化后的名字计，名字不可解析但前缀匹配的键仍计入，保证垃圾键不能绕过预算），结果存入 `frame.responseMetaPresent`/`frame.responseMetaBytes`；`mergeResponseMetadataLocked` 改为接收 `*frame` 并直接使用缓存值，普通数据消息不再二次扫描全部 header。此条取代 ADR-046 决策 2 的 `responseMetadataUsage` 实现方式与 `code-review-tracker.md` §10/§11 中 N11 的「不修」裁决（历史文本保留）：首帧后封口、累计预算上限、元数据方向校验与晚到元数据拒绝的语义全部不变，`decodeMetadata` 仍只在确实存在元数据时运行并完成拷贝与方向检查。
+6. **版本与证据节奏**：以上改动在 `v1.0.3` 之后进入 `main`，不属于 1.0.3。由于新增公开字段 `StreamMetrics.PublishFailures`，按 SemVer 下一次发布应作为新的次版本（兼容新增）而不是补丁；在用户确认版本策略前不打 tag、不创建 Release，`CHANGELOG.md` 记在 `[Unreleased]` 下。版本冻结时按 ADR-048/ADR-049 在新的冻结提交上重跑默认与夜间 `trustlab` 证据及 `ci`/`nightly`，`tools/v1.0.0` 不动。
+
+**已否决**：
+
+- **删除只写不读的 `publishFailures` 而不暴露**：会丢掉按调用聚合「终态没送达」的唯一信号；既有日志与测试依赖该计数，暴露为可选字段的兼容成本更低。
+- **把 `lateFrames` 或 `duplicateResponses` 一并暴露**：二者「不暴露」的依据仍成立，不借本次扩展 API 面。
+- **新增 `Metrics.PublishFailure` 回调**：每调用字段已能在 `StreamEnded` 聚合与告警，新增回调只会增加调用路径与锁外回调面。
+- **去掉响应元数据的校验或推迟方向检查**：方向错误仍是协议错误，封口与预算也必须保持；可消除的只是无元数据消息上的第二次遍历。
+- **只暴露计数而不处理竞态**：`StreamEnded` 会偶发读到 0，公开字段的口径将不可测试也不可信；必须在同一批修掉计数顺序。
+
+**后果与复查条件**：Go API 兼容新增 `StreamMetrics.PublishFailures`，线协议、选项默认值与既有字段语义不变；1.0.x 可继续混用。新增回归见 `TestRejectClosedWithoutReplyIsSilent`、`TestUnaryReceiveEarlyReturnReleasesTheRequestPayload`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresUnaryCall`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestCanonicalizeHeadersWithResponseMetadata`，并复用既有响应元数据封口/预算/方向测试。热路径不得回归 `TestBenchmarkBudgets` 的 52 allocs/op、5000 B 上限（linux/amd64）；为把缓存字段留在既有 48 字节 `frame` 内，`frameKind` 收紧为 `uint8` 枚举并提供 `String()`（仅包内类型，测试中对应的 `string(frameX)` 同步为 `frameX.String()`），实测 `BenchmarkParseFrame` 48 B/op、`BenchmarkUnary` 52 allocs/op / 约 4.95 KB/op、`BenchmarkBidiPingPong` 42 allocs/op / 约 2.55 KB/op，预算断言未放宽。若未来需要暴露 `lateFrames` 或改变 `PublishFailures` 的计数口径，应另立 ADR 并同步 `protocol.md` 与 `design.md`。
+
+**证据**：上述测试与 `docs/protocol.md` §12.4、`docs/design.md` §11、`docs/optimization-plan.md` §3.3、`CHANGELOG.md` `[Unreleased]`；本地四道门禁与基准预算在提交前验证，默认/夜间 `trustlab` 证据与 `ci`/`nightly` 留到版本冻结提交生成。

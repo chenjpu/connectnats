@@ -77,7 +77,7 @@ func TestServerExitsBeforeReady(t *testing.T) {
 	if err != nil {
 		t.Fatalf("service never saw the open frame: %v", err)
 	}
-	if got := open.Header.Get(headerFrame); got != string(frameOpen) {
+	if got := open.Header.Get(headerFrame); got != frameOpen.String() {
 		t.Fatalf("first frame on %s = %q, want open", subject, got)
 	}
 	if err := opens.Unsubscribe(); err != nil {
@@ -241,14 +241,14 @@ func frameReadyAt(window int) scriptFrame {
 // frameMessage builds a msg frame carrying seq and payload.
 func frameMessage(seq int64, payload []byte) scriptFrame {
 	headers := map[string][]string{}
-	setHeader(headers, headerFrame, string(frameMsg))
+	setHeader(headers, headerFrame, frameMsg.String())
 	setHeaderInt(headers, headerSeq, seq)
 	return scriptFrame{kind: frameMsg, headers: headers, payload: payload}
 }
 
 // frameEndOfStream builds a successful end frame.
 func frameEndOfStream() scriptFrame {
-	return scriptFrame{kind: frameEnd, headers: map[string][]string{headerFrame: {string(frameEnd)}}}
+	return scriptFrame{kind: frameEnd, headers: map[string][]string{headerFrame: {frameEnd.String()}}}
 }
 
 // TestClientRejectsSequenceFaults pins protocol.md §8.1 on the client: a msg
@@ -355,7 +355,7 @@ func TestServerRejectsSequenceGap(t *testing.T) {
 	payload := marshalString(t, &wrapperspb.StringValue{Value: "x"})
 	publishSeq := func(seq int64) {
 		headers := map[string][]string{}
-		setHeader(headers, headerFrame, string(frameMsg))
+		setHeader(headers, headerFrame, frameMsg.String())
 		setHeaderInt(headers, headerSeq, seq)
 		call.publish(call.reqInbox, "", headers, payload)
 	}

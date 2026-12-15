@@ -143,6 +143,12 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 // the request: a frame-based open reads an end frame, a single-message call
 // reads a status.
 func (s *Service) rejectClosed(msg *nats.Msg) {
+	if msg.Reply == "" {
+		// No reply inbox means no peer is waiting for an answer. The live
+		// unary path drops such requests silently (dispatchUnary), and the
+		// shutdown window must not turn them into dropped-reply warnings.
+		return
+	}
 	unavailable := errorf(connect.CodeUnavailable, "server is shutting down")
 	if _, isFrame := msg.Header[headerFrame]; !isFrame {
 		s.rejectUnary(msg.Reply, "", "", unavailable)

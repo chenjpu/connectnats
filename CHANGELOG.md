@@ -2,6 +2,28 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+> **未发布（1.0.3 之后）**：以下改动尚未打 tag 或发布，不属于 1.0.3。含兼容新增公开字段 `StreamMetrics.PublishFailures`，按 SemVer 下一次发布应为新的次版本而不是补丁；具体版本号与发布日期待定。线协议、选项默认值与 `tools/v1.0.0` 不变。
+
+### 新增
+
+- `StreamMetrics.PublishFailures`：服务端调用结束时（仅 `StreamEnded`）报告终态发布失败次数：帧流统计 `headers`/`end` 控制帧失败（一次失败计 1，二者都失败可为 2），单消息一元统计唯一 `status` 响应失败（最多 1），均含单次 `ErrMaxPayload` 重试后仍失败的情况；`StreamStarted` 与客户端回调恒为 0，经 `saturateInt` 饱和。不新增回调，不改 wire 或选项默认值。`duplicateResponses` 与 `lateFrames` 仍不暴露。
+
+### 修复
+
+- **关停窗口无回复请求不再误报 WARN（N12）**：`Service.rejectClosed` 对 `msg.Reply == ""` 的请求直接静默丢弃，不再因无法回复而写 `msgDroppedStatus`/`msgDroppedEnd` WARN，与正常路径的 `dispatchUnary` 一致；带回复 inbox 的请求仍返回 `Unavailable`。
+- **一元 `Receive` 提前返回也释放请求体（N13）**：`serverUnaryCall.Receive` 在调用已被中止或对端已取消的提前返回分支清空 `request` 与内嵌 `requestData`，handler 未读取的请求载荷不再随调用保留。
+- **发布失败计数与 `StreamEnded` 对齐**：帧流的 `timeout`/`abortWith`/`keepaliveIdleExpired` 在持有流锁时、唤醒 handler 前计数，`finalize` 在清理前计数；一元 `abortWith` 在取消 handler 前设置完成信号，`cleanup` 上报 `StreamEnded` 前等待状态发布结束，避免新字段偶发为 0。`abortWith` 仍在锁外发布，未新增锁内网络 I/O。
+
+### 性能与内部
+
+- **响应元数据预算并入 `parseFrame` 规范化遍历（N11）**：`canonicalizeHeadersWithResponseMetadata` 在既有 header 规范化同一次遍历中统计 `Connect-Res-*` 的存在性与字节数并缓存到 `frame`，`mergeResponseMetadataLocked` 不再对每条数据消息二次扫描全部 header。首帧后封口、`WithHeaderMaxBytes` 累计预算（含无法解析但前缀匹配的键）、方向校验与晚到元数据拒绝语义不变；`responseMetadataUsage` 已删除。 包内 `frameKind` 同时收紧为 `uint8` 枚举（`String()` 返回线名），使 `frame` 保持 48 字节；linux/amd64 实测 `BenchmarkParseFrame` 48 B/op、`BenchmarkUnary` 52 allocs/op、`BenchmarkBidiPingPong` 42 allocs/op（字节数均低于原有预算），既有预算断言未放宽。
+
+### 证据
+
+- 新增回归：`TestRejectClosedWithoutReplyIsSilent`、`TestUnaryReceiveEarlyReturnReleasesTheRequestPayload`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresUnaryCall`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestCanonicalizeHeadersWithResponseMetadata`，并复用既有响应元数据用例。默认/夜间 `trustlab` 证据与 `ci`/`nightly` 将在版本冻结提交上重跑；ADR-085、tracker §18。
+
 ## [1.0.3] - 2026-12-15
 
 > **1.0.3（已发布）**：兼容补丁，不改线协议、Go API 或选项默认值。汇总 1.0.2 之后的一元/流式边界修复、构造期校验与可观测性修正；部分非法配置的失败点从首次调用提前到构造期，关停窗口内的请求改为返回 `Unavailable`。最低 Go 补丁版本由 1.27.4 提升到 1.27.5，以纳入标准库安全修复。证据由作者本地 `trustlab` 生成、可按需提供；route/leaf 跨主机、跨机器 WAN 与网络分区仍未验证。

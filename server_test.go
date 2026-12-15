@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -106,7 +107,7 @@ func newRawCall(t *testing.T, conn *nats.Conn, procedure, streamType string) *ra
 // openHeaders returns a canonical open header set.
 func (c *rawCall) openHeaders(hasMessage bool) map[string][]string {
 	headers := make(map[string][]string, 10)
-	setHeader(headers, headerFrame, string(frameOpen))
+	setHeader(headers, headerFrame, frameOpen.String())
 	setHeaderInt(headers, headerProtocolVersion, protocolVersion)
 	setHeader(headers, headerStream, "raw")
 	setHeader(headers, headerProcedure, c.procedure)
@@ -156,19 +157,19 @@ func (c *rawCall) send(req *wrapperspb.StringValue) {
 	c.t.Helper()
 	c.sentSeq++
 	headers := map[string][]string{}
-	setHeader(headers, headerFrame, string(frameMsg))
+	setHeader(headers, headerFrame, frameMsg.String())
 	setHeaderInt(headers, headerSeq, c.sentSeq)
 	c.publish(c.reqInbox, "", headers, marshalString(c.t, req))
 }
 
 // closeSend ends the request direction.
 func (c *rawCall) closeSend() {
-	c.publish(c.reqInbox, "", map[string][]string{headerFrame: {string(frameCloseSend)}}, nil)
+	c.publish(c.reqInbox, "", map[string][]string{headerFrame: {frameCloseSend.String()}}, nil)
 }
 
 // cancel abandons the call.
 func (c *rawCall) cancel() {
-	c.publish(c.reqInbox, "", map[string][]string{headerFrame: {string(frameCancel)}}, nil)
+	c.publish(c.reqInbox, "", map[string][]string{headerFrame: {frameCancel.String()}}, nil)
 }
 
 // next waits for the next frame on the response inbox.
@@ -1083,7 +1084,7 @@ func TestRejectClosedAnswersBothForms(t *testing.T) {
 	if err != nil {
 		t.Fatalf("frame rejection was not published: %v", err)
 	}
-	if got := msg.Header.Get(headerFrame); got != string(frameEnd) {
+	if got := msg.Header.Get(headerFrame); got != frameEnd.String() {
 		t.Fatalf("frame rejection header = %q, want %q", got, frameEnd)
 	}
 	endErr, _, decodeErr := decodeEndStream(msg.Data)
@@ -1106,6 +1107,27 @@ func TestRejectClosedAnswersBothForms(t *testing.T) {
 	}
 	if got := msg.Header.Get(headerErrorCode); got != connect.CodeUnavailable.String() {
 		t.Fatalf("status rejection code = %q, want %q", got, connect.CodeUnavailable.String())
+	}
+}
+
+// TestRejectClosedWithoutReplyIsSilent pins the no-reply half of the shutdown
+// window: a request with no inbox has no peer to answer, so it is dropped
+// silently instead of being reported as a failed rejection publish.
+func TestRejectClosedWithoutReplyIsSilent(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	service := mountEcho(t, conn)
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+	logs := &syncBuffer{}
+	service.opts.logger = slog.New(slog.NewTextHandler(logs, nil))
+
+	service.rejectClosed(&nats.Msg{
+		Subject: testPingProcedure,
+		Header:  nats.Header{headerFrame: {"open"}},
+	})
+	service.rejectClosed(&nats.Msg{Subject: testPingProcedure})
+	if got := logs.String(); got != "" {
+		t.Fatalf("rejectClosed without a reply logged:\n%s", got)
 	}
 }
 

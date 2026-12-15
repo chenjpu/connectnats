@@ -609,6 +609,8 @@ ADR-047 把 `C8` 中的终止入口收敛（#4）与信封校验单一实现（#
 
 本节只是台账：它落库时若只改文档，按 ADR-049 第 3 条无需重跑证据。§12 的修复改动了源码，因此重跑了默认与夜间两份证据。
 
+补记（2026-12-15，只追加，ADR-085）：N11 与计数器两行由 1.0.3 后修复更新。N11 不再「不修」——响应元数据存在性与字节数并入 parseFrame 的 header 规范化同一次遍历，mergeResponseMetadataLocked 不再对每条数据消息二次扫描，封口/预算/方向校验/晚到拒绝语义不变；计数器一行中的 publishFailures 现以 StreamMetrics.PublishFailures 仅在服务端 StreamEnded 暴露（客户端与 StreamStarted 为零），duplicateResponses 与 lateFrames 仍明确不暴露。原表与上述判断保留为当时裁决，不改写。
+
 ## 12. 1.0.2 补丁：被拒绝的一元请求降级重试（2026-12-10）
 
 1.0.1 的剩余盲区 `rejectUnary` 在 1.0.2 关闭（ADR-054）。线协议、Go API 与默认值都不变。
@@ -890,3 +892,18 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 文档 | `CHANGELOG.md` `[1.0.3]`、ADR-083、ADR-084、README、`docs/README.md`、发布清单 §9；签名 tag `v1.0.3` → `ecd3696` |
 | 验证 | 冻结提交 `ecd3696e44e14f091d8e002998ec3dfa109e6ec4`：本地四道门禁、子模块门禁；`trustlab` 默认证据 `20261215T013245Z-ecd3696e44e1`（35 gate 含 1 观测、49 变异全杀、33/33 claim）与夜间证据 `20261215T015850Z-ecd3696e44e1`（8/8/8），`verify` 与 `score -max-rate 0` 通过，源码锚点 `sha256:75cf755d1fd0ab3c2cacb5d5bf6625832b2045a478c3f87d9ab7e1fc48f2d20e`；`ci` run `49439157273` 与 `nightly` run `49439177116`（1h soak）success；Release `482589753`；干净 `GOMODCACHE` 拉取 `@v1.0.3` 并编译空程序通过 |
 | 剩余/未验证 | route/leaf 跨主机、route 切换、NATS 间分区、真实跨机器 WAN、24h soak 未验证；C6、P1-01、`Shutdown` 不排空、无调用方身份、`nats:2` 镜像浮动仍登记；nightly `#24` 未核对，本版 1h `soak` 由冻结提交上 run `49439177116` 覆盖 |
+
+## 18. 1.0.3 后低危修复：N12、N13、PublishFailures 暴露与 N11 二次遍历（2026-12-15）
+
+来源：1.0.3 发布后的低危复核（N12、N13、服务端 `publishFailures` 只写不读、N11 复开），以及暴露计数时发现的 `abortWith`/`cleanup` 竞态。裁决见 ADR-085；线协议、选项默认值不变，`StreamMetrics.PublishFailures` 是兼容新增 API 字段，因此下次发布按 SemVer 应为次版本，版本号与发布日期待用户确认，暂不打 tag。
+
+| 项 | 内容 |
+|---|---|
+| N12 无回复请求的关停告警（已修） | `Service.rejectClosed` 在 `msg.Reply == ""` 时直接返回，不再调用 `rejectUnary`/`reject` 写 `msgDroppedStatus`/`msgDroppedEnd` WARN；正常路径 `dispatchUnary` 本就静默丢弃。带 `Reply` 的请求仍回 `Unavailable`。用例 `TestRejectClosedWithoutReplyIsSilent` |
+| N13 一元提前返回保留请求体（已修） | `serverUnaryCall.Receive` 的 `aborted \|\| peerCanceled` 分支清空 `request` 与内嵌 `requestData`；用例 `TestUnaryReceiveEarlyReturnReleasesTheRequestPayload`（两种早退原因） |
+| 服务端 `publishFailures` 只写不读（已修） | 新增 `StreamMetrics.PublishFailures`，只在服务端 `StreamEnded` 报告：帧流统计 `headers`/`end` 控制帧失败（一次失败计 1，二者都失败可到 2，含单次 `ErrMaxPayload` 重试后仍失败），一元统计唯一 `status` 失败（最多 1）；`StreamStarted`、客户端回调恒为零；经 `saturateInt` 饱和。不新增回调、不改 wire/默认值；`duplicateResponses`、`lateFrames` 继续不暴露。用例 `TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresUnaryCall` |
+| 计数与 `StreamEnded` 的竞态（已修） | 帧流 `countControlPublishFailure` 在 `timeout`/`abortWith`/`keepaliveIdleExpired` 持有 `mu` 时、`cancel`/`Broadcast` 之前计数，`finalize` 在 `cleanup` 前计数；一元 `abortWith` 设置 `statusPublishDone` 并在 `publishStatus` 后关闭，`cleanup` 在 `StreamEnded` 前等待它。`abortWith` 仍在锁外发布，不新增锁内网络 I/O。用例 `TestUnaryCleanupWaitsForAbortStatusPublish` |
+| N11 响应元数据每条消息二次遍历（已修，更新 §10/§11 裁决） | `canonicalizeHeadersWithResponseMetadata` 在 `parseFrame` 既有规范化遍历中统计 `Connect-Res-*` 存在性与 key+value 字节数（规范化后的键、不可解析但前缀匹配的键均计入），缓存到 `frame.responseMetaPresent`/`responseMetaBytes`；`mergeResponseMetadataLocked(*frame)` 不再调用 `responseMetadataUsage`。保留首帧后封口、`WithHeaderMaxBytes` 累计预算、方向校验与晚到拒绝。用例 `TestCanonicalizeHeadersWithResponseMetadata` 与既有响应元数据用例；`responseMetadataUsage` 已删除 |
+| 文档 | `docs/protocol.md` §12.4、`docs/design.md` §11、`docs/optimization-plan.md` §3.3、`CHANGELOG.md` `[Unreleased]`、ADR-085；`v1.0.3` 的 `CHANGELOG.md`、README 发布声明与已有证据不改 |
+| 验证 | 提交前四道本地门禁（`gofmt`、`go vet`、`golangci-lint`、`go test -race`）、`TestBenchmarkBudgets`（linux/amd64 上限不变：52 allocs/op、5000 B）、`TestDocumentationConsistency`；默认/夜间 `trustlab` 证据与 `ci`/`nightly` 待版本冻结提交生成 |
+| 剩余/未验证 | 本次不改变已知限制：C6（无锁外发布）、P1-01、`Shutdown` 不排空、无调用方身份、资源上界默认关闭；route/leaf 跨主机、WAN 与网络分区仍未验证；新版本 tag/Release 待确认 |

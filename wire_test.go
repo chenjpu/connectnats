@@ -47,7 +47,7 @@ func testOpenPolicy() openPolicy {
 // canonicalization itself.
 func testOpenHeaders() map[string][]string {
 	return map[string][]string{
-		headerFrame:           {string(frameOpen)},
+		headerFrame:           {frameOpen.String()},
 		headerProtocolVersion: {strconv.Itoa(protocolVersion)},
 		headerStream:          {"token"},
 		headerProcedure:       {testProcedure},
@@ -89,7 +89,7 @@ func TestParseFrame(t *testing.T) {
 func TestNewFrame(t *testing.T) {
 	t.Parallel()
 	f := newFrame(framePing)
-	if got := f.header[headerFrame]; len(got) != 1 || got[0] != string(framePing) {
+	if got := f.header[headerFrame]; len(got) != 1 || got[0] != framePing.String() {
 		t.Fatalf("newFrame header = %v, want [ping]", got)
 	}
 	if f.kind != framePing {
@@ -411,7 +411,7 @@ func TestValidateOpenEmptyMessage(t *testing.T) {
 func TestValidateReady(t *testing.T) {
 	t.Parallel()
 	headers := map[string][]string{
-		headerFrame:                         {string(frameReady)},
+		headerFrame:                         {frameReady.String()},
 		headerProtocolVersion:               {strconv.Itoa(protocolVersion)},
 		headerCodec:                         {"proto"},
 		headerContentEncoding:               {"gzip"},
@@ -462,7 +462,7 @@ func TestValidateReadyProtocolVersion(t *testing.T) {
 	t.Parallel()
 	headers := func(version string) map[string][]string {
 		out := map[string][]string{
-			headerFrame:           {string(frameReady)},
+			headerFrame:           {frameReady.String()},
 			headerCodec:           {"proto"},
 			headerContentEncoding: {"identity"},
 			headerWindow:          {"8"},
@@ -515,7 +515,7 @@ func TestValidateReadyRejectsBadRequestSubject(t *testing.T) {
 		"_INBOX/a.b.req",       // slash
 	} {
 		f, err := parseFrame(map[string][]string{
-			headerFrame:           {string(frameReady)},
+			headerFrame:           {frameReady.String()},
 			headerCodec:           {"proto"},
 			headerContentEncoding: {encodingIdentity},
 			headerWindow:          {"1"},
@@ -536,7 +536,7 @@ func TestValidateReadyRejectsBadRequestSubject(t *testing.T) {
 func TestValidateReadyRejectsWindowAboveLimit(t *testing.T) {
 	t.Parallel()
 	f, err := parseFrame(map[string][]string{
-		headerFrame:           {string(frameReady)},
+		headerFrame:           {frameReady.String()},
 		headerCodec:           {"proto"},
 		headerContentEncoding: {encodingIdentity},
 		headerWindow:          {"2147483648"},
@@ -552,7 +552,7 @@ func TestValidateReadyRejectsWindowAboveLimit(t *testing.T) {
 func TestValidateReadyRejectsRequestMetadata(t *testing.T) {
 	t.Parallel()
 	f, err := parseFrame(map[string][]string{
-		headerFrame:                        {string(frameReady)},
+		headerFrame:                        {frameReady.String()},
 		headerCodec:                        {"proto"},
 		headerContentEncoding:              {encodingIdentity},
 		headerWindow:                       {"1"},
@@ -569,7 +569,7 @@ func TestValidateReadyRejectsRequestMetadata(t *testing.T) {
 func TestValidateMsg(t *testing.T) {
 	t.Parallel()
 	f, err := parseFrame(map[string][]string{
-		headerFrame: {string(frameMsg)},
+		headerFrame: {frameMsg.String()},
 		headerSeq:   {"3"},
 	}, []byte("x"))
 	if err != nil {
@@ -581,9 +581,9 @@ func TestValidateMsg(t *testing.T) {
 	}
 
 	for _, headers := range []map[string][]string{
-		{headerFrame: {string(frameMsg)}},
-		{headerFrame: {string(frameMsg)}, headerSeq: {"0"}},
-		{headerFrame: {string(frameMsg)}, headerSeq: {"x"}},
+		{headerFrame: {frameMsg.String()}},
+		{headerFrame: {frameMsg.String()}, headerSeq: {"0"}},
+		{headerFrame: {frameMsg.String()}, headerSeq: {"x"}},
 	} {
 		brokenFrame, err := parseFrame(headers, nil)
 		if err != nil {
@@ -598,7 +598,7 @@ func TestValidateMsg(t *testing.T) {
 func TestFrameIsCompressed(t *testing.T) {
 	t.Parallel()
 	f, err := parseFrame(map[string][]string{
-		headerFrame:      {string(frameMsg)},
+		headerFrame:      {frameMsg.String()},
 		headerCompressed: {"1"},
 	}, nil)
 	if err != nil {

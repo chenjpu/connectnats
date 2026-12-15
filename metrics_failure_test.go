@@ -219,7 +219,7 @@ func TestMetricsServerProtocolError(t *testing.T) {
 	call.open(nil, nil)
 	call.expect(frameReady)
 	headers := map[string][]string{}
-	setHeader(headers, headerFrame, string(frameCredit))
+	setHeader(headers, headerFrame, frameCredit.String())
 	call.publish(call.reqInbox, "", headers, nil)
 
 	endErr, _ := call.expectEnd()

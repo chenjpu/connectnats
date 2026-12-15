@@ -963,7 +963,7 @@ func eventually(t *testing.T, timeout time.Duration, what string, condition func
 // servers.
 func readyFrameHeaders(window int) map[string][]string {
 	headers := map[string][]string{}
-	setHeader(headers, headerFrame, string(frameReady))
+	setHeader(headers, headerFrame, frameReady.String())
 	setHeaderInt(headers, headerProtocolVersion, protocolVersion)
 	setHeader(headers, headerCodec, "proto")
 	setHeader(headers, headerContentEncoding, encodingIdentity)

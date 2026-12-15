@@ -190,7 +190,7 @@ func TestStreamIdleTimeoutReapsPingOnlyStream(t *testing.T) {
 			case <-ticker.C:
 				_ = call.conn.PublishMsg(&nats.Msg{
 					Subject: call.reqInbox,
-					Header:  nats.Header{headerFrame: {string(framePing)}},
+					Header:  nats.Header{headerFrame: {framePing.String()}},
 				})
 			}
 		}
@@ -355,7 +355,7 @@ func TestStreamIdleTimeoutIgnoresRepeatedCredit(t *testing.T) {
 				return
 			case <-ticker.C:
 				headers := map[string][]string{}
-				setHeader(headers, headerFrame, string(frameCredit))
+				setHeader(headers, headerFrame, frameCredit.String())
 				setHeaderInt(headers, headerConsumed, 1)
 				_ = call.conn.PublishMsg(&nats.Msg{
 					Subject: call.reqInbox,

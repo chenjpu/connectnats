@@ -475,7 +475,7 @@ func TestServerStreamHeaderLimit(t *testing.T) {
 	call.expect(frameReady)
 
 	headers := map[string][]string{}
-	setHeader(headers, headerFrame, string(frameMsg))
+	setHeader(headers, headerFrame, frameMsg.String())
 	setHeaderInt(headers, headerSeq, 1)
 	setHeader(headers, headerRequestPrefix+"X-Big", strings.Repeat("x", 2048))
 	call.publish(call.reqInbox, "", headers, marshalString(t, &wrapperspb.StringValue{Value: "hi"}))

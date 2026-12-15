@@ -126,6 +126,11 @@ type serverUnaryCall struct {
 	finishing    bool
 	err          error
 	publishedErr *connect.Error
+	// statusPublishDone is set by abortWith before it cancels the handler. The
+	// handler goroutine can return and enter cleanup while abortWith is still
+	// publishing the status, so cleanup waits on this channel before reporting
+	// StreamEnded; otherwise the callback could read a stale publishFailures.
+	statusPublishDone chan struct{}
 	// publishFailures counts terminal statuses that never reached the peer,
 	// including a status that still failed after the single ErrMaxPayload retry.
 	// The single-message form has no end-frame channel left at that point, so
@@ -262,6 +267,7 @@ func (c *serverUnaryCall) metricsInfo() StreamMetrics {
 func (c *serverUnaryCall) metricsEndInfo() StreamMetrics {
 	info := c.metricsInfo()
 	info.Duration = time.Since(c.startedAt)
+	info.PublishFailures = saturateInt(c.publishFailures.Load())
 	return info
 }
 
@@ -390,6 +396,11 @@ func (c *serverUnaryCall) Receive(msg any) error {
 	}
 	if c.aborted || c.peerCanceled {
 		err := c.err
+		// The call can end before the handler ever calls Receive. Release the
+		// buffered request on this early-return path too, exactly as the decode
+		// defer does after a taken request.
+		c.request = nil
+		c.requestData = streamMessage{}
 		c.mu.Unlock()
 		return err
 	}
@@ -600,9 +611,12 @@ func (c *serverUnaryCall) abortWith(err *connect.Error) {
 	c.aborted = true
 	c.err = err
 	c.publishedErr = err
+	done := make(chan struct{})
+	c.statusPublishDone = done
 	c.cancel()
 	c.mu.Unlock()
 
+	defer close(done)
 	c.publishStatus(err)
 }
 
@@ -610,6 +624,14 @@ func (c *serverUnaryCall) abortWith(err *connect.Error) {
 // concurrency slot exactly once.
 func (c *serverUnaryCall) cleanup() {
 	c.cleanupOnce.Do(func() {
+		// abortWith may still be publishing the status it chose before canceling
+		// the handler. Wait for it so StreamEnded observes the final count.
+		c.mu.Lock()
+		statusDone := c.statusPublishDone
+		c.mu.Unlock()
+		if statusDone != nil {
+			<-statusDone
+		}
 		c.service.unregisterUnary(c.streamID)
 		c.cancel()
 		c.service.release()

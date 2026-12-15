@@ -78,35 +78,64 @@ func errorf(code connect.Code, format string, args ...any) *connect.Error {
 // copy would be pure garbage. Treat the result as read-only; it may alias the
 // caller's map.
 func canonicalizeHeaders(headers map[string][]string) (map[string][]string, error) {
+	canonical, _, _, err := canonicalizeHeadersWithResponseMetadata(headers)
+	return canonical, err
+}
+
+// canonicalizeHeadersWithResponseMetadata is canonicalizeHeaders plus the
+// presence and byte size of response metadata (Connect-Res-*) in the canonical
+// result. Counting the entries in the same traversal that validates the keys
+// keeps parseFrame from walking every message header a second time on the
+// client reader path. Keys count even when the metadata name is unparsable, so
+// junk keys cannot dodge the header budget.
+func canonicalizeHeadersWithResponseMetadata(headers map[string][]string) (map[string][]string, bool, int, error) {
 	alreadyCanonical := true
-	for key := range headers {
+	present := false
+	size := 0
+	for key, values := range headers {
 		if !validHeaderName(key) {
-			return nil, errorf(connect.CodeInternal, "invalid header name %q", key)
+			return nil, false, 0, errorf(connect.CodeInternal, "invalid header name %q", key)
 		}
 		if textproto.CanonicalMIMEHeaderKey(key) != key {
 			alreadyCanonical = false
 			break
 		}
+		if strings.HasPrefix(key, headerResponsePrefix) {
+			present = true
+			size += len(key)
+			for _, value := range values {
+				size += len(value)
+			}
+		}
 	}
 	if alreadyCanonical {
-		return headers, nil
+		return headers, present, size, nil
 	}
 	out := make(map[string][]string, len(headers))
+	present = false
+	size = 0
 	for key, values := range headers {
 		if !validHeaderName(key) {
-			return nil, errorf(connect.CodeInternal, "invalid header name %q", key)
+			return nil, false, 0, errorf(connect.CodeInternal, "invalid header name %q", key)
 		}
 		canonical := textproto.CanonicalMIMEHeaderKey(key)
 		if _, duplicate := out[canonical]; duplicate {
-			return nil, errorf(
+			return nil, false, 0, errorf(
 				connect.CodeInternal,
 				"duplicate header %q after canonicalization",
 				canonical,
 			)
 		}
 		out[canonical] = values
+		if strings.HasPrefix(canonical, headerResponsePrefix) {
+			present = true
+			size += len(canonical)
+			for _, value := range values {
+				size += len(value)
+			}
+		}
 	}
-	return out, nil
+	return out, present, size, nil
 }
 
 // canonicalHeaderName validates key and returns its canonical form. It reports

@@ -586,7 +586,7 @@ func TestServerInvariantsAcrossTerminationPaths(t *testing.T) {
 				call.open(nil, nil)
 				call.expect(frameReady)
 				call.publish(call.reqInbox, "", map[string][]string{
-					headerFrame: {string(frameReady)},
+					headerFrame: {frameReady.String()},
 				}, nil)
 				endErr, _ := call.expectEnd()
 				natstest.RequireCode(t, endErr, connect.CodeInternal)

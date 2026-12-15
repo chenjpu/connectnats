@@ -281,6 +281,7 @@ func (s *serverStream) timeout() {
 	}
 	s.terminating = context.DeadlineExceeded
 	publishErr := s.publishEndLocked(errorf(connect.CodeDeadlineExceeded, "call deadline expired"), nil)
+	s.countControlPublishFailure(publishErr)
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	s.logControlPublishFailure("end", publishErr)
@@ -798,6 +799,7 @@ func (s *serverStream) abortWith(err *connect.Error) {
 	}
 	s.terminating = err
 	publishErr := s.publishEndLocked(err, nil)
+	s.countControlPublishFailure(publishErr)
 	s.cancel()
 	s.cond.Broadcast()
 	s.mu.Unlock()
@@ -838,21 +840,32 @@ func (s *serverStream) finalize(handlerErr error) {
 				s.opts.logDroppedMetadata(s.streamID, s.spec.Procedure, "trailer", entry.name, entry.reason)
 			}
 		}
+		s.countControlPublishFailure(headerErr)
+		s.countControlPublishFailure(endErr)
 		s.logControlPublishFailure("headers", headerErr)
 		s.logControlPublishFailure("end", endErr)
 		s.cleanup()
 	})
 }
 
-// logControlPublishFailure records a headers or end frame that never reached
+// countControlPublishFailure records a headers or end frame that never reached
 // the peer, including an end frame that still failed after the single
-// ErrMaxPayload retry in publishEndLocked. The call is over either way, so the
-// failure is logged and counted rather than returned.
+// ErrMaxPayload retry in publishEndLocked. Callers whose termination can race
+// with the handler's cleanup call it while holding mu, so StreamEnded cannot
+// snapshot publishFailures before the failure is counted. The call is over
+// either way, so the failure is counted rather than returned.
+func (s *serverStream) countControlPublishFailure(err error) {
+	if err != nil {
+		s.publishFailures.Add(1)
+	}
+}
+
+// logControlPublishFailure writes the warning for a control frame that never
+// reached the peer. It runs outside mu, like the rest of the logging path.
 func (s *serverStream) logControlPublishFailure(kind string, err error) {
 	if err == nil {
 		return
 	}
-	s.publishFailures.Add(1)
 	s.opts.logControlPublishFailure(s.streamID, s.spec.Procedure, kind, err)
 }
 
@@ -940,7 +953,9 @@ func (s *serverStream) metricsEndInfo() StreamMetrics {
 	}
 	snapshot.pendingMessages, snapshot.pendingBytes = s.recv.countLocked()
 	s.mu.Unlock()
-	return snapshot.apply(s.metricsInfo())
+	info := snapshot.apply(s.metricsInfo())
+	info.PublishFailures = saturateInt(s.publishFailures.Load())
+	return info
 }
 
 // outcome is the terminal error reported to Metrics: nil for a clean end, the
@@ -1009,6 +1024,7 @@ func (s *serverStream) keepaliveIdleExpired() {
 			"stream made no progress for %v",
 			s.opts.streamIdleTimeout,
 		), nil)
+		s.countControlPublishFailure(publishErr)
 		s.cancel()
 		s.cond.Broadcast()
 	}

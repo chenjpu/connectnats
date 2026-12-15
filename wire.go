@@ -35,41 +35,76 @@ const (
 	maxTimeoutMillis int64 = math.MaxInt64 / int64(time.Millisecond)
 )
 
-// frameKind is the value of Connect-Frame.
-type frameKind string
+// frameKind identifies a Connect-Frame value. It is a compact enum so frame
+// stays in the same allocation size class as before the cached response
+// metadata fields were added; String returns the wire name.
+type frameKind uint8
 
 const (
-	frameOpen      frameKind = "open"
-	frameReady     frameKind = "ready"
-	frameHeaders   frameKind = "headers"
-	frameMsg       frameKind = "msg"
-	frameCloseSend frameKind = "close-send"
-	frameEnd       frameKind = "end"
-	frameCancel    frameKind = "cancel"
-	frameCredit    frameKind = "credit"
-	framePing      frameKind = "ping"
+	frameOpen frameKind = iota + 1
+	frameReady
+	frameHeaders
+	frameMsg
+	frameCloseSend
+	frameEnd
+	frameCancel
+	frameCredit
+	framePing
 )
+
+// String returns the wire name of k.
+func (k frameKind) String() string {
+	switch k {
+	case frameOpen:
+		return "open"
+	case frameReady:
+		return "ready"
+	case frameHeaders:
+		return "headers"
+	case frameMsg:
+		return "msg"
+	case frameCloseSend:
+		return "close-send"
+	case frameEnd:
+		return "end"
+	case frameCancel:
+		return "cancel"
+	case frameCredit:
+		return "credit"
+	case framePing:
+		return "ping"
+	default:
+		return "unknown"
+	}
+}
 
 // knownFrameKinds is the closed set of v1 frame names. Adding a name is a
 // breaking change: v1 receivers must treat unknown names as internal errors
 // (protocol.md §13).
-var knownFrameKinds = map[frameKind]struct{}{
-	frameOpen:      {},
-	frameReady:     {},
-	frameHeaders:   {},
-	frameMsg:       {},
-	frameCloseSend: {},
-	frameEnd:       {},
-	frameCancel:    {},
-	frameCredit:    {},
-	framePing:      {},
+var knownFrameKinds = map[string]frameKind{
+	"open":       frameOpen,
+	"ready":      frameReady,
+	"headers":    frameHeaders,
+	"msg":        frameMsg,
+	"close-send": frameCloseSend,
+	"end":        frameEnd,
+	"cancel":     frameCancel,
+	"credit":     frameCredit,
+	"ping":       framePing,
 }
 
 // frame is one NATS message understood as a protocol frame.
 type frame struct {
-	kind    frameKind
-	header  map[string][]string
-	payload []byte
+	kind frameKind
+	// responseMetaPresent and responseMetaBytes are filled by parseFrame's
+	// canonicalization pass, so the client reader can apply the response
+	// metadata budget and the "only before the first message" rule without a
+	// second traversal of every message header. The field order keeps the
+	// struct at 48 bytes, the BenchmarkParseFrame allocation budget.
+	responseMetaPresent bool
+	header              map[string][]string
+	payload             []byte
+	responseMetaBytes   int
 }
 
 // parseFrame validates the framing of a received message: the headers must be
@@ -77,22 +112,28 @@ type frame struct {
 // must be a known frame name. Frame-specific headers are validated by the
 // caller so that each failure can carry the code the protocol prescribes.
 func parseFrame(raw map[string][]string, payload []byte) (*frame, error) {
-	header, err := canonicalizeHeaders(raw)
+	header, responseMetaPresent, responseMetaBytes, err := canonicalizeHeadersWithResponseMetadata(raw)
 	if err != nil {
 		return nil, err
 	}
-	name, ok, err := headerSingle(header, headerFrame)
+	kindName, ok, err := headerSingle(header, headerFrame)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, errorf(connect.CodeInternal, "missing %s header", headerFrame)
 	}
-	kind := frameKind(name)
-	if _, known := knownFrameKinds[kind]; !known {
-		return nil, errorf(connect.CodeInternal, "unknown frame %q", name)
+	kind, known := knownFrameKinds[kindName]
+	if !known {
+		return nil, errorf(connect.CodeInternal, "unknown frame %q", kindName)
 	}
-	return &frame{kind: kind, header: header, payload: payload}, nil
+	return &frame{
+		kind:                kind,
+		header:              header,
+		payload:             payload,
+		responseMetaPresent: responseMetaPresent,
+		responseMetaBytes:   responseMetaBytes,
+	}, nil
 }
 
 // string reads a single-valued string header.
@@ -127,15 +168,15 @@ func (f *frame) boolean(key string) (bool, bool, error) {
 // map is read-only until the frame is published, so one slice per kind removes
 // an allocation from every outbound frame.
 var frameKindValues = map[frameKind][]string{
-	frameOpen:      {string(frameOpen)},
-	frameReady:     {string(frameReady)},
-	frameHeaders:   {string(frameHeaders)},
-	frameMsg:       {string(frameMsg)},
-	frameCloseSend: {string(frameCloseSend)},
-	frameEnd:       {string(frameEnd)},
-	frameCancel:    {string(frameCancel)},
-	frameCredit:    {string(frameCredit)},
-	framePing:      {string(framePing)},
+	frameOpen:      {frameOpen.String()},
+	frameReady:     {frameReady.String()},
+	frameHeaders:   {frameHeaders.String()},
+	frameMsg:       {frameMsg.String()},
+	frameCloseSend: {frameCloseSend.String()},
+	frameEnd:       {frameEnd.String()},
+	frameCancel:    {frameCancel.String()},
+	frameCredit:    {frameCredit.String()},
+	framePing:      {framePing.String()},
 }
 
 // newFrame starts an outbound frame with Connect-Frame already set.
@@ -144,7 +185,7 @@ func newFrame(kind frameKind) *frame {
 	if !ok {
 		// Not reachable from this package's call sites; keep the previous
 		// behaviour for a caller that passes an unrecognised kind.
-		values = []string{string(kind)}
+		values = []string{kind.String()}
 	}
 	return &frame{
 		kind:   kind,

@@ -36,7 +36,7 @@ func TestLateFrameAfterEndIsDropped(t *testing.T) {
 	stream := &serverStream{opts: &options{}, endSent: true}
 	before := stream.recv.dequeued
 	header := map[string][]string{
-		headerFrame: {string(frameMsg)},
+		headerFrame: {frameMsg.String()},
 		headerSeq:   {"1"},
 	}
 	msg := &nats.Msg{Header: nats.Header(header), Data: []byte("late")}

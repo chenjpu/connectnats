@@ -19,7 +19,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"strings"
 	"sync"
 	"time"
 
@@ -920,37 +919,20 @@ func (s *clientStream) flushOutboxLocked() error {
 	return nil
 }
 
-// responseMetadataUsage reports whether header carries any response metadata
-// and how many bytes those entries occupy. Keys count even when
-// canonicalHeaderName would drop them, so junk keys cannot dodge the budget.
-func responseMetadataUsage(header map[string][]string) (bool, int) {
-	present := false
-	size := 0
-	for key, values := range header {
-		if !strings.HasPrefix(key, headerResponsePrefix) {
-			continue
-		}
-		present = true
-		size += len(key)
-		for _, value := range values {
-			size += len(value)
-		}
-	}
-	return present, size
-}
-
 // mergeResponseMetadataLocked hands response metadata to CallInfo. connect's
 // contract lets the caller read ResponseHeader once the response arrives, so
 // the map is filled before the first message and never touched again: metadata
 // that shows up later is a protocol error, not a merge. The running total is
 // capped by WithHeaderMaxBytes because a headers frame costs no credit and
 // carries no stream bytes, which would otherwise make the map unbounded. The
-// caller must hold mu.
-func (s *clientStream) mergeResponseMetadataLocked(header map[string][]string) error {
-	present, size := responseMetadataUsage(header)
-	if !present {
+// presence and size were computed while parseFrame canonicalized the headers,
+// so a data message without response metadata costs no extra header traversal.
+// The caller must hold mu.
+func (s *clientStream) mergeResponseMetadataLocked(frame *frame) error {
+	if !frame.responseMetaPresent {
 		return nil
 	}
+	size := frame.responseMetaBytes
 	if s.responseMetaSealed {
 		return errorf(connect.CodeInternal, "response metadata after the first message")
 	}
@@ -962,7 +944,7 @@ func (s *clientStream) mergeResponseMetadataLocked(header map[string][]string) e
 		)
 	}
 	if s.info != nil {
-		if err := decodeMetadata(header, headerResponsePrefix, headerRequestPrefix, s.info.ResponseHeader()); err != nil {
+		if err := decodeMetadata(frame.header, headerResponsePrefix, headerRequestPrefix, s.info.ResponseHeader()); err != nil {
 			return err
 		}
 	}
@@ -985,7 +967,7 @@ func (s *clientStream) handleHeaders(frame *frame) bool {
 		s.abort(errorf(connect.CodeInternal, "headers frame after the first message"))
 		return false
 	}
-	err := s.mergeResponseMetadataLocked(frame.header)
+	err := s.mergeResponseMetadataLocked(frame)
 	s.mu.Unlock()
 	if err != nil {
 		s.abort(err)
@@ -1021,7 +1003,7 @@ func (s *clientStream) handleMsg(frame *frame) bool {
 	// Response metadata may ride on the first msg when the server never sent a
 	// separate headers frame. Sealing it here is what makes the caller's later
 	// reads of CallInfo.ResponseHeader race-free.
-	if err := s.mergeResponseMetadataLocked(frame.header); err != nil {
+	if err := s.mergeResponseMetadataLocked(frame); err != nil {
 		s.mu.Unlock()
 		s.abort(err)
 		return false
