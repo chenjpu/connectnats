@@ -66,12 +66,11 @@ func splitProcedure(procedure string) (service, method string, err error) {
 		// "a..b" or ".a" would produce a subject with an empty token.
 		return "", "", errorf(connect.CodeInvalidArgument, "procedure %q has an empty service token", procedure)
 	}
-	for _, segment := range strings.Split(method, "/") {
-		if segment == "" {
-			// Each slash becomes a dot in the subject, so "a//b" or a trailing
-			// slash would publish to a subject with an empty token.
-			return "", "", errorf(connect.CodeInvalidArgument, "procedure %q has an empty method segment", procedure)
-		}
+	// Each slash becomes a dot in the subject, so "a//b" or a trailing slash
+	// would publish to a subject with an empty token. Check without splitting:
+	// this runs on the per-request dispatch path.
+	if method[0] == '/' || method[len(method)-1] == '/' || strings.Contains(method, "//") {
+		return "", "", errorf(connect.CodeInvalidArgument, "procedure %q has an empty method segment", procedure)
 	}
 	if strings.ContainsAny(service, " \t\r\n*>") {
 		return "", "", errorf(connect.CodeInvalidArgument, "procedure %q has an invalid service", procedure)
@@ -90,10 +89,16 @@ func splitProcedure(procedure string) (service, method string, err error) {
 }
 
 // hasEmptyToken reports whether dotted contains an empty dot-separated token.
+// It scans in place because splitProcedure runs on the per-request path;
+// strings.Split would allocate a slice for every call.
 func hasEmptyToken(dotted string) bool {
-	for _, token := range strings.Split(dotted, ".") {
-		if token == "" {
-			return true
+	start := 0
+	for i := 0; i <= len(dotted); i++ {
+		if i == len(dotted) || dotted[i] == '.' {
+			if i == start {
+				return true
+			}
+			start = i + 1
 		}
 	}
 	return false

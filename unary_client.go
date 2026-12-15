@@ -348,8 +348,8 @@ func (c *unaryCall) Send(msg any) error {
 	if err != nil {
 		return err
 	}
-	header, err := c.requestHeader(stats)
-	if err != nil {
+	header := make(map[string][]string, 8)
+	if err := c.fillRequestHeader(header, stats); err != nil {
 		return err
 	}
 	if err := c.conn.PublishMsg(&nats.Msg{
@@ -378,11 +378,11 @@ func (c *unaryCall) Send(msg any) error {
 	return nil
 }
 
-// requestHeader builds the headers of the single request message. Eight slots
-// cover the protocol headers plus the usual timeout, accept-encoding, and one or
-// two metadata entries without a grow.
-func (c *unaryCall) requestHeader(stats connect.MessageStats) (map[string][]string, error) {
-	header := make(map[string][]string, 8)
+// fillRequestHeader builds the headers of the single request message into
+// header, which the caller owns so the map can stay on the stack. Eight slots
+// cover the protocol headers plus the usual timeout, accept-encoding, and one
+// or two metadata entries without a grow.
+func (c *unaryCall) fillRequestHeader(header map[string][]string, stats connect.MessageStats) error {
 	setHeaderValue(header, headerProtocolVersion, protocolVersionValue)
 	setHeaderValue(header, headerProcedure, c.procedureHeader)
 	setHeaderValue(header, headerCodec, c.opts.sendCodecValue)
@@ -405,10 +405,10 @@ func (c *unaryCall) requestHeader(stats connect.MessageStats) (map[string][]stri
 	}
 	if c.info != nil {
 		if err := encodeMetadata(c.info.RequestHeader(), headerRequestPrefix, header); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return header, nil
+	return nil
 }
 
 // Receive reads the single response message. It blocks until the response

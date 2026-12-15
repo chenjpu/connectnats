@@ -4,7 +4,7 @@
 
 ## [1.0.3] - 2026-12-15
 
-> **1.0.3（已发布）**：兼容补丁，不改线协议、Go API 或选项默认值。汇总 1.0.2 之后的一元/流式边界修复、构造期校验与可观测性修正；部分非法配置的失败点从首次调用提前到构造期，关停窗口内的请求改为返回 `Unavailable`。证据由作者本地 `trustlab` 生成、可按需提供；route/leaf 跨主机、跨机器 WAN 与网络分区仍未验证。
+> **1.0.3（已发布）**：兼容补丁，不改线协议、Go API 或选项默认值。汇总 1.0.2 之后的一元/流式边界修复、构造期校验与可观测性修正；部分非法配置的失败点从首次调用提前到构造期，关停窗口内的请求改为返回 `Unavailable`。最低 Go 补丁版本由 1.27.4 提升到 1.27.5，以纳入标准库安全修复。证据由作者本地 `trustlab` 生成、可按需提供；route/leaf 跨主机、跨机器 WAN 与网络分区仍未验证。
 
 ### 修复
 
@@ -28,7 +28,8 @@
 
 - 可见行为大部分收紧：非法配置由「构造成功后运行期失败/panic」改为「构造期失败」；关停窗口内请求由静默丢弃改为 `Unavailable`；帧式 `open` 缺失或为空 `Connect-Stream` 由容忍改为 `InvalidArgument`。唯一放宽是 `WithCodecs` 未指定发送 codec 且列表不含 proto 时由构造失败改为使用首个 codec。
 - 一元调用不再派生 ctx、无常驻 watcher：ctx 结束且调用方既不 `Receive` 也不 `Close` 时，库不再自行释放资源；按 connect 契约在放弃时 `Close`（`CallUnary` 自带 `defer stream.Close()`）。`Send` 中阻塞的自定义 codec 也不再观察到本地取消（调用方 ctx 仍是上界；标准 codec 都在内存 buffer 上、不会阻塞）。
-- 已知限制不变：C6（背压时网络 I/O 在流状态锁内）、P1-01（`max_subscriptions` 苛刻条件下的静默放行）、`Shutdown` 不排空、`Connect-Req-*` 可伪造；route/leaf 跨主机、跨机器 WAN 与网络分区未验证。详见 `docs/code-review-tracker.md` §16 与 ADR-082。
+- **最低 Go 补丁版本 1.27.5**：`go.mod`（含 `example/`、`tools/`）的 `go` 指令由 `1.27.4` 提升到 `1.27.5`，纳入标准库 GO-2026-7037/7038/7039/7049/7051/7052 的修复。Go API、线协议与选项默认值不变；低于 1.27.5 的工具链会被 `govulncheck` 判失败。
+- 已知限制不变：C6（背压时网络 I/O 在流状态锁内）、P1-01（`max_subscriptions` 苛刻条件下的静默放行）、`Shutdown` 不排空、`Connect-Req-*` 可伪造；route/leaf 跨主机、跨机器 WAN 与网络分区未验证。详见 `docs/code-review-tracker.md` §16、ADR-082/ADR-083 与 ADR-084。
 
 ### 证据
 

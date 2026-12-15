@@ -2722,3 +2722,25 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **后果与复查条件**：1.0.3 是兼容补丁，1.0.0–1.0.3 可混用；Go API、线协议、选项默认值不变。`example/`/`tools/` 仍独立发布，工具使用者需等 tools 自己的 tag。若后续发布再次改变「按批不发版本」的节奏，应在新 ADR 中说明；C6 的第一条件（真实部署 pprof/trace 证明锁内 I/O 影响）满足前不重开。
 
 **证据**：`CHANGELOG.md` 的 `[1.0.3]` 条目；冻结提交上默认规格（当前为 35 gate / 49 mutation / 33 claim）与夜间规格（8/8/8）的 `trustlab run`、`verify`、`score -max-rate 0`；`ci` 与 `nightly` 在冻结提交上的 run id 与证据目录名在 tag 后的发布清单 §9 与 tracker §17 记录。
+
+---
+
+## ADR-084 1.0.3 发布前修复：最低 Go 补丁版本提升到 1.27.5，热路径分配回到预算
+
+**背景**：1.0.3 首个冻结提交（`b12194f`）的 `ci` 与本地 `trustlab` 默认规格在 `govulncheck` 上失败：按模块要求的 Go 1.27.4 扫描时，标准库 `net/http`、`encoding/json`、`mime/multipart` 带有 GO-2026-7037/7038/7039/7049/7051/7052，修复版本为 1.27.5；`go.mod`、`example/go.mod`、`tools/go.mod` 的 `go 1.27.4` 指令会让 CI 与 WSL 自动选用这个有漏洞的补丁版本。此外 `ci` 的 `TestBenchmarkBudgets` 在 linux/amd64 上测得 `BenchmarkUnary` 为 58 allocs/op、约 5.5 KiB/op，超过 ADR-069 记录的 52 / 5000 B：`splitProcedure` 的新校验在客户端构造与分发路径各调用一次 `strings.Split`（每次 2 次分配），`unaryCall.Send` 拆出的 `requestHeader` 又让 header map 逃逸到堆。
+
+**决定**：
+
+1. **提升最低 Go 补丁版本到 1.27.5**：三个 `go.mod` 的 `go` 指令由 `1.27.4` 改为 `1.27.5`；README、`docs/dev-environment.md`、`docs/development-plan.md` 与 `CHANGELOG.md` 的当前版本要求同步，历史 ADR 与记录中的 `1.27.4` 文本与数字不变（含 ADR-043）。此项只提升工具链下限，不改变 Go API、线协议或选项默认值，ADR-083 的兼容补丁定性继续有效。
+2. **消除新增热路径分配，不放宽预算**：`hasEmptyToken` 与方法段校验改为原地扫描；header 仍由 `Send` 在栈上分配一个 map，`fillRequestHeader` 只负责填充。`BenchmarkUnary` 回到 52 allocs/op / 5000 B 以内，`TestBenchmarkBudgets` 的既有上限不变。
+3. **重新冻结**：以上改动形成新的冻结提交，默认与夜间证据、`ci` 与 `nightly` 均在该提交上重跑；`b12194f` 上的失败运行与证据作废，不进入发布记录。
+
+**已否决**：
+
+- **放宽 `TestBenchmarkBudgets` 上限**：会撤销 ADR-069 的收窄并把回归固化进基线；分配回归来自新增校验与传参方式，属于可修的实现细节。
+- **只在 CI 中安装 1.27.5 而保留 `go 1.27.4`**：本地、下游与 WSL 仍会按模块指令选择有漏洞的标准库，冻结树上的 `govulncheck` 失败不能被 CI 特例掩盖。
+- **重写已推送的 `b12194f`**：`origin/main` 已指向该提交，重写历史不是修复；在其上追加修正并在新提交上重新验证。
+
+**后果与复查条件**：`tools/v1.0.0` 保持不动；`example/` 与 `tools/` 随各自 tag 线发布时继承 1.27.5 下限。若未来 Go 标准库再出现影响传入依赖的 CVE，按同一方式提升 `go` 指令并重新冻结。热路径新增任何校验都必须在 linux/amd64 上通过 `TestBenchmarkBudgets`；若确实无法避免新增分配，应另立 ADR 说明并重新测量，而不是静默放宽。
+
+**证据**：新冻结提交上的 `go test -run '^TestBenchmarkBudgets$' -count=1 -v .`（linux/amd64：`BenchmarkParseFrame` 1 alloc / 48 B；`BenchmarkUnary` 52 alloc / 不超过 5000 B；`BenchmarkBidiPingPong` 在 42 alloc / 2570 B 以内）与 `govulncheck ./...`（`No vulnerabilities found.`）；`trustlab` 与 `ci`/`nightly` 结果按 ADR-083 记录在 tag 后的锚点提交。

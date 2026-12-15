@@ -29,7 +29,7 @@
 
 | 项 | 约定 |
 |---|---|
-| Go 版本 | `go 1.27.4`（与 connect-go、otelconnect-go 一致；`1.27.4` 起修复 GO-2026-6859，见 README 与 `docs/dev-environment.md`） |
+| Go 版本 | `go 1.27.5`（与 connect-go、otelconnect-go 一致；`1.27.5` 起修复 GO-2026-7037/7038/7039/7049/7051/7052，见 README 与 `docs/dev-environment.md`） |
 | 模块路径 | `github.com/chenjpu/connectnats` |
 | 依赖 | `connectrpc.com/connect/v2`、`github.com/nats-io/nats.go`；测试加 `github.com/nats-io/nats-server/v2`、`go.uber.org/goleak` |
 | 本地开发 | `go.mod` 里 `replace connectrpc.com/connect/v2 => ../connect-go`；发布前移除 |
