@@ -2793,3 +2793,27 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **后果与复查条件**：Go API、线协议与选项默认值不变，仅文档口径与测试补充；`PublishFailures` 的上限由 2 改为 3（帧流）的说明进入协议与设计文档，既有字段值语义不变。若未来连接背压导致名额释放延迟成为可观测问题，应另行测量后决定是否引入异步清理，而不是直接去掉等待；若未来把计数口径改为去重，需另立 ADR 并同步字段注释、`protocol.md` 与 `design.md`。
 
 **证据**：`TestMetricsPublishFailuresCountsFailedAttempts`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresUnaryCall`、`TestUnaryCleanupWaitsForAbortStatusPublish` 与 `TestDocumentationConsistency`；`docs/protocol.md` §12.4、`docs/design.md` §11、`docs/optimization-plan.md` §3.3、`CHANGELOG.md` `[Unreleased]`、`docs/code-review-tracker.md` §19；本地门禁在提交前验证。
+
+---
+
+## ADR-087 Go 版本策略：拆分 `go` 与 `toolchain`，最低次版本按 n-1 跟随，依赖要求更高时取较高值
+
+**背景**：1.0.3 发布前为纳入标准库安全修复，ADR-084 把三个 `go.mod` 的 `go` 指令从 `1.27.4` 提升到 `1.27.5`；更早的 ADR-043 同样把 `go` 指令当作安全补丁下限。对库来说，`go` 指令是使用者的硬下限，会通过依赖图传播到下游主模块：任何依赖都会把使用者主模块的 `go` 行抬到 `1.27.5`，禁用自动切换（`GOTOOLCHAIN=local`）的环境会直接拒绝加载；而 `toolchain` 行只影响主模块自身，依赖的 `toolchain` 行不会被消费者用于选择工具链。外部评审 E5 早已指出把补丁号写进 `go` 指令会强制所有下游升级（`docs/code-review-external.md` E5），1.0.3 当时为发布安全基线保留该写法；1.0.3 已发布后，应按库的职责把两者拆开，并把后续升级规则固定下来。本批同时升级依赖（`connectrpc.com/connect/v2` 2.1.0 → 2.2.0、`nats-server/v2` 2.15.3 → 2.15.4 等），其中 `nats-server/v2 v2.15.4`、`nkeys v0.5.1`、`jwt/v2 v2.9.1` 要求 `go 1.27.0`，抬高了根模块与 `example/` 的依赖下限；`tools/` 的依赖（`x/tools v0.53.0` 等）最高只要求 `1.26.0`。
+
+**决定**：
+
+1. **拆分 `go` 与 `toolchain`**：根与 `example/` 的 `go.mod` 由 `go 1.27.5` 改为 `go 1.27.0` + `toolchain go1.27.5`，`tools/go.mod` 改为 `go 1.26.0` + `toolchain go1.27.5`。`go` 行只声明模块最低支持的 Go 版本与语言版本；`toolchain` 行声明本仓库开发、测试、CI 与证据使用的补丁版本。
+2. **最低版本按 n-1 跟随，依赖要求更高时取较高值**：`go` 指令取「当前最新稳定 Go 次版本（n）的前一个次版本（n-1），写成 `x.y.0`」与「直接/间接依赖的 `go` 指令最高值」两者中的较大者，不把补丁号写进 `go` 指令。当前最新稳定为 Go 1.27，n-1 为 `1.26.0`；`tools/` 依赖最高要求 `1.26.0`，故为 `go 1.26.0`；根与 `example/` 受 `nats-server/v2 v2.15.4` 等依赖约束为 `go 1.27.0`。只有新的稳定次版本发布（且依赖不要求更高）时才提升到新的 n-1（例如 Go 1.28 发布后升到 `go 1.27.0`）；`toolchain` 行跟随当前验证过的稳定补丁版本并随安全补丁更新。此项取代 ADR-043 决策 3 及其「把 `go.mod` 降到 1.27.0」的否决、ADR-084 决策 1 及其「若未来 Go 标准库再出现影响传入依赖的 CVE，按同一方式提升 `go` 指令并重新冻结」的后果条款；两条 ADR 的历史文本、ADR-043 决策 1/2 与 ADR-084 决策 2/3 不变（其中 1.27.5 修复 GO-2026-7037/7038/7039/7049/7051/7052 的事实仍成立）。
+3. **安全修复的提示放在工具链与文档，不放在 `go` 指令**：本仓库的 CI、`govulncheck` 与 `trustlab` 证据继续使用 1.27.5：`actions/setup-go` v7.1.0 与 `govulncheck-action` v1.1.0 内嵌的 setup-go v6.2.0 在 `GOTOOLCHAIN != local` 时都优先解析 `go.mod` 的 `toolchain` 行，WSL 默认 `GOTOOLCHAIN=auto` 同样选用 1.27.5。README、`docs/dev-environment.md`、`docs/development-plan.md`、`SECURITY.md` 与 `CHANGELOG.md` 写明当前最低版本（根与 `example/` 为 1.27.0，`tools/` 为 1.26.0），并强烈建议（本仓库开发与 CI 必须）使用 1.27.5+：1.27.0–1.27.4 的标准库带 GO-2026-7037/7038/7039/7049/7051/7052，而库在 `status.go`/`micro_server.go` 实际使用 `encoding/json`，在低补丁上运行 `govulncheck` 会失败。
+4. **发布与证据节奏**：`v1.0.3`（冻结提交 `ecd3696`、tag 与 Release `482589753`）保持原样，仍以 `go 1.27.5` 发布；本次改动在 `a49fa53` 之后进入 `main`，包含依赖升级与最低版本放宽，属于兼容变更，随下一次版本（按 ADR-085 为 1.1.0）发布。不重打 1.0.3、不更新既有证据；下次冻结时在冻结提交上重跑默认/夜间 `trustlab` 证据与 `ci`/`nightly`。`tools/v1.0.0` 不动。
+
+**已否决**：
+
+- **保留 `go 1.27.5`**：会把下游锁在最新补丁上，离线或 `GOTOOLCHAIN=local` 的消费者被一个库阻断；依赖模块的 `toolchain` 行对消费者不起作用，不能靠它替代。
+- **所有模块一律写 `go 1.26.0`**：`nats-server/v2 v2.15.4` 等依赖要求 `go 1.27.0`，写 1.26.0 会违反「模块 `go` 行不低于依赖 `go` 行」的约束，`go mod tidy` 也会回写为 1.27.0。
+- **拆分后不在 CI/文档保留安全提示**：停在旧补丁的下游会误以为没有安全要求；`toolchain` 下限、README/SECURITY 提示与 `govulncheck` 门禁必须保留。
+- **把 `go` 指令降到依赖下限以下**：同上，模块无法通过 tidy 与构建。
+
+**后果与复查条件**：根与 `example/` 按 Go 1.27 语言版本编译，`tools/` 按 Go 1.26 语言版本编译，工具链均为 1.27.5；三个模块 `go mod tidy -diff` 均无输出。后续提交不得使用高于各模块 `go` 行的语言特性或标准库 API（语言特性由编译器按 `go` 行限制，过新的标准库符号由 `go vet`/CI 提示）；依赖再次抬高 `go` 行时同步更新三个模块与文档，并在新 ADR 记录。CI 或本地若设置 `GOTOOLCHAIN=local`，`setup-go` 会忽略 `toolchain` 行而只按 `go` 行安装 1.27.0/1.26.0，必须保证该环境的实际工具链 ≥1.27.5，否则 `govulncheck` 失败；`docs/dev-environment.md` 已写明。
+
+**证据**：根与 `example/go.mod` 为 `go 1.27.0`、`tools/go.mod` 为 `go 1.26.0`，三者均为 `toolchain go1.27.5`；`go version` 输出 `go1.27.5 windows/amd64`；`go list -m` 显示根与 `example/` 的 `GoVersion=1.27.0`、`tools/` 的 `GoVersion=1.26.0`；三个模块 `go mod tidy -diff` 无输出；`gofmt -l .`、`go vet ./...`（含 `example/`、`tools/`）、`golangci-lint run ./...`、`go test -race -count=1 ./...`、`TestDocumentationConsistency`、linux/amd64 `TestBenchmarkBudgets` 与 `govulncheck ./...` 结果见本次提交与 `code-review-tracker.md` §20。

@@ -20,9 +20,14 @@
 
 - **响应元数据预算并入 `parseFrame` 规范化遍历（N11）**：`canonicalizeHeadersWithResponseMetadata` 在既有 header 规范化同一次遍历中统计 `Connect-Res-*` 的存在性与字节数并缓存到 `frame`，`mergeResponseMetadataLocked` 不再对每条数据消息二次扫描全部 header。首帧后封口、`WithHeaderMaxBytes` 累计预算（含无法解析但前缀匹配的键）、方向校验与晚到元数据拒绝语义不变；`responseMetadataUsage` 已删除。 包内 `frameKind` 同时收紧为 `uint8` 枚举（`String()` 返回线名），使 `frame` 保持 48 字节；linux/amd64 实测 `BenchmarkParseFrame` 48 B/op、`BenchmarkUnary` 52 allocs/op、`BenchmarkBidiPingPong` 42 allocs/op（字节数均低于原有预算），既有预算断言未放宽。
 
+### 兼容性说明
+
+- **依赖升级**：`connectrpc.com/connect/v2` 2.1.0 → 2.2.0、`github.com/nats-io/nats-server/v2` 2.15.3 → 2.15.4，并随之更新 `nats-io/nkeys` 0.4.18 → 0.5.1、`nats-io/jwt/v2` 2.8.3 → 2.9.1、`klauspost/compress` 1.20.5 → 1.21.0、`golang.org/x/crypto` 0.60.0 → 0.61.0、`golang.org/x/sys` 0.50.0 → 0.51.0（`example/` 另新增间接依赖 `github.com/coder/websocket v1.8.15`）。这些依赖要求 `go 1.27.0`，因此根与 `example/` 的 `go` 行取 1.27.0；不改线协议、Go API 与选项默认值。
+- **Go 版本下限拆分（ADR-087）**：根、`example/`、`tools/` 三个 `go.mod` 由 `go 1.27.5` 改为 `go` 行 + `toolchain go1.27.5`：根与 `example/` 为 `go 1.27.0`（依赖要求），`tools/` 为 `go 1.26.0`（按 n-1 规范取当前最新稳定次版本的前一个次版本；Go 1.28 发布且依赖允许后升到 1.27.0）。`go` 行只声明最低支持版本，不写补丁号；开发、CI 与证据仍由 `toolchain` 固定使用 1.27.5。标准库安全修复改为通过 `toolchain`、文档与 `govulncheck` 门禁提示或保证，不再用 `go` 行强制下游补丁版本；1.27.0–1.27.4 带 GO-2026-7037/7038/7039/7049/7051/7052，强烈建议下游使用 1.27.5+。不改 1.0.3 已发布内容；`tools/v1.0.0` 不动。
+
 ### 证据
 
-- 新增回归：`TestRejectClosedWithoutReplyIsSilent`、`TestUnaryReceiveEarlyReturnReleasesTheRequestPayload`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresCountsFailedAttempts`、`TestMetricsPublishFailuresUnaryCall`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestCanonicalizeHeadersWithResponseMetadata`，并复用既有响应元数据用例。默认/夜间 `trustlab` 证据与 `ci`/`nightly` 将在版本冻结提交上重跑；ADR-085/ADR-086、tracker §18/§19。
+- 新增回归：`TestRejectClosedWithoutReplyIsSilent`、`TestUnaryReceiveEarlyReturnReleasesTheRequestPayload`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresCountsFailedAttempts`、`TestMetricsPublishFailuresUnaryCall`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestCanonicalizeHeadersWithResponseMetadata`，并复用既有响应元数据用例。默认/夜间 `trustlab` 证据与 `ci`/`nightly` 将在版本冻结提交上重跑；ADR-085/ADR-086、ADR-087、tracker §18/§19/§20。
 
 ## [1.0.3] - 2026-12-15
 

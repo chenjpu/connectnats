@@ -258,11 +258,11 @@ docs/                                             设计、协议、决策与部
 
 ## 开发
 
-需要 Go 1.27.5 或更高：1.27.5 修复了标准库漏洞 GO-2026-7037/7038/7039/7049/7051/7052（`net/http`、`encoding/json`、`mime/multipart`），更低的补丁版本会被 `govulncheck` 判失败。此前 1.27.4 是 GO-2026-6859 的下限；仓库与 `connect-go` 默认按模块依赖编译：
+最低需要 Go 1.27.0（根模块与 `example/` 的 `go` 指令当前为 `1.27.0`：n-1 规范取当前最新稳定次版本的前一个次版本（Go 1.27 → 1.26.0），但依赖 `nats-server/v2 v2.15.4`、`nkeys v0.5.1`、`jwt/v2 v2.9.1` 要求 `go 1.27.0`，按 ADR-087 取较高值；`tools/` 依赖最高只要求 1.26.0，保持 `go 1.26.0`）。开发、CI 与证据通过 `toolchain go1.27.5` 使用 1.27.5：标准库 1.27.0–1.27.4 带 GO-2026-7037/7038/7039/7049/7051/7052（`net/http`、`encoding/json`、`mime/multipart`），在这些补丁上 `govulncheck` 会判失败，强烈建议下游也使用 1.27.5 或更高。此前 1.27.4 是 GO-2026-6859 的修复版本；仓库与 `connect-go` 默认按模块依赖编译：
 
 ```
 require (
-    connectrpc.com/connect/v2 v2.1.0
+    connectrpc.com/connect/v2 v2.2.0
     github.com/nats-io/nats.go v1.56.0
 )
 ```
@@ -293,7 +293,7 @@ go build ./... && go vet ./... && go test -race ./... && golangci-lint run ./...
 
 CI 另外跑 `go test -race -count=1 -timeout=20m ./...`。`-race` 需要 cgo：本机 Windows 原生与 WSL 都能跑，但验收以 WSL/Linux 为准——fd 门禁只在该平台生效，CI 也用 `ubuntu-latest`（命令与原因见 `dev-environment.md` §5）。「本机 `go test` 通过」不能当作 `-race` 证据。
 
-测试通过 `internal/natstest` 在本进程内启动 NATS（loopback、随机端口，基线版本 2.15.3），不需要本机另装 `nats-server`。
+测试通过 `internal/natstest` 在本进程内启动 NATS（loopback、随机端口，基线版本 2.15.4），不需要本机另装 `nats-server`。
 
 ## 许可证
 

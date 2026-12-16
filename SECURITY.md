@@ -30,4 +30,5 @@
 
 - GitHub Actions 固定到提交 SHA（`.github/workflows/`），由 Dependabot 每周提更新 PR。
 - Go 依赖由 `go.sum` 固定；`govulncheck` 在 CI 的 `vuln` job 与本地门禁中运行。
+- Go 版本策略见 ADR-087：`go` 行只声明最低支持版本（按 n-1 规范取最新稳定次版本的前一个次版本，依赖要求更高时取较高值；当前根与 `example/` 为 `go 1.27.0`，`tools/` 为 `go 1.26.0`），`toolchain` 行固定开发、CI 与证据验证的补丁版本（`go1.27.5`）；标准库安全修复通过 `toolchain`、文档提示与 `govulncheck` 门禁落实，不写入 `go` 行强制下游。
 - nightly 的 `nats:2` 仍是浮动 major tag；固定镜像 digest 需要访问镜像仓库，登记为发布清单的已知问题。

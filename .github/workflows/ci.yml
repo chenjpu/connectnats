@@ -87,7 +87,9 @@ jobs:
       # "stable" and forwards it to setup-go as go-version, and setup-go prefers
       # go-version over go-version-file, so passing the file alone would still
       # install the latest stable toolchain. Stdlib vulnerability verdicts depend
-      # on that toolchain, and the build/test jobs use go.mod's version.
+      # on that toolchain; setup-go reads go.mod's toolchain line first (unless
+      # GOTOOLCHAIN=local), so the scan and build/test jobs use go1.27.5 while
+      # the go line stays the module's minimum supported version (ADR-087).
       # repo-checkout: false avoids a second checkout of the repository already
       # above. One cache key covers all three go.sum files: the action calls
       # setup-go once per step, and a key per module would leave the later two

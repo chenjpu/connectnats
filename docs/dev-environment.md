@@ -2,7 +2,7 @@
 
 本文件记录本仓库在 Windows 上的可靠开发方式：工具链位置、逐次提交前的检查命令、以及几个会浪费时间的平台坑。目标是让「换一台机器」或「隔一周再来」时不必重新踩一遍。
 
-状态日期：2026-12-15。验证环境：Windows 11 + PowerShell 7，Go 1.27.5（`go env CC` = `gcc`，MinGW-W64 16.2.0），golangci-lint v2.15.0，WSL 3.0.5（kernel 6.18.58.1-1）里的 Ubuntu，Go 1.27.5 linux/amd64，gcc 15.2。
+状态日期：2026-12-16。验证环境：Windows 11 + PowerShell 7，Go 1.27.5（`go.mod` 的 `toolchain` 固定 1.27.5，`go` 指令根与 `example/` 为 1.27.0、`tools/` 为 1.26.0，见 ADR-087；`go env CC` = `gcc`，MinGW-W64 16.2.0），golangci-lint v2.15.0，WSL 3.0.5（kernel 6.18.58.1-1）里的 Ubuntu，Go 1.27.5 linux/amd64，gcc 15.2。
 
 ## 1. 工具链与路径
 
@@ -112,7 +112,7 @@ wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/e/Opensource/rpc-labs/connectnats-go/tool
 前提与说明：
 
 - WSL 里需要 gcc（本机 Ubuntu 的 gcc 15.2 可用）与 `CGO_ENABLED=1`。
-- `GOMODCACHE` 指向 Windows 侧模块缓存（`/mnt/d/go-tpl/pkg/mod`）可以省掉重复下载；go.mod 要求 1.27.5 时，WSL 会自动下载 linux/amd64 工具链到同一缓存。这个补丁号不是随手写的：更低的 1.27.x 带 GO-2026-7037/7038/7039/7049/7051/7052（`net/http`、`encoding/json`、`mime/multipart`），`govulncheck` 会判失败。
+- `GOMODCACHE` 指向 Windows 侧模块缓存（`/mnt/d/go-tpl/pkg/mod`）可以省掉重复下载；三个 `go.mod` 的最低版本为根与 `example/` 的 `go 1.27.0`（`nats-server/v2 v2.15.4` 等依赖要求）与 `tools/` 的 `go 1.26.0`（n-1），`toolchain go1.27.5` 让 WSL 自动选用或下载 linux/amd64 的 1.27.5 工具链到同一缓存。不要把补丁号写进 `go` 指令：它会是下游的硬下限；1.27.0–1.27.4 带 GO-2026-7037/7038/7039/7049/7051/7052（`net/http`、`encoding/json`、`mime/multipart`），开发、CI 与证据必须保持 1.27.5，`govulncheck` 才能通过（ADR-087）。
 - 测试用进程内 nats-server，不依赖 Windows 的 `nats-server.exe`，WSL 下无需额外二进制。
 - 首次带 `-race` 编译较慢；之后的增量编译走 WSL 内的构建缓存。
 - WSL 偶尔起不来，报 `Wsl/Service/CreateInstance/ERROR_TIMEOUT`；`wsl.exe --shutdown` 后重试通常恢复。
