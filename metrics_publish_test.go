@@ -93,6 +93,39 @@ func TestMetricsPublishFailuresFrameStream(t *testing.T) {
 	})
 }
 
+// TestMetricsPublishFailuresCountsFailedAttempts pins the documented
+// semantics: PublishFailures counts failed terminal publish attempts, not
+// distinct frames. abortWith publishes an end frame and, if that fails,
+// finalize retries it; when both attempts fail the same end contributes 2.
+func TestMetricsPublishFailuresCountsFailedAttempts(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	recorder := newMetricsRecorder()
+	stream := &serverStream{
+		conn:           conn,
+		opts:           &options{metrics: recorder.metrics()},
+		service:        &Service{},
+		info:           &connect.CallInfo{},
+		streamID:       "metrics-end-failed-twice",
+		spec:           connect.Spec{Procedure: testPingProcedure},
+		respInbox:      "",
+		headersFlushed: true,
+		queue:          newFrameQueue(1),
+		ctx:            context.Background(),
+		cancel:         func() {},
+	}
+	stream.cond = sync.NewCond(&stream.mu)
+
+	stream.abortWith(errorf(connect.CodeUnavailable, "server is shutting down"))
+	stream.finalize(nil)
+	stream.service.finish(stream)
+
+	ended := recorder.waitForEnds(t, 1)
+	if got := ended[0].info.PublishFailures; got != 2 {
+		t.Fatalf("StreamEnded PublishFailures = %d, want 2 (one per failed publish attempt): %+v", got, ended[0].info)
+	}
+}
+
 // TestMetricsPublishFailuresUnaryCall checks the single-message twin: only a
 // status that never reached the peer is counted on StreamEnded.
 func TestMetricsPublishFailuresUnaryCall(t *testing.T) {

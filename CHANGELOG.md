@@ -8,7 +8,7 @@
 
 ### 新增
 
-- `StreamMetrics.PublishFailures`：服务端调用结束时（仅 `StreamEnded`）报告终态发布失败次数：帧流统计 `headers`/`end` 控制帧失败（一次失败计 1，二者都失败可为 2），单消息一元统计唯一 `status` 响应失败（最多 1），均含单次 `ErrMaxPayload` 重试后仍失败的情况；`StreamStarted` 与客户端回调恒为 0，经 `saturateInt` 饱和。不新增回调，不改 wire 或选项默认值。`duplicateResponses` 与 `lateFrames` 仍不暴露。
+- `StreamMetrics.PublishFailures`：服务端调用结束时（仅 `StreamEnded`）报告失败的终态发布尝试次数（不是失败的帧）：帧流统计 `headers`/`end` 控制帧，单消息一元统计唯一 `status` 响应；一次发布尝试（含单次 `ErrMaxPayload` 降级重试后仍失败）只计 1。同一 `end` 帧在 `abortWith`/`timeout`/`keepaliveIdleExpired` 中发布失败后由 `finalize` 重试，再次失败会再计 1，因此帧流单次调用最多 3（`headers` 1 + `end` 2），一元最多 1；`StreamStarted` 与客户端回调恒为 0，经 `saturateInt` 饱和。不新增回调，不改 wire 或选项默认值。`duplicateResponses` 与 `lateFrames` 仍不暴露。
 
 ### 修复
 
@@ -22,7 +22,7 @@
 
 ### 证据
 
-- 新增回归：`TestRejectClosedWithoutReplyIsSilent`、`TestUnaryReceiveEarlyReturnReleasesTheRequestPayload`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresUnaryCall`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestCanonicalizeHeadersWithResponseMetadata`，并复用既有响应元数据用例。默认/夜间 `trustlab` 证据与 `ci`/`nightly` 将在版本冻结提交上重跑；ADR-085、tracker §18。
+- 新增回归：`TestRejectClosedWithoutReplyIsSilent`、`TestUnaryReceiveEarlyReturnReleasesTheRequestPayload`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresCountsFailedAttempts`、`TestMetricsPublishFailuresUnaryCall`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestCanonicalizeHeadersWithResponseMetadata`，并复用既有响应元数据用例。默认/夜间 `trustlab` 证据与 `ci`/`nightly` 将在版本冻结提交上重跑；ADR-085/ADR-086、tracker §18/§19。
 
 ## [1.0.3] - 2026-12-15
 

@@ -675,7 +675,7 @@ server: ← end
 - 一元响应的 `Connect-Res-*` 与 `Connect-Trailer-*` 无法表示为 header 时（名字非法，或值含 CR/LF/NUL），逐条丢弃并记一条 WARN（`connectnats: dropping unrepresentable response metadata`，含 `kind`、`name` 与原因）；若整条消息因这些 header 超过 `max_payload`，则整体去掉 metadata/trailer 后重试一次（§7.2 规则 5），响应本身照发。这与帧路径丢弃非法 trailer 键与值的取向一致（§7.3），也避免把 handler 的命名错误报成调用方的 `InvalidArgument`。
 - `opening` 阶段的取消不是迟到帧：按 §10.5 的宽限期处理，宽限期内收到 `ready` 仍会发布 `cancel`。
 
-`lateFrames` 仍是内部计数，不对外暴露 API。`publishFailures` 通过 `StreamMetrics.PublishFailures` 仅在服务端 `StreamEnded` 报告（帧流的 `headers`/`end` 每次失败计 1，最多 2；一元 `status` 最多 1；含单次 `ErrMaxPayload` 重试后的失败），`StreamStarted` 与客户端回调恒为零，不新增回调。1.0 只冻结日志消息与字段名（含 `stream`、`procedure`、`frame`，以及元数据丢弃记录的 `kind`、`name` 与 `error`），不冻结日志实现细节；`StreamMetrics.PublishFailures` 的口径由本节与字段注释定义。
+`lateFrames` 仍是内部计数，不对外暴露 API。`publishFailures` 通过 `StreamMetrics.PublishFailures` 仅在服务端 `StreamEnded` 报告，计的是**失败的终态发布尝试次数**，不是失败的帧：帧流统计 `headers`/`end` 控制帧，单消息一元统计唯一的 `status` 响应；一次发布尝试无论内部是否做过单次 `ErrMaxPayload` 降级重试，失败后只计 1。同一 `end` 帧在 `abortWith`/`timeout`/`keepaliveIdleExpired` 中发布失败后，`finalize` 仍会再试一次，若再次失败会再计 1；因此帧流单次调用最多 3（`headers` 1 次 + `end` 最多 2 次），一元最多 1。`StreamStarted` 与客户端回调恒为零，不新增回调。1.0 只冻结日志消息与字段名（含 `stream`、`procedure`、`frame`，以及元数据丢弃记录的 `kind`、`name` 与 `error`），不冻结日志实现细节；`StreamMetrics.PublishFailures` 的口径由本节与字段注释定义。
 
 ### 12.5 错误映射
 

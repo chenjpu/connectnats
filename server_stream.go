@@ -75,9 +75,10 @@ type serverStream struct {
 	// or after termination was claimed. They are dropped without touching the
 	// pending counts, the receive window, or any other metric.
 	lateFrames atomic.Int64
-	// publishFailures counts control frames (headers, end) whose publish
-	// failed. The call still ends; the count and the log record explain why the
-	// peer saw no terminal frame.
+	// publishFailures counts failed control-frame (headers, end) publish
+	// attempts. A failed end in a termination path may be retried by finalize,
+	// and a second failure counts again. The call still ends; the count and the
+	// log record explain why the peer saw no terminal frame.
 	publishFailures atomic.Int64
 
 	mu   sync.Mutex

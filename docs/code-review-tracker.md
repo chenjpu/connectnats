@@ -907,3 +907,14 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 文档 | `docs/protocol.md` §12.4、`docs/design.md` §11、`docs/optimization-plan.md` §3.3、`CHANGELOG.md` `[Unreleased]`、ADR-085；`v1.0.3` 的 `CHANGELOG.md`、README 发布声明与已有证据不改 |
 | 验证 | 提交前四道本地门禁（`gofmt`、`go vet`、`golangci-lint`、`go test -race`）、`TestBenchmarkBudgets`（linux/amd64 上限不变：52 allocs/op、5000 B）、`TestDocumentationConsistency`；默认/夜间 `trustlab` 证据与 `ci`/`nightly` 待版本冻结提交生成 |
 | 剩余/未验证 | 本次不改变已知限制：C6（无锁外发布）、P1-01、`Shutdown` 不排空、无调用方身份、资源上界默认关闭；route/leaf 跨主机、WAN 与网络分区仍未验证；新版本 tag/Release 待确认 |
+
+## 19. 1.0.3 后复核补记：N14 一元 cleanup 等待取舍与 N15 PublishFailures 按尝试计数（2026-12-16）
+
+来源：1.0.3 后复核新发现的两条低危问题。裁决见 ADR-086；不改行为、不改 API/线协议/选项默认值，只补文档口径、代码注释与回归测试。
+
+| 项 | 内容 |
+|---|---|
+| N14 cleanup 等待 abortWith 状态发布（接受，留痕） | `serverUnaryCall.cleanup` 在 `unregisterUnary`、释放并发名额与上报 `StreamEnded` 前等待 `statusPublishDone`。不会死锁：`cleanup` 只由 handler goroutine 的 `defer` 调用，`done` 由 `abortWith` 自己的 goroutine 关闭，`aborted` 守卫保证只赋值一次。代价：连接背压时名额释放推迟到该次状态发布返回，受 NATS 写超时约束（约一分钟量级）；换取 `StreamEnded` 读到最终 `PublishFailures` 与终态码。`unary_server.go` `cleanup` 注释已写明；不新增超时或异步释放 |
+| N15 PublishFailures 计失败尝试而非失败帧（澄清 + 测试） | 帧流上 `abortWith`/`timeout`/`keepaliveIdleExpired` 的 `end` 发布失败不置 `endSent`，`finalize` 会再试一次；两次都失败会计 2。字段口径明确为「失败的终态发布尝试次数」：一次尝试（含单次 `ErrMaxPayload` 降级重试后仍失败）计 1；帧流单次调用最多 3（`headers` 1 + `end` 最多 2），一元最多 1。新增 `TestMetricsPublishFailuresCountsFailedAttempts` 钉住同一 `end` 计 2；§18 与 ADR-085 的原措辞保留，由本行与 ADR-086 澄清 |
+| 文档 | `metrics.go` 字段注释、`server_stream.go`/`unary_server.go` 计数注释、`docs/protocol.md` §12.4、`docs/design.md` §11、`docs/optimization-plan.md` §3.3、`CHANGELOG.md` `[Unreleased]`、ADR-086、本 §19；`v1.0.3` 及已发布内容不改 |
+| 验证 | `gofmt -l .`、`go vet ./...`、`golangci-lint run ./...`、`go test -race -count=1 ./...`、`TestDocumentationConsistency`、`TestBenchmarkBudgets`（linux/amd64 预算不变）；默认/夜间 `trustlab` 证据仍待版本冻结提交生成 |

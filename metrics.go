@@ -64,12 +64,15 @@ type StreamMetrics struct {
 	// cancellation, deadlines, and connection loss are also excluded. It is
 	// zero in StreamStarted.
 	ProtocolErrors int
-	// PublishFailures counts server-side terminal publishes that failed after
+	// PublishFailures counts failed server-side terminal publish attempts after
 	// their single ErrMaxPayload retry: control frames (headers, end) on a frame
 	// stream and the single status response on a single-message unary call. It
-	// is one per failed publish, so a call can report more than one when both
-	// headers and end fail. It is zero in StreamStarted and on client
-	// callbacks, and is reported in StreamEnded.
+	// counts attempts, not distinct frames: a call can report more than one when
+	// headers and end both fail, and the same end frame counts twice when an
+	// abort, deadline, or idle-timeout publish fails and finalize's retry fails
+	// too. A frame stream reports at most 3 (headers once, end at most twice); a
+	// single-message unary call reports at most 1. It is zero in StreamStarted
+	// and on client callbacks, and is reported in StreamEnded.
 	PublishFailures int
 	// ReconnectFailure reports that the stream ended with CodeUnavailable while
 	// the NATS connection was still reconnecting. It counts failed calls, not

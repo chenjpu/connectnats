@@ -92,7 +92,7 @@
 
 | 项 | 硬触发 | 验收 | 状态 |
 |---|---|---|---|
-| `StreamMetrics.PublishFailures` | 有人需要按调用聚合「终态没送达」，或 WARN 日志无法接入告警 | 只在 `StreamEnded` 非零，与 `DroppedMessages` 同口径；不新增回调；不改 wire | 已落地（ADR-085；待随下一次版本发布） |
+| `StreamMetrics.PublishFailures` | 有人需要按调用聚合「终态没送达」，或 WARN 日志无法接入告警 | 只在 `StreamEnded` 非零，计失败的终态发布尝试次数（同一 `end` 帧可由终止路径与 `finalize` 各失败一次；帧流最多 3，一元最多 1）；不新增回调；不改 wire | 已落地（ADR-085/ADR-086；待随下一次版本发布） |
 | `WithShutdownGrace`（排空） | 有使用方在滚动升级中观察到「已摘流量仍有 Canceled」 | 先写 ADR supersede ADR-042：定义流与一元各自的排空边界（at-most-once、无 resume），再谈选项 | 候选，ADR-042 不反转 |
 | `Transport.Close` 超时 | 无 | `Transport.Shutdown(ctx)` 已是带预算的版本，`Close` 保持无限等待并写进文档 | 已有，不新增 |
 | `C6` 锁外发布（每流写协程或 in-flight 守卫） | 真实部署里「同进程一个慢消费者让同条流其它操作停顿」的 pprof/trace 证据，且原型证明修复能改善（ADR-055 supersede ADR-045 的 `C6` 行）；单机合成停顿不算满足 | 一条慢连接不再让 `Receive`/`Close`/指标等待 reader；`seq` 顺序与「`end` 最后」不变；`TestPublishHoldsStreamLockAcrossSocketWrite` 与 `TestStalledPublishStopsTheReader` 反转 | 候选 |
@@ -100,6 +100,8 @@
 明确不做：把 `duplicateResponses` 与 `lateFrames` 暴露到 `Metrics`。前者是防御性计数，不是契约；后者属于池级、无法归属到单流，暴露后会被当成承诺。
 
 2026-12-15（ADR-085）：`StreamMetrics.PublishFailures` 已落地到服务端 `StreamEnded`（客户端与 `StreamStarted` 为零；帧流统计 `headers`/`end`，一元统计 `status`，含单次 `ErrMaxPayload` 重试后的失败）。因为新增公开字段，下一次发布按 SemVer 应为兼容次版本；版本号与发布日期待定，暂不打 tag。`duplicateResponses` 与 `lateFrames` 的「不做」结论不变。
+
+2026-12-16（ADR-086）：明确 `PublishFailures` 计的是失败的终态发布尝试次数而非失败的帧：一次尝试（含单次 `ErrMaxPayload` 降级重试）失败计 1；同一 `end` 帧在 `abortWith`/`timeout`/`keepaliveIdleExpired` 失败后由 `finalize` 重试仍失败会计 2，因此帧流单次调用最多 3（`headers` 1 + `end` 2），一元最多 1；`TestMetricsPublishFailuresCountsFailedAttempts` 钉住该口径。
 
 ### 3.4 profile 复核后的性能候选（2026-12-14）
 

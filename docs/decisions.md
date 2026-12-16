@@ -2771,3 +2771,25 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **后果与复查条件**：Go API 兼容新增 `StreamMetrics.PublishFailures`，线协议、选项默认值与既有字段语义不变；1.0.x 可继续混用。新增回归见 `TestRejectClosedWithoutReplyIsSilent`、`TestUnaryReceiveEarlyReturnReleasesTheRequestPayload`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresUnaryCall`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestCanonicalizeHeadersWithResponseMetadata`，并复用既有响应元数据封口/预算/方向测试。热路径不得回归 `TestBenchmarkBudgets` 的 52 allocs/op、5000 B 上限（linux/amd64）；为把缓存字段留在既有 48 字节 `frame` 内，`frameKind` 收紧为 `uint8` 枚举并提供 `String()`（仅包内类型，测试中对应的 `string(frameX)` 同步为 `frameX.String()`），实测 `BenchmarkParseFrame` 48 B/op、`BenchmarkUnary` 52 allocs/op / 约 4.95 KB/op、`BenchmarkBidiPingPong` 42 allocs/op / 约 2.55 KB/op，预算断言未放宽。若未来需要暴露 `lateFrames` 或改变 `PublishFailures` 的计数口径，应另立 ADR 并同步 `protocol.md` 与 `design.md`。
 
 **证据**：上述测试与 `docs/protocol.md` §12.4、`docs/design.md` §11、`docs/optimization-plan.md` §3.3、`CHANGELOG.md` `[Unreleased]`；本地四道门禁与基准预算在提交前验证，默认/夜间 `trustlab` 证据与 `ci`/`nightly` 留到版本冻结提交生成。
+
+---
+
+## ADR-086 终态发布失败按尝试计数；一元 cleanup 等待状态发布的取舍
+
+**背景**：1.0.3 后复核提出两条低危问题。①（N14）`serverUnaryCall.cleanup` 现在会等待 `abortWith` 的状态发布完成，再执行 `unregisterUnary`、释放并发名额和上报 `StreamEnded`。推演确认不会死锁：`cleanup` 只由 handler goroutine 的 `defer` 调用，`done` 由 `abortWith` 自己的 goroutine 关闭，`aborted` 守卫保证只赋值一次；代价是在连接背压时，名额释放被推迟到该次发布返回，受 NATS 写超时约束（约一分钟量级）。②（N15）`PublishFailures` 计的是失败的发布尝试，不是失败的帧：帧流上 `abortWith`/`timeout`/`keepaliveIdleExpired` 的 `end` 发布失败后不会置 `endSent`，`finalize` 还会重试一次；若重试也失败会再计一次，同一个 `end` 帧可计 2。ADR-085 决策 3 与 tracker §18 写的「一次失败计 1，二者都失败可为 2」只覆盖 `headers` 与 `end` 各失败一次，没有覆盖同一 `end` 的两次失败尝试。
+
+**决定**：
+
+1. **N14 接受该取舍并留痕**：保留 `cleanup` 对 `statusPublishDone` 的等待；它换来 `StreamEnded` 能读到最终的 `publishFailures` 与终态码。等待只发生在被中止的一元调用清理路径，且只推迟注销、名额释放与 `StreamEnded` 回调，不阻塞其他调用；最坏延迟受 NATS 写超时约束。`unary_server.go` 的 `cleanup` 注释与 `code-review-tracker.md` §19 记录此代价与无死锁理由，不新增超时或异步释放。
+2. **N15 保留「按失败发布尝试计数」的口径**：不改变 `StreamMetrics.PublishFailures` 的字段名或语义，也不把同一帧的多次失败合并成 1。一次发布尝试（含 `publishEndLocked`/`writeStatus` 内部单次 `ErrMaxPayload` 降级重试后仍失败）只计 1；同一 `end` 帧在终止路径与 `finalize` 的两次尝试都失败时计 2。因此帧流单次调用最多 3（`headers` 1 次 + `end` 最多 2 次），单消息一元最多 1（唯一 `status`）。该口径是 ADR-085 决策 3 的澄清而非行为变更；ADR-085 原文保留，由本 ADR 补充。
+3. **文档与测试同步**：更新 `metrics.go` 的字段注释、`server_stream.go`/`unary_server.go` 的计数注释、`docs/protocol.md` §12.4、`docs/design.md` §11、`docs/optimization-plan.md` §3.3 与 `CHANGELOG.md` `[Unreleased]`；新增 `TestMetricsPublishFailuresCountsFailedAttempts`，用 `abortWith` 与 `finalize` 连续两次发布失败钉住同一 `end` 计 2 的预期。`docs/code-review-tracker.md` 追加 §19，§18 历史文本保留不改。
+
+**已否决**：
+
+- **把计数改成「失败的帧数」**：会丢掉「重试也失败」的信号，且需要额外记录哪些帧已计过数；现有 `StreamEnded` 聚合按尝试计数更直接，也便于与 WARN 日志逐条对应。
+- **取消 cleanup 对状态发布的等待以立即释放名额**：会重新引入 `StreamEnded` 偶发读到旧 `publishFailures`/终态码的竞态，且释放延迟仍受同一次发布的 NATS 写超时影响，收益有限。
+- **给 cleanup 等待加独立超时或异步释放**：增加状态与定时器复杂度，还可能让 `StreamEnded` 在状态发布仍进行时触发；当前没有证据表明该延迟造成实际容量问题。
+
+**后果与复查条件**：Go API、线协议与选项默认值不变，仅文档口径与测试补充；`PublishFailures` 的上限由 2 改为 3（帧流）的说明进入协议与设计文档，既有字段值语义不变。若未来连接背压导致名额释放延迟成为可观测问题，应另行测量后决定是否引入异步清理，而不是直接去掉等待；若未来把计数口径改为去重，需另立 ADR 并同步字段注释、`protocol.md` 与 `design.md`。
+
+**证据**：`TestMetricsPublishFailuresCountsFailedAttempts`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresUnaryCall`、`TestUnaryCleanupWaitsForAbortStatusPublish` 与 `TestDocumentationConsistency`；`docs/protocol.md` §12.4、`docs/design.md` §11、`docs/optimization-plan.md` §3.3、`CHANGELOG.md` `[Unreleased]`、`docs/code-review-tracker.md` §19；本地门禁在提交前验证。

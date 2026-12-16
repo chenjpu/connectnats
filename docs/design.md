@@ -913,7 +913,7 @@ type StreamMetrics struct {
     // 仅 StreamEnded 有意义
     DroppedMessages  int  // 本流有界队列溢出丢弃的帧数
     ProtocolErrors   int  // 本地帧/header/状态违规次数
-    PublishFailures  int  // 服务端终态发布失败次数（仅 StreamEnded；客户端与 StreamStarted 恒为 0）
+    PublishFailures  int  // 服务端终态发布失败尝试次数（仅 StreamEnded；客户端与 StreamStarted 恒为 0）
     ReconnectFailure bool // 以 Unavailable 结束且当时连接仍在重连
     PendingMessages  int
     PendingBytes     int
@@ -945,7 +945,7 @@ func WithMetrics(Metrics) Option
 - `SendWait` 只统计 `Send` 因对端窗口满而阻塞的时间，等 `ready` 不算；它与 `CreditBlocked` 描述同一次等待，前者是累计时长，后者是事件；
 - `DroppedMessages` 只统计本流有界队列溢出的帧；池级 `sub.Dropped()` 无法归属到单个流，因此池丢帧体现为终止码 `DataLoss`，不进入该字段；
 - `ProtocolErrors` 只统计本地帧、header 或状态校验失败（`Internal`/`InvalidArgument`/`Unimplemented`/`ResourceExhausted`）。`DataLoss` 不计入：它既可能来自本流溢出，也可能来自池/网络丢帧，而序号缺口无法与后者区分；handler 业务错误、取消、deadline、连接关闭同样不计；
-- `PublishFailures` 只在服务端 `StreamEnded` 有意义，统计该调用终态发布失败的次数：帧流统计 `headers` 与 `end` 控制帧（一次失败计 1，二者都失败可为 2），单消息一元统计唯一的 `status` 响应（最多 1），都包含单次 `ErrMaxPayload` 重试后仍失败的情况；`StreamStarted` 与客户端回调恒为 0。`duplicateResponses` 与 `lateFrames` 仍不暴露（前者是防御性计数，后者属于池级、无法归属到单流）；
+- `PublishFailures` 只在服务端 `StreamEnded` 有意义，统计该调用**失败的终态发布尝试次数**（不是失败的帧）：帧流统计 `headers` 与 `end` 控制帧，单消息一元统计唯一的 `status` 响应；一次发布尝试（含单次 `ErrMaxPayload` 降级重试后仍失败）只计 1。同一 `end` 帧在 `abortWith`/`timeout`/`keepaliveIdleExpired` 中发布失败后由 `finalize` 重试，再次失败会再计 1，因此帧流单次调用最多 3（`headers` 1 次 + `end` 最多 2 次），一元最多 1；`StreamStarted` 与客户端回调恒为 0。`duplicateResponses` 与 `lateFrames` 仍不暴露（前者是防御性计数，后者属于池级、无法归属到单流）；
 - `ReconnectFailure` 按失败调用数计，不按重连次数计：仅当终止码为 `Unavailable` 且流释放时 `nats.Conn.IsReconnecting()` 为真；重连已完成之后才失败的调用不计入；
 - `Subscriptions` 与 `Transport.SubscriptionCount()`/`Service.SubscriptionCount()` 一致：Transport 恒为 1（关闭后 0）；Service 为 `1 + 2S`（请求 inbox 池 1 + 每服务一条方法订阅与一条 `_cancel.>`），启用 `$SRV` 为 `2S+2`，`Shutdown` 后 0，与并发无关；
 - `StreamEnded` 的 `*connect.Error` 为 `nil` 表示正常结束，否则用 `connect.CodeOf` 分桶终止码；

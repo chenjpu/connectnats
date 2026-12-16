@@ -131,7 +131,7 @@ type serverUnaryCall struct {
 	// publishing the status, so cleanup waits on this channel before reporting
 	// StreamEnded; otherwise the callback could read a stale publishFailures.
 	statusPublishDone chan struct{}
-	// publishFailures counts terminal statuses that never reached the peer,
+	// publishFailures counts failed terminal status publish attempts,
 	// including a status that still failed after the single ErrMaxPayload retry.
 	// The single-message form has no end-frame channel left at that point, so
 	// the failure is logged and counted instead of returned; the verdict itself
@@ -626,6 +626,11 @@ func (c *serverUnaryCall) cleanup() {
 	c.cleanupOnce.Do(func() {
 		// abortWith may still be publishing the status it chose before canceling
 		// the handler. Wait for it so StreamEnded observes the final count.
+		// cleanup only runs from the handler goroutine's defer and abortWith
+		// closes the channel from its own goroutine, so the wait cannot
+		// deadlock. The accepted cost is that under connection backpressure
+		// unregistering and releasing the concurrency slot wait for the publish
+		// to return (bounded by the NATS write timeout).
 		c.mu.Lock()
 		statusDone := c.statusPublishDone
 		c.mu.Unlock()
