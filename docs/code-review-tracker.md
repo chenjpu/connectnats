@@ -932,3 +932,19 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 文档 | README「开发」、`docs/dev-environment.md`、`docs/development-plan.md` §2、`SECURITY.md`、`.github/workflows/ci.yml` 注释、`CHANGELOG.md` `[Unreleased]`、ADR-087、本 §20；`v1.0.3` 的 CHANGELOG、发布清单、既有证据与归档评审原文不改 |
 | 验证 | 三个模块 `go mod tidy -diff` 无输出；`gofmt -l .`、`go vet ./...`（含 `example/`、`tools/`）、`golangci-lint run ./...`、`go test -race -count=1 ./...`、`example/` 与 `tools/` 测试、`TestDocumentationConsistency`、`TestBenchmarkBudgets`（linux/amd64 预算不变）、`govulncheck ./...` |
 | 剩余/未验证 | 1.0.3 已发布内容与 `tools/v1.0.0` 不动；下一次发布（1.1.0）时按 ADR-048/049 在新冻结提交上重跑默认/夜间 `trustlab` 证据；`GOTOOLCHAIN=local` 的环境仍需自行保证工具链 ≥1.27.5（`setup-go` 此时只读 `go` 行） |
+
+
+
+## 21. CI `vuln` job 显式固定 Go 1.27.5：嵌套 `setup-go` 受 `GOTOOLCHAIN=local` 影响回退到 `go` 行（2026-12-18）
+
+来源：`5b9fe61` 的 CI run `50220818516` 中 `vuln` job 失败，报告 17 个标准库漏洞（外加 2 个 imported packages、2 个 required modules 未调用漏洞），退出码 3。裁决见 ADR-088；ADR-087 的 `go`/`toolchain` 拆分政策不变。
+
+| 项 | 内容 |
+|---|---|
+| 根因 | `vuln` job 顶层 `actions/setup-go` v7.1.0 安装 1.27.5 后导出 `GOTOOLCHAIN=local`；`govulncheck-action` v1.1.0 内嵌的 `setup-go` v6.2.0 在 `parseGoVersionFile` 中见 `GOTOOLCHAIN=local` 即跳过 `toolchain` 行，只读 `go` 行，于是三段扫描实际安装并使用 go1.27.0（根）以及后续按 `tools/go.mod`/`example/go.mod` 的 go 行安装 1.26.0/1.27.0 |
+| 复现 | 本地固定 go1.27.0 运行 `govulncheck v1.11.0 ./...`：17 条标准库漏洞，ID 为 GO-2026-6603/6605/6607/6608/6610/6611/6612/6613/6617/6809/6859/7037/7038/7039/7049/7051/7052（修复版本 1.27.2–1.27.5），退出码 3，摘要计数与 CI 完全一致；固定 go1.27.5 时根、`example/`、`tools/` 均为 `No vulnerabilities found` |
+| 修改（已改） | `.github/workflows/ci.yml`：`vuln` job 删除顶层 `setup-go`；三次 `govulncheck-action` 均设 `go-version-input: '1.27.5'`，移除 `go-version-file`；保留 checkout、`repo-checkout: false`、覆盖三个 `go.sum` 的缓存键与 `work-dir`；注释说明嵌套 setup-go 与 `GOTOOLCHAIN=local` 的交互 |
+| 不变项 | 三个 `go.mod` 的 `go` 行（根与 `example/` 为 `1.27.0`、`tools/` 为 `1.26.0`）与 `toolchain go1.27.5` 不改；不改 Go API、线协议、选项默认值与预算断言；`v1.0.3` tag/Release/证据、`tools/v1.0.0` 不动；暂不打新 tag、不重跑 `trustlab` 证据 |
+| 文档 | `.github/workflows/ci.yml` 注释、`CHANGELOG.md` `[Unreleased]`、ADR-088、本 §21；ADR-043/084/087 与 §20 历史文本保留不改 |
+| 验证 | 三个模块在 go1.27.5 下 `govulncheck v1.11.0 ./...` 均 `No vulnerabilities found`；go1.27.0 复现 17 条；推送后以 GitHub Actions 新 run 的 `vuln` job 复核 |
+| 后续约束 | 升级 `toolchain` 补丁版本时须同步更新三个 `go.mod` 与 `ci.yml` 中三处 `go-version-input`；若 `govulncheck-action` 升级改变内嵌 `setup-go` 语义，另立 ADR |

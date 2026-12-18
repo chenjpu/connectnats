@@ -2817,3 +2817,26 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **后果与复查条件**：根与 `example/` 按 Go 1.27 语言版本编译，`tools/` 按 Go 1.26 语言版本编译，工具链均为 1.27.5；三个模块 `go mod tidy -diff` 均无输出。后续提交不得使用高于各模块 `go` 行的语言特性或标准库 API（语言特性由编译器按 `go` 行限制，过新的标准库符号由 `go vet`/CI 提示）；依赖再次抬高 `go` 行时同步更新三个模块与文档，并在新 ADR 记录。CI 或本地若设置 `GOTOOLCHAIN=local`，`setup-go` 会忽略 `toolchain` 行而只按 `go` 行安装 1.27.0/1.26.0，必须保证该环境的实际工具链 ≥1.27.5，否则 `govulncheck` 失败；`docs/dev-environment.md` 已写明。
 
 **证据**：根与 `example/go.mod` 为 `go 1.27.0`、`tools/go.mod` 为 `go 1.26.0`，三者均为 `toolchain go1.27.5`；`go version` 输出 `go1.27.5 windows/amd64`；`go list -m` 显示根与 `example/` 的 `GoVersion=1.27.0`、`tools/` 的 `GoVersion=1.26.0`；三个模块 `go mod tidy -diff` 无输出；`gofmt -l .`、`go vet ./...`（含 `example/`、`tools/`）、`golangci-lint run ./...`、`go test -race -count=1 ./...`、`TestDocumentationConsistency`、linux/amd64 `TestBenchmarkBudgets` 与 `govulncheck ./...` 结果见本次提交与 `code-review-tracker.md` §20。
+
+---
+
+## ADR-088 CI `vuln` job 显式指定 Go 1.27.5：嵌套 `setup-go` 在 `GOTOOLCHAIN=local` 时会回退到 `go` 行
+
+**背景**：ADR-087 拆分 `go` 与 `toolchain` 后，`6656ce5` 的 CI `vuln` job 先运行顶层 `actions/setup-go` v7.1.0（`go-version-file: go.mod`），再运行三次 `golang/govulncheck-action` v1.1.0。2026-12-18 的 `5b9fe61` CI run `50220818516` 中 `vuln` job 失败：govulncheck 报告代码受 17 个标准库漏洞影响（另有 2 个 imported packages、2 个 required modules 漏洞未被调用），退出码 3。用 go1.27.0 运行 `govulncheck v1.11.0` 可复现完全相同的 17 条结果（GO-2026-6603、6605、6607、6608、6610、6611、6612、6613、6617、6809、6859、7037、7038、7039、7049、7051、7052，修复版本在 1.27.2–1.27.5），而三个模块在 go1.27.5 下均为 `No vulnerabilities found`。根因是 `actions/setup-go` 安装完成后会把 `GOTOOLCHAIN=local` 写入 `GITHUB_ENV`；`govulncheck-action` v1.1.0 内嵌的 `setup-go` v6.2.0 在读取 `go-version-file` 时，`parseGoVersionFile` 见 `GOTOOLCHAIN=local` 就跳过 `toolchain` 行，只按 `go` 行安装（根与 `example/` 为 1.27.0，`tools/` 为 1.26.0）。因此顶层本来安装的 1.27.5 被第一次扫描实际使用的 1.27.0 取代（后续调用还会按 `tools/go.mod`、`example/go.mod` 的 `go` 行安装 1.26.0/1.27.0）。ADR-087 决策 3 的“`setup-go` 在 `GOTOOLCHAIN != local` 时优先读 `toolchain` 行”本身正确，但没有覆盖外层 `setup-go` 导出 `GOTOOLCHAIN=local`、嵌套 `setup-go` 继承该环境的情况；版本政策不变。
+
+**决定**：
+
+1. **`vuln` job 显式指定扫描工具链并移除外层 `setup-go`**：`.github/workflows/ci.yml` 的 `vuln` job 删除顶层 `actions/setup-go` 步骤；三次 `govulncheck-action` 调用均改为 `go-version-input: '1.27.5'` 且不再传 `go-version-file`。`setup-go` 的 `resolveVersionInput` 优先采用显式 `go-version`，不再解析 `go.mod`，因此无论外层是否设置 `GOTOOLCHAIN=local`、也无论扫描哪个模块，三段扫描都安装并使用 go1.27.5。`checkout`、`repo-checkout: false`、覆盖三个 `go.sum` 的 `cache-dependency-path` 与 `work-dir: tools`/`example` 保持不变。
+2. **最低版本与扫描版本各司其职**：三个 `go.mod` 的 `go` 行保持当前最低支持版本（根与 `example/` 为 `1.27.0`，`tools/` 为 `1.26.0`），不写补丁号；`toolchain go1.27.5` 与 CI 的 `go-version-input: '1.27.5'` 共同表示经验证的开发/CI 补丁版本。后续升级 `toolchain` 补丁版本时，须同步更新三个 `go.mod` 与 `.github/workflows/ci.yml` 中的显式版本；新增 ADR 时一并记录。CI 只做扫描，不改变模块语言版本。
+3. **文档与留痕**：更新 `ci.yml` 注释说明为何不能保留外层 `setup-go` 或仅传 `go-version-file`；`CHANGELOG.md` `[Unreleased]` 增加修复与证据说明；`docs/code-review-tracker.md` 追加 §21。ADR-043、ADR-084、ADR-087 的历史文本保留不改；`v1.0.3` 的 tag、Release、既有证据与文档不改，不另打新 tag，`trustlab` 证据仍在下次冻结提交上生成。
+
+**已否决**：
+
+- **保留顶层 `setup-go`，仅继续传 `go-version-file`**：嵌套 `setup-go` 仍会读到 `GOTOOLCHAIN=local` 并按 `go` 行安装 1.27.0/1.26.0，问题不解决。
+- **把 `go` 行写回 `1.27.5`**：直接违背 ADR-087，会把下游硬下限抬到最新补丁，`GOTOOLCHAIN=local` 的下游会被阻断。
+- **保留 `go-version-file` 并设置步骤级 `GOTOOLCHAIN=auto` 或每次扫描前重置环境变量**：依赖 `setup-go` 与环境变量的覆盖顺序，且后续 action 仍会再次导出 `GOTOOLCHAIN=local`；显式 `go-version-input` 更直接、可审计。
+- **把 `go-version-input` 设为 `stable` 或动态读取 `toolchain` 行**：`stable` 会随最新稳定发布漂移，扫描工具链不再是验证过的固定补丁；动态 shell 解析增加隐式步骤。当前三个模块共用同一验证补丁，显式固定并在补丁升级时同步更符合本仓库做法。
+
+**后果与复查条件**：`vuln` job 的三个模块扫描固定使用 go1.27.5，本次失败恢复为通过；`go` 行仍只表示最低支持版本。后续 `toolchain` 补丁升级时若漏改 `ci.yml` 的 `go-version-input`，扫描会停留在旧补丁，需在升级步骤中一并核对。若 `govulncheck-action` 未来升级改变了内嵌 `setup-go` 的输入语义，或仓库需要为不同模块指定不同扫描工具链，应另立 ADR 调整。
+
+**证据**：本地 `go version` 固定为 `go1.27.5 windows/amd64`（`GOTOOLCHAIN=local`）时，根、`example/`、`tools/` 三个模块运行 `govulncheck v1.11.0 ./...` 均输出 `No vulnerabilities found`；切换 PATH 到 go1.27.0 时根模块复现 17 条标准库漏洞与退出码 3；`.github/workflows/ci.yml` 已移除 `vuln` job 顶层 `setup-go` 并将三段 `go-version-input` 设为 `1.27.5`；提交后以 GitHub Actions 的 `vuln` job 复核。详见本次提交与 `code-review-tracker.md` §21。
