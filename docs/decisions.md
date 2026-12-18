@@ -2840,3 +2840,26 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **后果与复查条件**：`vuln` job 的三个模块扫描固定使用 go1.27.5，本次失败恢复为通过；`go` 行仍只表示最低支持版本。后续 `toolchain` 补丁升级时若漏改 `ci.yml` 的 `go-version-input`，扫描会停留在旧补丁，需在升级步骤中一并核对。若 `govulncheck-action` 未来升级改变了内嵌 `setup-go` 的输入语义，或仓库需要为不同模块指定不同扫描工具链，应另立 ADR 调整。
 
 **证据**：本地 `go version` 固定为 `go1.27.5 windows/amd64`（`GOTOOLCHAIN=local`）时，根、`example/`、`tools/` 三个模块运行 `govulncheck v1.11.0 ./...` 均输出 `No vulnerabilities found`；切换 PATH 到 go1.27.0 时根模块复现 17 条标准库漏洞与退出码 3；`.github/workflows/ci.yml` 已移除 `vuln` job 顶层 `setup-go` 并将三段 `go-version-input` 设为 `1.27.5`；提交后以 GitHub Actions 的 `vuln` job 复核。详见本次提交与 `code-review-tracker.md` §21。
+
+---
+
+## ADR-089 终态守卫补齐与一元 cleanup 不再等待失败日志
+
+**背景**：对 `ecd3696..7ef4764` 的复核发现两处低危边界。① 帧流 `finalize` 只在发布 `end` 后置 `finished`，而 `end` 发布失败时 `endSent` 仍为 false、`terminating` 仍为 nil；`abortWith`/`timeout`/`keepaliveIdleExpired` 的守卫只检查 `endSent`/`terminating`，不检查 `finished`。handler 返回后 `Service.finish` 会在同一 goroutine 调用 `finalize` 再上报 `StreamEnded`，但 `Shutdown` 的快照仍可能持有流指针，或 deadline/keepalive 恰好触发，使迟到的终止路径在终态决定之后再发布一次 `end` 并在失败时追加 `publishFailures`（可能发生在 `StreamEnded` 之后）；`late()`/`terminate`/`peerCanceled`/`keepaliveExpired` 同样没有检查 `finished`，`metricsEndInfo` 还在解锁后才读取 `publishFailures`。② 一元 `abortWith` 用 `defer close(done)` 在 `publishStatus` 返回后才关闭 `statusPublishDone`，而 `publishStatus` 在失败计数后同步写 WARN；慢或阻塞的 `slog` handler 会拖住 `cleanup` 的注销、名额释放与 `StreamEnded`，与 ADR-086 决策 1「最坏延迟受 NATS 写超时约束」的描述不符。
+
+**决定**：
+
+1. **帧流所有终态/迟到路径都观察 `finished`**：`server_stream.go` 的 `timeout`、`abortWith`、`keepaliveIdleExpired`、`keepaliveExpired`、`terminate`、`peerCanceled` 与 `late()` 守卫加入 `finished`；`finalize` 在持锁时将 `headerErr`/`endErr` 计入 `publishFailures`，再置 `finished = true`；`metricsEndInfo` 在同一 `mu` 临界区内读取 `publishFailures`。终态决定之后不会再发布 `end`、改变 `protocolErrors`/`terminating`，也不会追加计数。可直接观察到的失败尝试上限不变：终止路径失败后 `finalize` 仍会重试一次，因此帧流单次调用最多 3（`headers` 1 + `end` 2）、一元最多 1（ADR-086 决策 2 不变）。
+2. **一元 `cleanup` 只等状态发布尝试与计数，不等失败日志**：`publishStatus` 返回失败发布错误，计数仍在其中完成；`abortWith` 在 `statusPublishDone` 关闭前完成计数（用带 `defer close(done)` 的内联调用保证异常时也释放等待），关闭后再写 WARN；`finish` 与 `finishSend` 仍在计数后同步写 WARN。`cleanup` 等待 `statusPublishDone` 的语义保留，但延迟现在只受 NATS 写超时约束，慢日志 handler 不再推迟注销、并发名额释放与 `StreamEnded`。ADR-086 决策 1 的保留等待与无死锁理由不变，等待范围由本条澄清；ADR-086 历史文本保留不改。
+3. **文档与测试**：更新 `unary_server.go`/`server_stream.go` 注释、`docs/protocol.md` §12.4、`docs/design.md` §11、`docs/optimization-plan.md` §3.3、`CHANGELOG.md` `[Unreleased]`；新增 `TestFinalizeClaimsTerminalState`，更新 `TestUnaryCleanupWaitsForAbortStatusPublish` 以钉住「失败日志阻塞时 `cleanup` 仍完成且 `StreamEnded` 已读到 `PublishFailures=1`」；`docs/code-review-tracker.md` 追加 §22。`v1.0.3` 的 tag/Release/历史证据与历史文档文本不改，`tools/v1.0.0` 不动。
+
+**已否决**：
+
+- **保留 `finalize` 解锁后计数，靠调用顺序保证不竞态**：`Shutdown`/keepalive/deadline 可在 handler goroutine 之外并发触发；`StreamEnded` 的契约是按调用报告最终值，必须由锁内状态与计数保证。
+- **只在终止路径守卫加 `endSent`/`terminating`，在 `finalize` 失败时补置其中一个**：会把「终止原因」与「终态已决定」混在一起，且 `outcome()` 的错误码会改变；复用显式 `finished` 语义更清楚。
+- **为关闭日志等待而取消 `cleanup` 对 `statusPublishDone` 的等待**：会重新引入 `StreamEnded` 读到旧计数的竞态；把关闭信号移到计数之后、日志之前即可同时满足两者。
+- **在 `cleanup` 等待上加独立超时**：同 ADR-086，当前没有证据表明 NATS 写超时内的延迟造成容量问题。
+
+**后果与复查条件**：两处都是低危边界修正，不改 Go API、线协议、选项默认值或预算断言；`TestBenchmarkBudgets` 的 52 allocs/op、5000 B 上限不变。若未来把失败 WARN 改为异步日志或调整终态发布路径的计数口径，应另立 ADR 并同步字段注释与 `protocol.md`/`design.md`。
+
+**证据**：`TestFinalizeClaimsTerminalState`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestMetricsPublishFailures*`、`TestLateFrameAfterEndIsDropped` 与 `TestDocumentationConsistency`；本地在 go1.27.5 下通过定向测试与既有门禁，详见本次提交与 `code-review-tracker.md` §22。

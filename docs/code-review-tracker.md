@@ -948,3 +948,16 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 文档 | `.github/workflows/ci.yml` 注释、`CHANGELOG.md` `[Unreleased]`、ADR-088、本 §21；ADR-043/084/087 与 §20 历史文本保留不改 |
 | 验证 | 三个模块在 go1.27.5 下 `govulncheck v1.11.0 ./...` 均 `No vulnerabilities found`；go1.27.0 复现 17 条；推送后以 GitHub Actions 新 run 的 `vuln` job 复核 |
 | 后续约束 | 升级 `toolchain` 补丁版本时须同步更新三个 `go.mod` 与 `ci.yml` 中三处 `go-version-input`；若 `govulncheck-action` 升级改变内嵌 `setup-go` 语义，另立 ADR |
+
+## 22. 评审复核补丁：帧流终态守卫与一元 cleanup 不再等待失败日志（2026-12-18）
+
+来源：对 `v1.0.3`（`ecd3696`）之后到 `7ef4764` 的代码评审发现两处低危边界。裁决见 ADR-089；不改 Go API、线协议、选项默认值与预算断言，ADR-086 历史文本保留。
+
+| 项 | 内容 |
+|---|---|
+| 帧流终态守卫（已修） | `finalize` 持锁时先把 `headerErr`/`endErr` 计入 `publishFailures` 再置 `finished`；`timeout`/`abortWith`/`keepaliveIdleExpired`/`keepaliveExpired`/`terminate`/`peerCanceled` 与 `late()` 均检查 `finished`；`metricsEndInfo` 在同一 `mu` 临界区读取 `publishFailures`。`end` 发布失败后迟到的终止路径不再重发 `end` 或追加计数，`StreamEnded` 不会读到终态决定后的变化。帧流上限仍为 3（`headers` 1 + `end` 最多 2，终止路径失败后 `finalize` 仍重试一次），一元仍为 1 |
+| 一元 cleanup 等待范围（已修） | `publishStatus` 返回失败发布错误并在其中计数；`abortWith` 在关闭 `statusPublishDone` 前完成计数（内联 `defer close(done)` 保证异常时也释放），关闭后再写失败 WARN；`finish` 与 `finishSend` 仍在计数后同步写 WARN。`cleanup` 只等发布尝试与计数，不再被慢/阻塞的 `slog` handler 拖住，等待受 NATS 写超时约束；`StreamEnded` 仍读到最终 `PublishFailures` 与终态码 |
+| 测试（已改/新增） | 新增 `TestFinalizeClaimsTerminalState`（`finalize` 失败后依次触发 `timeout`/`abortWith`/`keepaliveIdleExpired`/`keepaliveExpired`/`terminate`/`peerCanceled` 与迟到入站帧，计数保持 1、状态不变、`lateFrames` 递增）；更新 `TestUnaryCleanupWaitsForAbortStatusPublish`，用阻塞日志 writer 钉住「日志被阻塞时 `cleanup` 已完成且 `StreamEnded.PublishFailures=1`、`abortWith` 尚未返回，释放日志后计数仍为 1」 |
+| 文档 | `server_stream.go`/`unary_server.go` 注释、`docs/protocol.md` §12.4、`docs/design.md` §11、`docs/optimization-plan.md` §3.3、`CHANGELOG.md` `[Unreleased]`、ADR-089、本 §22；ADR-085/086/087/088 与 §18/§19/§20/§21 历史文本不改 |
+| 验证 | go1.27.5（`GOTOOLCHAIN=local`）下 `gofmt -l .`、`go vet ./...`、`golangci-lint run ./...`、`go test -race -count=1 ./...`、`TestDocumentationConsistency`、`TestBenchmarkBudgets`（预算断言未放宽）；默认/夜间 `trustlab` 证据仍待版本冻结提交生成 |
+| 剩余/未验证 | CI 修复沿用 `7ef4764` 及其已通过的 run `50233523619`；本次补丁提交后以新 CI run 复核。`v1.0.3` tag/Release/证据、`tools/v1.0.0` 不动；暂不打新 tag |

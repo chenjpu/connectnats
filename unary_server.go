@@ -130,6 +130,8 @@ type serverUnaryCall struct {
 	// handler goroutine can return and enter cleanup while abortWith is still
 	// publishing the status, so cleanup waits on this channel before reporting
 	// StreamEnded; otherwise the callback could read a stale publishFailures.
+	// The channel closes after the publish attempt is counted and before the
+	// failure warning is logged, so a slow log sink never holds the slot.
 	statusPublishDone chan struct{}
 	// publishFailures counts failed terminal status publish attempts,
 	// including a status that still failed after the single ErrMaxPayload retry.
@@ -334,7 +336,9 @@ func (c *serverUnaryCall) finish(handlerErr error) {
 	c.mu.Lock()
 	c.publishedErr = final
 	c.mu.Unlock()
-	c.publishStatus(final)
+	if pubErr := c.publishStatus(final); pubErr != nil {
+		c.opts.logControlPublishFailure(c.streamID, c.spec.Procedure, "status", pubErr)
+	}
 }
 
 // writeStatus publishes one status response: the error code and message as
@@ -375,15 +379,18 @@ func (c *serverUnaryCall) publishStatusMessage(err *connect.Error, withTrailers 
 	return c.conn.PublishMsg(&nats.Msg{Subject: c.respInbox, Header: nats.Header(header), Data: payload})
 }
 
-// publishStatus writes one terminal status. A single-message call has no
-// end-frame channel after its one ErrMaxPayload retry, so a publish failure is
-// logged and counted rather than returned: the call is over either way, and an
-// operator still needs to know the peer never learned why.
-func (c *serverUnaryCall) publishStatus(err *connect.Error) {
-	if pubErr := c.writeStatus(err); pubErr != nil {
+// publishStatus writes one terminal status and records a failed attempt. A
+// single-message call has no end-frame channel after its one ErrMaxPayload
+// retry, so a publish failure is counted rather than returned: the call is over
+// either way, and an operator still needs to know the peer never learned why.
+// The failed publish error is returned so callers choose when to log it;
+// abortWith releases cleanup before writing the warning.
+func (c *serverUnaryCall) publishStatus(err *connect.Error) error {
+	pubErr := c.writeStatus(err)
+	if pubErr != nil {
 		c.publishFailures.Add(1)
-		c.opts.logControlPublishFailure(c.streamID, c.spec.Procedure, "status", pubErr)
 	}
+	return pubErr
 }
 
 // Receive reads the single request message. It never blocks: the payload was
@@ -535,7 +542,9 @@ func (c *serverUnaryCall) finishSend(cause error) error {
 	}
 	c.mu.Unlock()
 	if write {
-		c.publishStatus(pending)
+		if pubErr := c.publishStatus(pending); pubErr != nil {
+			c.opts.logControlPublishFailure(c.streamID, c.spec.Procedure, "status", pubErr)
+		}
 	}
 	return cause
 }
@@ -616,8 +625,17 @@ func (c *serverUnaryCall) abortWith(err *connect.Error) {
 	c.cancel()
 	c.mu.Unlock()
 
-	defer close(done)
-	c.publishStatus(err)
+	// Close done as soon as the publish attempt has been counted, before
+	// logging, so cleanup waits for the publish and not for a slow log sink.
+	// The deferred close still covers a panic in writeStatus, which would
+	// otherwise leave cleanup waiting forever.
+	pubErr := func() error {
+		defer close(done)
+		return c.publishStatus(err)
+	}()
+	if pubErr != nil {
+		c.opts.logControlPublishFailure(c.streamID, c.spec.Procedure, "status", pubErr)
+	}
 }
 
 // cleanup unregisters the call, cancels the handler context, and releases the
@@ -625,12 +643,14 @@ func (c *serverUnaryCall) abortWith(err *connect.Error) {
 func (c *serverUnaryCall) cleanup() {
 	c.cleanupOnce.Do(func() {
 		// abortWith may still be publishing the status it chose before canceling
-		// the handler. Wait for it so StreamEnded observes the final count.
-		// cleanup only runs from the handler goroutine's defer and abortWith
-		// closes the channel from its own goroutine, so the wait cannot
-		// deadlock. The accepted cost is that under connection backpressure
-		// unregistering and releasing the concurrency slot wait for the publish
-		// to return (bounded by the NATS write timeout).
+		// the handler. Wait for that publish attempt and its failure count (not
+		// the warning log, which abortWith writes after releasing this wait) so
+		// StreamEnded observes the final count. cleanup only runs from the
+		// handler goroutine's defer and abortWith closes the channel from its
+		// own goroutine, so the wait cannot deadlock. The accepted cost is that
+		// under connection backpressure unregistering and releasing the
+		// concurrency slot wait for the publish to return (bounded by the NATS
+		// write timeout); a slow or blocked log handler does not extend it.
 		c.mu.Lock()
 		statusDone := c.statusPublishDone
 		c.mu.Unlock()

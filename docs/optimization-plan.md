@@ -103,6 +103,8 @@
 
 2026-12-16（ADR-086）：明确 `PublishFailures` 计的是失败的终态发布尝试次数而非失败的帧：一次尝试（含单次 `ErrMaxPayload` 降级重试）失败计 1；同一 `end` 帧在 `abortWith`/`timeout`/`keepaliveIdleExpired` 失败后由 `finalize` 重试仍失败会计 2，因此帧流单次调用最多 3（`headers` 1 + `end` 2），一元最多 1；`TestMetricsPublishFailuresCountsFailedAttempts` 钉住该口径。
 
+2026-12-18（ADR-089）：补齐帧流终态守卫：`finalize` 在锁内先计数再置 `finished`，迟到的终止/入站路径不再重发 `end` 或追加 `PublishFailures`，`metricsEndInfo` 在锁内读取计数；一元 `abortWith` 在计数后先关闭 `statusPublishDone` 再写失败 WARN，`cleanup` 不再等待慢日志 handler。上限口径与预算断言不变。
+
 ### 3.4 profile 复核后的性能候选（2026-12-14）
 
 1.0.0 发布后对「本机 `example/server` + dev NATS」的 100 并发压测抓了 30 秒 CPU profile 与一次堆采样（ADR-073）。结论是库本身没有热点：服务端 `connectnats` 合计 13.9%（最大单项是 protobuf 序列化 3.5%），客户端 9.3%，用户态 mutex 竞争 ≤1.2%。有量级收益的只有下面两项，都属于「改一次、收益可测、但当前不划算」，因此只登记不排期。

@@ -106,7 +106,10 @@ type serverStream struct {
 	// finished reports that finalize has made its terminal decision and is
 	// releasing the stream. watchContext must then leave the state alone: the
 	// cancel in cleanup is bookkeeping, not a reason to overwrite the outcome
-	// with Canceled when the end frame could not be published.
+	// with Canceled when the end frame could not be published. Late abort,
+	// timeout, keepalive, and inbound paths observe finished too, so none of
+	// them can publish another end frame or change the publish-failure count
+	// after the terminal decision.
 	finished bool
 	// protocolErrors counts the local violations that terminated this stream.
 	protocolErrors int
@@ -276,7 +279,7 @@ func (s *serverStream) watchContext() {
 // locally; the handler's blocked calls report the context error.
 func (s *serverStream) timeout() {
 	s.mu.Lock()
-	if s.endSent || s.terminating != nil {
+	if s.finished || s.endSent || s.terminating != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -391,13 +394,13 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 	}
 }
 
-// late reports whether the call already published its end frame or is
-// terminating. The check is the gate for every inbound frame, so a late frame
-// cannot alter a call that is already over.
+// late reports whether the call already published its end frame, made its
+// terminal decision, or is terminating. The check is the gate for every
+// inbound frame, so a late frame cannot alter a call that is already over.
 func (s *serverStream) late() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.endSent || s.terminating != nil
+	return s.finished || s.endSent || s.terminating != nil
 }
 
 // mergeConsumed advances the send window from a Connect-Consumed value and
@@ -755,7 +758,7 @@ func (s *serverStream) publishRawLocked(subject string, frame *frame, payload []
 // silent abort.
 func (s *serverStream) terminate(err error) {
 	s.mu.Lock()
-	switched := s.terminating == nil && !s.endSent
+	switched := !s.finished && s.terminating == nil && !s.endSent
 	if switched {
 		s.terminating = connectErrorOf(err)
 		if isProtocolViolation(err) {
@@ -774,7 +777,7 @@ func (s *serverStream) terminate(err error) {
 // sent: the client is gone.
 func (s *serverStream) peerCanceled() {
 	s.mu.Lock()
-	if s.terminating == nil && !s.endSent {
+	if !s.finished && s.terminating == nil && !s.endSent {
 		s.terminating = context.Canceled
 		s.aborted = true
 		s.cancel()
@@ -794,7 +797,7 @@ func (s *serverStream) peerCanceled() {
 // cancel and overwrite the code the caller sees in Metrics.
 func (s *serverStream) abortWith(err *connect.Error) {
 	s.mu.Lock()
-	if s.endSent || s.terminating != nil {
+	if s.finished || s.endSent || s.terminating != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -832,8 +835,12 @@ func (s *serverStream) finalize(handlerErr error) {
 			endErr = s.publishEndLocked(final, trailer)
 			attemptedEnd = true
 		}
+		s.countControlPublishFailure(headerErr)
+		s.countControlPublishFailure(endErr)
 		// Claim the terminal state before cleanup cancels the context, so
-		// watchContext cannot relabel a failed end publish as Canceled.
+		// watchContext cannot relabel a failed end publish as Canceled. The
+		// failure counts are taken under mu before finished becomes visible,
+		// so a late abort or timeout sees finished and adds nothing.
 		s.finished = true
 		s.mu.Unlock()
 		if attemptedEnd {
@@ -841,8 +848,6 @@ func (s *serverStream) finalize(handlerErr error) {
 				s.opts.logDroppedMetadata(s.streamID, s.spec.Procedure, "trailer", entry.name, entry.reason)
 			}
 		}
-		s.countControlPublishFailure(headerErr)
-		s.countControlPublishFailure(endErr)
 		s.logControlPublishFailure("headers", headerErr)
 		s.logControlPublishFailure("end", endErr)
 		s.cleanup()
@@ -851,10 +856,11 @@ func (s *serverStream) finalize(handlerErr error) {
 
 // countControlPublishFailure records a headers or end frame that never reached
 // the peer, including an end frame that still failed after the single
-// ErrMaxPayload retry in publishEndLocked. Callers whose termination can race
-// with the handler's cleanup call it while holding mu, so StreamEnded cannot
-// snapshot publishFailures before the failure is counted. The call is over
-// either way, so the failure is counted rather than returned.
+// ErrMaxPayload retry in publishEndLocked. Callers count while holding mu, and
+// finalize counts before it sets finished; every later termination path leaves
+// a finished stream alone. StreamEnded therefore cannot snapshot a stale or
+// post-release count. The call is over either way, so the failure is counted
+// rather than returned.
 func (s *serverStream) countControlPublishFailure(err error) {
 	if err != nil {
 		s.publishFailures.Add(1)
@@ -953,9 +959,10 @@ func (s *serverStream) metricsEndInfo() StreamMetrics {
 		startedAt:      s.startedAt,
 	}
 	snapshot.pendingMessages, snapshot.pendingBytes = s.recv.countLocked()
+	publishFailures := s.publishFailures.Load()
 	s.mu.Unlock()
 	info := snapshot.apply(s.metricsInfo())
-	info.PublishFailures = saturateInt(s.publishFailures.Load())
+	info.PublishFailures = saturateInt(publishFailures)
 	return info
 }
 
@@ -1002,7 +1009,7 @@ func (s *serverStream) sendKeepalivePing() error {
 // presumed dead, so publishing would only add traffic for nobody.
 func (s *serverStream) keepaliveExpired() {
 	s.mu.Lock()
-	if !s.endSent && s.terminating == nil {
+	if !s.finished && !s.endSent && s.terminating == nil {
 		s.terminating = context.Canceled
 		s.aborted = true
 		s.cancel()
@@ -1018,7 +1025,7 @@ func (s *serverStream) keepaliveExpired() {
 func (s *serverStream) keepaliveIdleExpired() {
 	s.mu.Lock()
 	var publishErr error
-	if !s.endSent && s.terminating == nil {
+	if !s.finished && !s.endSent && s.terminating == nil {
 		s.terminating = context.DeadlineExceeded
 		publishErr = s.publishEndLocked(errorf(
 			connect.CodeDeadlineExceeded,

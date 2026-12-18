@@ -54,6 +54,71 @@ func TestLateFrameAfterEndIsDropped(t *testing.T) {
 	}
 }
 
+// TestFinalizeClaimsTerminalState is the late-termination half of the same
+// boundary: once finalize has decided the stream is over, even a failed end
+// publish (endSent false, terminating nil) must keep every later termination
+// and inbound path out. Otherwise a late abort, timeout, or keepalive could
+// publish another end and add to publishFailures after StreamEnded already
+// reported the count.
+func TestFinalizeClaimsTerminalState(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	stream := &serverStream{
+		conn:           conn,
+		opts:           &options{},
+		service:        &Service{},
+		info:           &connect.CallInfo{},
+		streamID:       "finalize-claims-terminal",
+		spec:           connect.Spec{Procedure: testPingProcedure},
+		respInbox:      "",
+		headersFlushed: true,
+		queue:          newFrameQueue(1),
+		ctx:            context.Background(),
+		cancel:         func() {},
+	}
+	stream.cond = sync.NewCond(&stream.mu)
+	stream.finalize(nil)
+	if got := stream.publishFailures.Load(); got != 1 {
+		t.Fatalf("publishFailures after finalize = %d, want 1", got)
+	}
+	if got := stream.metricsEndInfo().PublishFailures; got != 1 {
+		t.Fatalf("metricsEndInfo PublishFailures = %d, want 1", got)
+	}
+
+	stream.timeout()
+	stream.abortWith(errorf(connect.CodeUnavailable, "server is shutting down"))
+	stream.keepaliveIdleExpired()
+	stream.keepaliveExpired()
+	stream.terminate(errorf(connect.CodeInternal, "late protocol error"))
+	stream.peerCanceled()
+
+	if got := stream.publishFailures.Load(); got != 1 {
+		t.Fatalf("late termination changed publishFailures to %d, want 1", got)
+	}
+	if got := stream.metricsEndInfo().PublishFailures; got != 1 {
+		t.Fatalf("late termination changed StreamEnded PublishFailures to %d, want 1", got)
+	}
+	if got := stream.protocolErrors; got != 0 {
+		t.Fatalf("late protocol failure counted as a protocol error: %d", got)
+	}
+	if stream.endSent || stream.terminating != nil || !stream.finished {
+		t.Fatalf("late termination changed terminal state: endSent=%v terminating=%v finished=%v",
+			stream.endSent, stream.terminating, stream.finished)
+	}
+
+	header := map[string][]string{
+		headerFrame: {frameMsg.String()},
+		headerSeq:   {"1"},
+	}
+	before := stream.lateFrames.Load()
+	if stream.handleInbound(&nats.Msg{Header: nats.Header(header), Data: []byte("late")}) {
+		t.Fatal("a frame after finalize kept the reader alive")
+	}
+	if got := stream.lateFrames.Load(); got != before+1 {
+		t.Fatalf("lateFrames = %d, want %d", got, before+1)
+	}
+}
+
 // TestEndPublishFailureIsLoggedAndCounted is E-6's second half: a terminal frame
 // that cannot be published is no longer silent. The call still ends; the
 // warning and the counter explain why the peer saw no end frame.

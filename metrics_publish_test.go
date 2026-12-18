@@ -177,8 +177,8 @@ func TestMetricsPublishFailuresUnaryCall(t *testing.T) {
 }
 
 // blockingLogWriter stops a log write until release is closed, pinning the
-// window in which abortWith has counted a failed status publish but has not
-// returned yet.
+// window after abortWith has counted a failed status publish and released
+// cleanup but before its warning is written.
 type blockingLogWriter struct {
 	entered chan struct{}
 	release chan struct{}
@@ -193,8 +193,9 @@ func (w *blockingLogWriter) Write(p []byte) (int, error) {
 
 // TestUnaryCleanupWaitsForAbortStatusPublish covers the abortWith/cleanup
 // race: the handler goroutine may enter cleanup immediately after the context
-// is canceled, while abortWith is still publishing (and possibly logging) the
-// status. StreamEnded must wait for that publish so the count is not stale.
+// is canceled, while abortWith is still publishing the status. StreamEnded
+// must wait for that publish so the count is final, and must not wait for the
+// failure warning: a blocked log sink cannot hold the concurrency slot.
 func TestUnaryCleanupWaitsForAbortStatusPublish(t *testing.T) {
 	t.Parallel()
 	recorder := newMetricsRecorder()
@@ -225,25 +226,11 @@ func TestUnaryCleanupWaitsForAbortStatusPublish(t *testing.T) {
 	}()
 	select {
 	case <-cleaned:
-		t.Fatal("cleanup finished before abortWith's status publish completed")
-	case <-time.After(50 * time.Millisecond):
-	}
-	if _, ended, _ := recorder.snapshot(); len(ended) != 0 {
-		t.Fatalf("StreamEnded ran before the status publish completed: %+v", ended)
-	}
-
-	close(writer.release)
-	select {
-	case <-aborted:
 	case <-time.After(5 * time.Second):
-		t.Fatal("abortWith did not return after the log was released")
+		t.Fatal("cleanup waited for the blocked publish-failure log")
 	}
-	select {
-	case <-cleaned:
-	case <-time.After(5 * time.Second):
-		t.Fatal("cleanup did not return after the status publish completed")
-	}
-
+	// The publish failure was counted before cleanup unblocked, even though
+	// abortWith itself is still stuck writing the warning.
 	_, ended, _ := recorder.snapshot()
 	if len(ended) != 1 {
 		t.Fatalf("StreamEnded calls = %d, want 1", len(ended))
@@ -253,5 +240,23 @@ func TestUnaryCleanupWaitsForAbortStatusPublish(t *testing.T) {
 	}
 	if got := connect.CodeOf(ended[0].err); got != connect.CodeUnavailable {
 		t.Fatalf("StreamEnded error code = %v, want unavailable", got)
+	}
+	select {
+	case <-aborted:
+		t.Fatal("abortWith returned before its log write completed")
+	default:
+	}
+
+	close(writer.release)
+	select {
+	case <-aborted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("abortWith did not return after the log was released")
+	}
+	if got := call.publishFailures.Load(); got != 1 {
+		t.Fatalf("publishFailures after late log = %d, want 1", got)
+	}
+	if _, ended, _ := recorder.snapshot(); len(ended) != 1 {
+		t.Fatalf("StreamEnded calls after late log = %d, want 1", len(ended))
 	}
 }
