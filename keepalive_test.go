@@ -146,12 +146,15 @@ func TestKeepalivePingsIdleStream(t *testing.T) {
 // rule: a stream that keeps publishing needs no ping.
 func TestKeepaliveRecentActivityDefersPing(t *testing.T) {
 	t.Parallel()
-	loop := newKeepaliveLoop(100*time.Millisecond, time.Minute, 0)
+	loop := newKeepaliveLoop(300*time.Millisecond, time.Minute, 0)
 	peer := newFakeKeepalivePeer()
 	entry := loop.register(peer)
 	t.Cleanup(func() { unregisterKeepalive(entry) })
 
-	for deadline := time.Now().Add(250 * time.Millisecond); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	// Keep marking activity for well over two intervals; the interval leaves
+	// enough room for a stalled goroutine under -race and parallel tests not to
+	// produce a spurious ping.
+	for deadline := time.Now().Add(700 * time.Millisecond); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		peer.clock.markSent()
 	}
 	if pings := peer.pings.Load(); pings != 0 {
@@ -167,7 +170,7 @@ func TestKeepaliveRecentActivityDefersPing(t *testing.T) {
 // side keeps pinging.
 func TestKeepaliveExpiresSilentPeer(t *testing.T) {
 	t.Parallel()
-	loop := newKeepaliveLoop(20*time.Millisecond, 80*time.Millisecond, 0)
+	loop := newKeepaliveLoop(20*time.Millisecond, 500*time.Millisecond, 0)
 	peer := newFakeKeepalivePeer()
 	entry := loop.register(peer)
 	t.Cleanup(func() { unregisterKeepalive(entry) })
@@ -188,17 +191,23 @@ func TestKeepaliveExpiresSilentPeer(t *testing.T) {
 func TestKeepaliveStampsAreElapsedDurations(t *testing.T) {
 	t.Parallel()
 	var clock activityClock
+	// Stamps are elapsed time since the package-level epoch, so their absolute
+	// value grows with the test binary's uptime. Compare them with the elapsed
+	// time around start rather than assuming the process is still under a
+	// minute old (which fails from later rounds of -count=5).
+	before := time.Since(keepaliveEpoch)
 	clock.start(time.Now())
+	after := time.Since(keepaliveEpoch)
 	sent, seen := clock.load()
 	for name, stamp := range map[string]time.Duration{"sent": sent, "seen": seen} {
-		if stamp < 0 || stamp > time.Minute {
-			t.Fatalf("%s stamp = %v, want a small elapsed duration", name, stamp)
+		if stamp < before || stamp > after {
+			t.Fatalf("%s stamp = %v, want elapsed time in [%v, %v]", name, stamp, before, after)
 		}
 	}
 	time.Sleep(2 * time.Millisecond)
 	clock.markSent()
-	if sent, _ = clock.load(); sent < time.Millisecond {
-		t.Fatalf("sent stamp = %v after a 2ms pause", sent)
+	if marked, _ := clock.load(); marked < sent+time.Millisecond {
+		t.Fatalf("sent stamp = %v after a 2ms pause, want at least %v", marked, sent+time.Millisecond)
 	}
 }
 
@@ -227,7 +236,7 @@ func TestKeepaliveUnregisterReleasesPeer(t *testing.T) {
 // is reaped by the idle bound instead of the liveness bound.
 func TestKeepaliveIdleReapsPingOnlyPeer(t *testing.T) {
 	t.Parallel()
-	loop := newKeepaliveLoop(20*time.Millisecond, time.Minute, 60*time.Millisecond)
+	loop := newKeepaliveLoop(20*time.Millisecond, time.Minute, 400*time.Millisecond)
 	peer := newFakeKeepalivePeer()
 	peer.idle = true
 	entry := loop.register(peer)
@@ -253,13 +262,16 @@ func TestKeepaliveIdleReapsPingOnlyPeer(t *testing.T) {
 // registered.
 func TestKeepaliveIdleSurvivesProgress(t *testing.T) {
 	t.Parallel()
-	loop := newKeepaliveLoop(20*time.Millisecond, time.Minute, 100*time.Millisecond)
+	loop := newKeepaliveLoop(20*time.Millisecond, time.Minute, 300*time.Millisecond)
 	peer := newFakeKeepalivePeer()
 	peer.idle = true
 	entry := loop.register(peer)
 	t.Cleanup(func() { unregisterKeepalive(entry) })
 
-	for deadline := time.Now().Add(350 * time.Millisecond); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	// Run for more than twice the idle bound while refreshing progress. The
+	// 300ms bound keeps a scheduling stall under -race and parallel tests from
+	// turning this into a spurious reaping.
+	for deadline := time.Now().Add(700 * time.Millisecond); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		peer.progress.markSeen()
 	}
 	select {

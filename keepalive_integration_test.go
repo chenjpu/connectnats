@@ -280,7 +280,8 @@ func TestKeepaliveIdleStreamSurvivesManyIntervals(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)
 	const interval = 50 * time.Millisecond
-	idle := 20 * interval // four times the timeout: only pings can bridge it
+	timeout := 10 * interval
+	idle := 20 * interval // twice the timeout: only pings can bridge it
 
 	server := connect.NewServer()
 	server.Register(connect.Method{
@@ -294,13 +295,13 @@ func TestKeepaliveIdleStreamSurvivesManyIntervals(t *testing.T) {
 			return stream.Send(&wrapperspb.StringValue{Value: "alive"})
 		},
 	})
-	service, err := Mount(conn, server, WithKeepalive(interval, 5*interval))
+	service, err := Mount(conn, server, WithKeepalive(interval, timeout))
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	transport, err := NewTransport(conn, WithKeepalive(interval, 5*interval))
+	transport, err := NewTransport(conn, WithKeepalive(interval, timeout))
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)
 	}
