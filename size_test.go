@@ -135,8 +135,10 @@ func TestMountWarnsAboutUnboundedMemoryBudget(t *testing.T) {
 			wants: "unbounded",
 		},
 		{
-			name:  "byte-only window",
-			opts:  []Option{WithWindow(0), WithStreamMaxBytes(2 << 30), WithMaxConcurrentCalls(4)},
+			name: "byte-only window",
+			// 1 GiB fits in a 32-bit int; four calls still exceed the warning
+			// threshold, so the byte-only branch runs on every architecture.
+			opts:  []Option{WithWindow(0), WithStreamMaxBytes(1 << 30), WithMaxConcurrentCalls(4)},
 			wants: "memory budget",
 		},
 	}

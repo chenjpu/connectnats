@@ -29,6 +29,11 @@ jobs:
           go-version-file: go.mod
       - run: go build ./...
       - run: go vet ./...
+      # The library supports 32-bit platforms; vet compiles the package and
+      # its tests for 386 without executing them (CGO is off so no 32-bit C
+      # toolchain is needed), catching untyped constants that overflow int
+      # even though the test job runs on amd64.
+      - run: CGO_ENABLED=0 GOARCH=386 go vet .
 
   test:
     runs-on: ubuntu-latest

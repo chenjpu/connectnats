@@ -961,3 +961,18 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 文档 | `server_stream.go`/`unary_server.go` 注释、`docs/protocol.md` §12.4、`docs/design.md` §11、`docs/optimization-plan.md` §3.3、`CHANGELOG.md` `[Unreleased]`、ADR-089、本 §22；ADR-085/086/087/088 与 §18/§19/§20/§21 历史文本不改 |
 | 验证 | go1.27.5（`GOTOOLCHAIN=local`）下 `gofmt -l .`、`go vet ./...`、`golangci-lint run ./...`、`go test -race -count=1 ./...`、`TestDocumentationConsistency`、`TestBenchmarkBudgets`（预算断言未放宽）；默认/夜间 `trustlab` 证据仍待版本冻结提交生成 |
 | 剩余/未验证 | CI 修复沿用 `7ef4764` 及其已通过的 run `50233523619`；本次补丁提交后以新 CI run 复核。`v1.0.3` tag/Release/证据、`tools/v1.0.0` 不动；暂不打新 tag |
+
+## 23. 评审测试缺陷修复：32 位常量溢出、32 位编译门禁与覆盖率补齐（2026-12-18）
+
+来源：最新一轮评审提出的 T1、T2、T3，均属测试、CI 门禁与覆盖率问题，不影响库功能结论。裁决见 ADR-090；不改 Go API、线协议、选项默认值与预算断言，ADR-086/089 与 §18–§22 历史文本保留。
+
+| 项 | 内容 |
+|---|---|
+| T1 keepalive 时间断言（已修，复验通过） | `5b9fe61` 已把 `TestKeepaliveStampsAreElapsedDurations` 的上界从固定 `time.Minute` 改为 `clock.start` 前后的 `time.Since(keepaliveEpoch)`，避免 `t.Parallel()` 在长进程后续轮次失败；本次复核未再改断言，`go test -count=5 -shuffle=on -run '^TestKeepaliveStampsAreElapsedDurations$' .` 通过 |
+| T2 32 位常量溢出（已修） | `size_test.go` 的 `WithStreamMaxBytes(2 << 30)` 在 32 位 `int` 溢出，`GOARCH=386 go vet .` 报 `cannot use 2 << 30 ... (overflows)`。`TestMountWarnsAboutUnboundedMemoryBudget` 的 byte-only 子项改为 `1 << 30`（1 GiB）并保留 `WithMaxConcurrentCalls(4)`：4 GiB 上界仍超过 `memoryBudgetWarnBytes`，无需 build tag 或按 `IntSize` 分支，所有架构均编译并保留该测试意图 |
+| CI 32 位编译门禁（已加） | `.github/workflows/ci.yml` 的 `build` job 新增 `CGO_ENABLED=0 GOARCH=386 go vet .`：`go vet` 编译包与测试但不执行 386 测试二进制；`CGO_ENABLED=0` 使 ubuntu-latest 无需 32 位 gcc/libc；既有 amd64 build/vet、test、lint、vuln、tools、examples job 不变 |
+| T3 覆盖率与注释（已补） | 客户端 `client_stream.go` 的 `keepaliveIdle`/`keepaliveIdleExpired` 注释明确「设计上不会被调用（never called by design）」，保持空实现与 `keepalivePeer` 接口。新增 `TestTransportShutdownWaitsForPendingSetup`（pending 预约使无 deadline 的 `Shutdown` 等待，`abandon` 后走 `FlushTimeout` 并正常返回）、`TestTransportShutdownHonorsContextWhilePending`（已取消与 50ms 超时 ctx，覆盖 `flushShutdown` 早退与 `FlushWithContext`）、`TestTransportShutdownWithClosedConnection`（连接已关闭时跳过 flush）、`TestMapPublishError`（`ErrMaxPayload`、`ErrHeadersNotSupported`、`ErrConnectionClosed`、`ErrConnectionDraining` 与兜底分支的 code/message/cause） |
+| 覆盖结果（amd64） | `go test -coverprofile`：`Transport.Shutdown` 41.7% → 83.3%、`flushShutdown` 66.7% → 100%、`mapPublishError` 40% → 100%；`Shutdown` 剩余未覆盖仅为 `ctx.Done` 与 `drained` 同时完成的等价分支（成功与 ctx 错误两条主路径均已覆盖）。客户端 `keepaliveIdle`/`keepaliveIdleExpired` 仍为 0%，为空实现且注释说明设计上不会调用 |
+| 文档 | `client_stream.go` 注释、`.github/workflows/ci.yml` 注释与步骤、`size_test.go`、`transport_close_test.go`、`unary_publish_test.go`、`CHANGELOG.md` `[Unreleased]`、ADR-090、本 §23；`v1.0.3` 的 tag/Release/历史证据与历史文档文本不改 |
+| 验证 | go1.27.5 下 `gofmt -l .`、`go vet ./...`、`golangci-lint run ./...`、`go test -race -count=1 ./...`、`TestDocumentationConsistency`、`TestBenchmarkBudgets`（预算断言未放宽）；`CGO_ENABLED=0 GOARCH=386 go vet .`（Windows 与 WSL）；默认/夜间 `trustlab` 证据仍待版本冻结提交生成 |
+| 剩余/未验证 | CI 新 run 待推送后复核；`Shutdown` 的「ctx 与 drain 同时完成」等价竞态分支未单测；已知限制不变（`Shutdown` 不排空、C6、P1-01、无调用方身份、资源上界默认关闭）；`tools/v1.0.0` 不动，暂不打新 tag |

@@ -434,3 +434,68 @@ func TestUnaryConcurrentSendIsRejected(t *testing.T) {
 		t.Fatalf("first Send: %v", err)
 	}
 }
+
+// TestMapPublishError pins the translation of NATS publish failures into
+// connect codes, messages, and causes.
+func TestMapPublishError(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		err     error
+		code    connect.Code
+		message string
+	}{
+		{
+			name:    "max payload",
+			err:     nats.ErrMaxPayload,
+			code:    connect.CodeResourceExhausted,
+			message: "message exceeds the NATS maximum payload",
+		},
+		{
+			name:    "headers unsupported",
+			err:     nats.ErrHeadersNotSupported,
+			code:    connect.CodeUnimplemented,
+			message: "the NATS server does not support headers",
+		},
+		{
+			name:    "connection closed",
+			err:     nats.ErrConnectionClosed,
+			code:    connect.CodeUnavailable,
+			message: "NATS connection closed",
+		},
+		{
+			name:    "connection draining",
+			err:     nats.ErrConnectionDraining,
+			code:    connect.CodeUnavailable,
+			message: "NATS connection closed",
+		},
+		{
+			name:    "other",
+			err:     errors.New("boom"),
+			code:    connect.CodeUnavailable,
+			message: "publish message: boom",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			got := mapPublishError(testCase.err)
+			if got == nil {
+				t.Fatal("mapPublishError returned nil")
+			}
+			var connectErr *connect.Error
+			if !errors.As(got, &connectErr) {
+				t.Fatalf("mapped error %T is not a *connect.Error", got)
+			}
+			if connectErr.Code() != testCase.code {
+				t.Fatalf("code = %v, want %v", connectErr.Code(), testCase.code)
+			}
+			if connectErr.Message() != testCase.message {
+				t.Fatalf("message = %q, want %q", connectErr.Message(), testCase.message)
+			}
+			if !errors.Is(got, testCase.err) {
+				t.Fatalf("mapped error does not preserve cause %v", testCase.err)
+			}
+		})
+	}
+}

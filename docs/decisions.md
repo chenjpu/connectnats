@@ -2863,3 +2863,28 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **后果与复查条件**：两处都是低危边界修正，不改 Go API、线协议、选项默认值或预算断言；`TestBenchmarkBudgets` 的 52 allocs/op、5000 B 上限不变。若未来把失败 WARN 改为异步日志或调整终态发布路径的计数口径，应另立 ADR 并同步字段注释与 `protocol.md`/`design.md`。
 
 **证据**：`TestFinalizeClaimsTerminalState`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestMetricsPublishFailures*`、`TestLateFrameAfterEndIsDropped` 与 `TestDocumentationConsistency`；本地在 go1.27.5 下通过定向测试与既有门禁，详见本次提交与 `code-review-tracker.md` §22。
+
+---
+
+## ADR-090 评审测试缺陷修复：32 位常量溢出、32 位编译门禁与覆盖率补齐
+
+**背景**：最新一轮评审提出三处测试、门禁与覆盖率问题，均不改变库功能结论。①（T1）`TestKeepaliveStampsAreElapsedDurations` 曾把相对包级 `keepaliveEpoch` 的已过时间与固定 `time.Minute` 比较，`t.Parallel()` 在整套测试运行超过一分钟后（如 `-count=5` 的后续轮次）会失败；`5b9fe61` 已把断言改为与 `clock.start` 前后的 `time.Since(keepaliveEpoch)` 比较，并检查 `markSent` 推进了时间戳，本次复核当前代码已是该相对断言。②（T2）`size_test.go` 的 `WithStreamMaxBytes(2 << 30)` 在 32 位 `int` 溢出，库在 linux/386 可编译但测试包编译失败；CI 只跑 amd64，未发现。③（T3）覆盖率统计显示 `Transport.Shutdown` 41.7%、`flushShutdown` 66.7%、`mapPublishError` 40%，客户端 `keepaliveIdle`/`keepaliveIdleExpired` 为空实现；后两者注释已在 `8543593`/`497bb12` 说明客户端不会调度空闲检查，但 `Shutdown`/`flushShutdown`/`mapPublishError` 的等待、超时与错误映射分支缺少直接回归用例。
+
+**决定**：
+
+1. **T1 保持相对时间断言并复验**：不修改已正确的断言；以 `go test -count=5 -shuffle=on -run '^TestKeepaliveStampsAreElapsedDurations$' .` 与全量回归复核。后续 keepalive 时间戳断言必须相对 `keepaliveEpoch` 或同一测试内的 `time.Since`，不得假设测试进程存活时间。
+2. **T2 消除 32 位测试常量溢出**：`TestMountWarnsAboutUnboundedMemoryBudget` 的 byte-only 子项改用 `WithStreamMaxBytes(1 << 30)`（1 GiB，在 32 位 `int` 内）并保留 `WithMaxConcurrentCalls(4)`；最坏上界 4 GiB 仍超过 `memoryBudgetWarnBytes`（1 GiB），测试意图不变且无需 build tag。不修改库 API、线协议与选项行为。
+3. **CI 新增 32 位编译检查**：`.github/workflows/ci.yml` 的 `build` job 增加 `CGO_ENABLED=0 GOARCH=386 go vet .`；`go vet` 会编译包与测试但不执行 386 测试二进制，`CGO_ENABLED=0` 避免 ubuntu-latest 交叉编译依赖 32 位 gcc/libc。既有 amd64 build/vet、test、lint、vuln、tools 与 examples job 不变。
+4. **T3 补齐覆盖率与注释**：`client_stream.go` 的 `keepaliveIdle`/`keepaliveIdleExpired` 注释明确为设计上不会被调用（never called by design），继续保持空实现以满足 `keepalivePeer`。新增 `TestTransportShutdownWaitsForPendingSetup`（pending 预约阻塞 `Shutdown`，无 deadline 时走 `FlushTimeout`，`abandon` 后正常返回）、`TestTransportShutdownHonorsContextWhilePending`（已取消与超时 ctx 的返回，覆盖 `flushShutdown` 早退与 `FlushWithContext`）、`TestTransportShutdownWithClosedConnection`（连接已关闭时跳过 flush 并释放池订阅）和 `TestMapPublishError`（`ErrMaxPayload`、`ErrHeadersNotSupported`、`ErrConnectionClosed`/`ErrConnectionDraining` 与兜底分支的 code、message 与 cause）。不改变 `Shutdown` 不排空的已知限制，不新增生产代码路径。
+5. **文档与证据节奏**：追加本 ADR、`docs/code-review-tracker.md` §23 与 `CHANGELOG.md` `[Unreleased]`；`docs/decisions.md` 只追加，历史 ADR 与既有 tracker 文本不改。`v1.0.3` 的 tag、Release、历史证据与 `tools/v1.0.0` 不动，暂不打新 tag；下次版本冻结提交再跑默认与夜间 `trustlab` 证据。
+
+**已否决**：
+
+- **给 `size_test.go` 加 `//go:build !386 && !arm` 或按 `strconv.IntSize` 分支**：测试只需在 32 位也能表达「大字节预算触发告警」；直接用 1 GiB 常量更简单，且保留 32 位下的测试编译覆盖，无需按平台跳过或分叉。
+- **CI 执行 `GOARCH=386 go test .`**：32 位测试执行需要 32 位工具链或模拟环境，成本与收益不成比例；本项目只要求 32 位可编译，`go vet` 编译测试包足以抓住常量溢出与构建错误。
+- **为 `Transport.Shutdown` 未覆盖的「ctx 与 drain 同时完成」竞态分支加生产钩子或压力循环**：该分支返回成功或 ctx 错误两条主路径均已覆盖，二者同时就绪时按文档「完成优先」处理，语义等价；不引入生产钩子或 flaky 循环。
+- **把 `keepaliveIdle`/`keepaliveIdleExpired` 从客户端类型删除或改为 panic**：客户端通过 `keepalivePeer` 接口注册到 keepalive loop，空实现是接口要求；panic 会在未来误装配时扩大故障面，注释已写明设计边界。
+
+**后果与复查条件**：仅测试、CI 与注释变化，不改 Go API、线协议、选项默认值与预算断言；`TestBenchmarkBudgets` 的 52 allocs/op、5000 B 上限不变。amd64 覆盖率（`go test -coverprofile`）：`Transport.Shutdown` 41.7% → 83.3%、`flushShutdown` 66.7% → 100%、`mapPublishError` 40% → 100%（`Shutdown` 剩余未覆盖为 ctx 与 drain 同时完成的等价分支）；客户端两个空实现仍为 0%，由注释说明设计上不会调用。若未来把 32 位列为运行时支持目标，应把 `GOARCH=386 go test` 纳入 CI；若新增客户端 keepalive 调用路径，必须同步实现而非依赖空桩。
+
+**证据**：`TestKeepaliveStampsAreElapsedDurations`（`-count=5 -shuffle=on`）、`TestMountWarnsAboutUnboundedMemoryBudget`、`TestTransportShutdownEndsCalls`、`TestTransportShutdownWaitsForPendingSetup`、`TestTransportShutdownHonorsContextWhilePending`、`TestTransportShutdownWithClosedConnection`、`TestMapPublishError`；`CGO_ENABLED=0 GOARCH=386 go vet .` 在本机 go1.27.5 与 WSL 均通过；`docs/code-review-tracker.md` §23；提交后以新 CI run 复核。

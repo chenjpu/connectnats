@@ -16,11 +16,13 @@ package connectnats
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"github.com/chenjpu/connectnats/internal/natstest"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -237,4 +239,134 @@ func TestTransportCloseRacesNewCalls(t *testing.T) {
 	eventually(t, 5*time.Second, "subscriptions to return to the baseline", func() bool {
 		return conn.NumSubscriptions() == baseline-1
 	})
+}
+
+// newShutdownTransport returns a Transport on a fresh NATS server and closes
+// it in cleanup so a failed assertion cannot leak the pool subscription.
+func newShutdownTransport(t *testing.T) *Transport {
+	t.Helper()
+	conn, _ := natstest.RunServer(t)
+	transport, err := NewTransport(conn)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+	return transport
+}
+
+// TestTransportShutdownWaitsForPendingSetup pins the graceful bounded-wait
+// path: a reservation that has not attached yet keeps Shutdown waiting even
+// after beginClose has marked the transport closed, and releasing the
+// reservation lets an unbounded Shutdown finish and flush without a deadline.
+func TestTransportShutdownWaitsForPendingSetup(t *testing.T) {
+	t.Parallel()
+	transport := newShutdownTransport(t)
+	if err := transport.reserve(); err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
+		transport.abandon()
+	}
+	t.Cleanup(release)
+
+	result := make(chan error, 1)
+	go func() { result <- transport.Shutdown(context.Background()) }()
+	eventually(t, 5*time.Second, "Shutdown to mark the transport closed", func() bool {
+		transport.mu.Lock()
+		defer transport.mu.Unlock()
+		return transport.closed
+	})
+	select {
+	case err := <-result:
+		t.Fatalf("Shutdown returned %v while a setup reservation was pending", err)
+	default:
+	}
+	release()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shutdown did not return after the pending setup was abandoned")
+	}
+}
+
+// TestTransportShutdownHonorsContextWhilePending checks the expired and
+// canceled context paths while a reservation keeps the drain open: Shutdown
+// returns the context error instead of waiting for a setup that has not
+// finished.
+func TestTransportShutdownHonorsContextWhilePending(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		newContext func() (context.Context, context.CancelFunc)
+		wantErr    error
+	}{
+		{
+			name: "canceled",
+			newContext: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx, cancel
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "deadline",
+			newContext: func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 50*time.Millisecond)
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			transport := newShutdownTransport(t)
+			if err := transport.reserve(); err != nil {
+				t.Fatalf("reserve: %v", err)
+			}
+			released := false
+			release := func() {
+				if released {
+					return
+				}
+				released = true
+				transport.abandon()
+			}
+			t.Cleanup(release)
+
+			ctx, cancel := testCase.newContext()
+			defer cancel()
+			if err := transport.Shutdown(ctx); !errors.Is(err, testCase.wantErr) {
+				t.Fatalf("Shutdown = %v, want %v", err, testCase.wantErr)
+			}
+			release()
+		})
+	}
+}
+
+// TestTransportShutdownWithClosedConnection checks that Shutdown skips the
+// flush when the caller's connection is already closed and still completes
+// cleanly, releasing the pool subscription.
+func TestTransportShutdownWithClosedConnection(t *testing.T) {
+	t.Parallel()
+	conn, _ := natstest.RunServer(t)
+	transport, err := NewTransport(conn)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	conn.Close()
+	if err := transport.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown on a closed connection = %v, want nil", err)
+	}
+	if got := transport.SubscriptionCount(); got != 0 {
+		t.Fatalf("SubscriptionCount after Shutdown = %d, want 0", got)
+	}
 }

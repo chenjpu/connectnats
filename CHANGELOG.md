@@ -17,6 +17,7 @@
 - **发布失败计数与 `StreamEnded` 对齐**：帧流的 `timeout`/`abortWith`/`keepaliveIdleExpired` 在持有流锁时、唤醒 handler 前计数，`finalize` 在清理前计数；一元 `abortWith` 在取消 handler 前设置完成信号，`cleanup` 上报 `StreamEnded` 前等待状态发布结束，避免新字段偶发为 0。`abortWith` 仍在锁外发布，未新增锁内网络 I/O。
 - **终态守卫与一元失败日志解耦（ADR-089）**：帧流 `finalize` 在锁内先计入 `headers`/`end` 失败再置 `finished`，`timeout`/`abortWith`/`keepaliveIdleExpired`/`keepaliveExpired`/`terminate`/`peerCanceled` 与 `late()` 都检查 `finished`，`metricsEndInfo` 在锁内读取 `publishFailures`，终态决定后迟到的终止路径不再重发 `end` 或追加计数；一元 `abortWith` 在状态发布尝试计数后立即关闭 `statusPublishDone` 再写失败 WARN，`cleanup` 不再等待日志落盘，慢日志 handler 不会拖住注销、并发名额释放与 `StreamEnded`。
 - **CI `vuln` job 固定用 Go 1.27.5 扫描（ADR-088）**：此前 `vuln` job 顶层 `actions/setup-go` 导出 `GOTOOLCHAIN=local`，导致 `govulncheck-action` 内嵌的 `setup-go` v6.2.0 忽略 `toolchain` 行、按 `go` 行实际使用 go1.27.0（根）扫描，CI 报告 17 个修复于 1.27.2–1.27.5 的标准库漏洞。现移除顶层 `setup-go`，三次 `govulncheck-action` 均显式 `go-version-input: '1.27.5'`，扫描统一使用 1.27.5；三个 `go.mod` 的 `go` 行与 `toolchain` 行不变。
+- **跨平台测试与 32 位编译门禁（ADR-090）**：`TestMountWarnsAboutUnboundedMemoryBudget` 的字节预算由 `2 << 30` 改为 `1 << 30`（1 GiB 在 32 位 `int` 内），修复 `GOARCH=386` 下测试包编译溢出；CI `build` job 新增 `CGO_ENABLED=0 GOARCH=386 go vet .`，只编译包与测试不执行。`TestKeepaliveStampsAreElapsedDurations` 的时间断言已由 `5b9fe61` 改为相对 `keepaliveEpoch` 的进程年龄，本次以 `-count=5 -shuffle=on` 复核；新增 `TestTransportShutdownWaitsForPendingSetup`、`TestTransportShutdownHonorsContextWhilePending`、`TestTransportShutdownWithClosedConnection` 与 `TestMapPublishError` 补齐 `Transport.Shutdown`/`flushShutdown`/`mapPublishError` 分支覆盖，客户端 `keepaliveIdle`/`keepaliveIdleExpired` 注释明确为设计上不会调用。不改 Go API、线协议、选项默认值与预算断言。
 
 ### 性能与内部
 
@@ -29,7 +30,7 @@
 
 ### 证据
 
-- 新增回归：`TestRejectClosedWithoutReplyIsSilent`、`TestUnaryReceiveEarlyReturnReleasesTheRequestPayload`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresCountsFailedAttempts`、`TestMetricsPublishFailuresUnaryCall`、`TestFinalizeClaimsTerminalState`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestCanonicalizeHeadersWithResponseMetadata`，并复用既有响应元数据用例。默认/夜间 `trustlab` 证据与 `ci`/`nightly` 将在版本冻结提交上重跑；ADR-085/ADR-086、ADR-087、ADR-088、ADR-089、tracker §18/§19/§20/§21/§22。
+- 新增回归：`TestRejectClosedWithoutReplyIsSilent`、`TestUnaryReceiveEarlyReturnReleasesTheRequestPayload`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresCountsFailedAttempts`、`TestMetricsPublishFailuresUnaryCall`、`TestFinalizeClaimsTerminalState`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestCanonicalizeHeadersWithResponseMetadata`、`TestTransportShutdownWaitsForPendingSetup`、`TestTransportShutdownHonorsContextWhilePending`、`TestTransportShutdownWithClosedConnection`、`TestMapPublishError`，并复用既有响应元数据、keepalive 与关停用例。默认/夜间 `trustlab` 证据与 `ci`/`nightly` 将在版本冻结提交上重跑；ADR-085/ADR-086、ADR-087、ADR-088、ADR-089、ADR-090、tracker §18/§19/§20/§21/§22/§23。
 
 ## [1.0.3] - 2026-12-15
 

@@ -1303,13 +1303,15 @@ func (s *clientStream) keepaliveActivity() (sent, seen time.Duration) {
 }
 
 // keepaliveIdle is disabled on the client: WithStreamIdleTimeout is a server
-// bound, and a Transport never schedules an idle check.
+// bound, and a Transport never schedules an idle check, so this method is
+// never called by design.
 func (s *clientStream) keepaliveIdle() (time.Duration, bool) {
 	return 0, false
 }
 
-// keepaliveIdleExpired is never called for a client stream, which registers on
-// a loop created without an idle bound. It exists to satisfy keepalivePeer.
+// keepaliveIdleExpired is never called for a client stream by design: the
+// client registers on a loop created without an idle bound. It exists only to
+// satisfy keepalivePeer.
 func (s *clientStream) keepaliveIdleExpired() {}
 
 // sendKeepalivePing publishes one ping frame. Until ready, open is the only
