@@ -472,7 +472,7 @@ for:
 - `Send` 只发布一条请求消息：header 携带 `Connect-Protocol-Version`、`Connect-Procedure`、`Connect-Codec`、`Connect-Stream-Type`、`Connect-Timeout-Ms` 与用户元数据，正文是 codec 编码后的请求。请求发到 `<prefix>.<service>.<method>`（queue group），`Reply` 是 `<inboxPrefix>.<transportToken>.<streamToken>.resp`；
 - `Receive` 等待响应池 demux 投递的那一条消息：成功响应解析消息与响应 header/trailer，错误响应从 header 取 code、从正文取 end-stream JSON。第二次 `Receive` 返回 `io.EOF`；第一条之后到达的响应仍被丢弃，但会计入内部 `duplicateResponses`，不改变对端可见行为（设计上由服务端保证恰好一条，计数只是防御性诊断）；
 - `SendHeaders` 与 `CloseSend` 都是一元的 no-op：没有独立的 header 帧，请求方向在请求消息发布时已经结束；
-- 取消：`Close`/ctx 取消时尽力发布一条 `<prefix>.<service>._cancel.<streamToken>`（`protocol.md` §13.3），然后释放路由与名额；
+- 取消与清理：`Close`/ctx 取消时尽力发布一条 `<prefix>.<service>._cancel.<streamToken>`（`protocol.md` §13.3），然后释放路由与名额。仍不派生 context；构造后由 `context.AfterFunc` 观察带 `Done()` 的 ctx（ADR-091）：ctx 结束且响应尚未交付时置终态、唤醒 `Receive`、按需发布取消并清理；已交付响应（`received`）优先，回调不清理，仍由 `Receive`/`Close` 收尾；`ctx.Done()==nil` 不注册 watcher；`Send` 在途时取消令牌留到发布后由 `Send` 复查补发；
 - 指标：`StreamStarted`/`StreamEnded`，`UnaryStage` 记录 `Created`/`Sent`/`Responded`；服务端回调的 `UnaryStage` 恒为 `None`（§11）。
 
 ---

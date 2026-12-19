@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-090） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-091） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -2888,3 +2888,29 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **后果与复查条件**：仅测试、CI 与注释变化，不改 Go API、线协议、选项默认值与预算断言；`TestBenchmarkBudgets` 的 52 allocs/op、5000 B 上限不变。amd64 覆盖率（`go test -coverprofile`）：`Transport.Shutdown` 41.7% → 83.3%、`flushShutdown` 66.7% → 100%、`mapPublishError` 40% → 100%（`Shutdown` 剩余未覆盖为 ctx 与 drain 同时完成的等价分支）；客户端两个空实现仍为 0%，由注释说明设计上不会调用。若未来把 32 位列为运行时支持目标，应把 `GOARCH=386 go test` 纳入 CI；若新增客户端 keepalive 调用路径，必须同步实现而非依赖空桩。
 
 **证据**：`TestKeepaliveStampsAreElapsedDurations`（`-count=5 -shuffle=on`）、`TestMountWarnsAboutUnboundedMemoryBudget`、`TestTransportShutdownEndsCalls`、`TestTransportShutdownWaitsForPendingSetup`、`TestTransportShutdownHonorsContextWhilePending`、`TestTransportShutdownWithClosedConnection`、`TestMapPublishError`；`CGO_ENABLED=0 GOARCH=386 go vet .` 在本机 go1.27.5 与 WSL 均通过；`docs/code-review-tracker.md` §23；提交后以新 CI run 复核。
+
+---
+
+## ADR-091 一元调用用 `context.AfterFunc` 兜底被放弃的调用：`received` 优先、不派生 ctx（修订 ADR-058「做不到的部分」与 ADR-075 第 5 条的事实描述）
+
+**背景**：ADR-058 删除了一元的常驻 watcher，并声明「ctx 结束且调用方既不 `Receive` 也不 `Close` 时资源不自动释放」的缺口（ADR-075 第 5 条、README 已知限制）。直接使用 `Transport.NewClientStream` 的调用方如果在一个可取消 ctx 上发出请求后放弃调用，即使 ctx 取消或超时，路由与并发名额也要等到 `Transport.Close()` 才释放。ADR-058 当时否决 `context.AfterFunc` 的依据是每调用无条件多 4 次分配（`BenchmarkUnary` 78→82 allocs/op）；该基准传入的是 `context.Background()`，其 `Done()` 为 nil、永远不会结束，本不需要注册。
+
+**决策**：
+
+1. **只对可结束的 ctx 注册**：`newUnaryCall` 在 `StreamStarted` 构造回调与清理保护之后调用 `watchContext`；`ctx.Done() == nil`（`Background`/`TODO` 或 `WithoutCancel` 等）直接跳过。注册在 `c.mu` 内完成，已 `cleaned` 的调用不再注册；`watchStop` 存入调用状态，由 `cleanup` 在锁内取出并在锁外调用 `stop()`，清除对调用方 ctx 的持有。
+2. **`received` 优先**：`onContextDone` 在同一把 `mu` 下先检查 `cleaned`/`received`/`terminal`。响应已经由 `deliver` 交付（`received == true`）时不置终态、不清理，后续 `Receive` 仍解码并交付该响应，由 `Receive`/`Close` 收尾；已有本地终止原因（`Close`/`abort`/panic 清理/等待中的 `Receive`）同样先到先得，不被 ctx 覆盖。
+3. **其余情况与 `Receive` 观察到 ctx 结束走同一状态转换**：置 `terminal` 与 `terminalErr = contextError(ctx.Err())`，`signalLocked()` 唤醒等待中的 `Receive`，解锁后 `publishCancel()` 再 `cleanup()`。`sent` 尚未置位时取消令牌留给 `Send` 发布后的复查补发（ADR-074），因此 `Send` 在途（例如阻塞 codec）时不会在请求前发布取消。
+4. **不改变现有一元契约**：仍然不派生 context，`unaryCall.ctx` 是调用方 ctx；不新增公开 API、选项、指标或日志；`received` 后放弃调用仍要 `Receive`/`Close`，`ctx.Done()==nil` 且永不 `Close` 的调用仍占到 `Transport.Close`。服务端与帧式流不受影响。
+
+**证据**：`unary_context_watch_test.go` 覆盖：不 `Receive`/`Close` 时 cancel 与 deadline 自动释放（路由/名额归零、`StreamEnded` 一次、服务端 handler 被取消）、`received` 优先返回响应且不提前清理、ctx 先结束丢弃迟到响应且不二次结束、构造时 ctx 已取消、`Send` 在途时取消延后到请求之后、调用结束后停止 watcher 不再响应 ctx、`Background` 不注册 watcher。`TestUnaryInFlightGoroutines` 继续钉住 32 个在途一元调用不增加常驻 goroutine。
+
+**成本**：`BenchmarkUnary` 使用 `context.Background()`，走 `Done()==nil` 跳过路径，linux/amd64 预算维持 52 allocs/op、5000 B（本机 Windows/amd64 同次测得 52 allocs/op、4920 B）。同一基准把 ctx 换成循环外创建的 `context.WithCancel(context.Background())` 后为 55 allocs/op、约 5062 B/op（+3 allocs、约 +142 B，连续 3 次一致）：只有实际带 `Done()` 的调用承担 `AfterFunc` 的登记/停止成本，换来取消后的异常路径自愈。
+
+**已否决**：
+
+- **所有 ctx 都注册 `AfterFunc`**：`Background()` 不可能结束，为它登记只会把分配成本摊到最常见的热路径，并重现 ADR-058 量到的额外分配。
+- **恢复派生 ctx 或常驻 watcher goroutine**：派生 ctx 会改变 `Send` 阻塞自定义 codec 的可见行为（ADR-061），常驻 goroutine 则回到每调用一个等待者；`AfterFunc` 在取消前不占 goroutine，回调只在 ctx 结束时执行一次。
+- **`received` 后也立即清理**：响应已进入 `inbound` 但尚未解码，提前释放并上报 `StreamEnded` 会把一次正常响应报成终态甚至取消，且清理后再 `Close`/再次 `Receive` 的语义不再对称。保留 `received` 优先，代价是放弃已交付调用的调用方仍要 `Close`。
+- **为回调另造错误码或吞掉异常**：回调与 `Receive` 路径共用 `terminalErr`、上下文错误映射和既有清理流程；不新增公开错误面。
+
+**后果与复查条件**：修订 ADR-058「做不到的部分」中「ctx 结束且不 `Receive`/`Close` 时资源不自动释放」的结论，以及 ADR-075 第 5 条与 README 对现状的描述；ADR-058 的其余结论（不派生 ctx、`wake` 通道、流式保留 watcher）不变。若以后把一元调用改成异步发送队列或给 `AfterFunc` 增加每次调用的预算约束，重算 `sent` 与取消的先后及可取消 ctx 的分配成本。`TestBenchmarkBudgets` 仍以 `context.Background()` 的 `BenchmarkUnary` 为准。

@@ -188,7 +188,7 @@ core NATS 是 at-most-once，传输层无法判断业务是否已执行。调用
 - **at-most-once**：core NATS 不重传，不做断点续传；需要可靠投递时用 JetStream 或应用层确认。
 - **单条消息 ≤ `max_payload`**：超出映射为 `ResourceExhausted`，v1 不做分块。`end` 超限时先丢 `details`，再 `metadata`、`message`，保留原 `code`；首次发布仍因 payload+header 超限时用 code-only 载荷重试一次。完整错误只留服务端日志。
 - **一元是单消息形态**：handler 不 `Send` 时服务端报 `Unimplemented`；`Send` 第二条被丢弃并返回 `io.EOF`，客户端看到第一条成功响应。connecthttp 是在客户端发现多条响应时才报 `Unimplemented`，这里无法回写该判定。
-- **底层接口要自己 `Close`**：`Transport.NewClientStream` 返回的流由调用方在读完后或放弃时 `Close`。一元调用不再派生 context、也没有常驻 watcher（ADR-058）：ctx 结束只在 `Send` 入口与阻塞中的 `Receive` 里被观察到，所以发出请求后既不 `Receive` 也不 `Close` 时，并发名额与路由会占到 `Transport.Close`。用生成的客户端方法或 `connect.Client.CallUnary` 不受影响；`connectnats-vet` 的 `connectnatsstreamclose` 会在编译期报告漏掉的 `Close`。
+- **底层接口要自己 `Close`**：`Transport.NewClientStream` 返回的流由调用方在读完后或放弃时 `Close`。一元调用不派生 context，但会在构造后对带 `Done()` 的 ctx 注册 `context.AfterFunc`（ADR-091）：ctx 结束且响应尚未交付时，库会置终态、按需发布取消并释放并发名额与路由；已经交付响应后 `received` 优先，仍由 `Receive`/`Close` 收尾；`context.Background()`/`TODO()` 这类 `Done()==nil` 的 ctx 不注册，放弃后不 `Close` 的资源仍会占到 `Transport.Close`。用生成的客户端方法或 `connect.Client.CallUnary` 不受影响；`connectnats-vet` 的 `connectnatsstreamclose` 会在编译期报告漏掉的 `Close`。
 - **负载均衡按调用分**：一元逐次经 queue group，流一旦 `open` 就粘在接单实例；无订阅者时 nats-server 回 `503`，映射为 `Unavailable`。
 - **拦截器不要假设 HTTP 字段**：`CallInfo.Protocol` 是 `nats`，`PeerAddr` 为空，`TransportInfo` 是 `*ClientInfo` / `*ServerInfo`；详见 [`docs/design.md`](docs/design.md)。
 - 不实现 NATS micro 的服务注册与端点模型（`micro.AddService`）；只提供默认关闭的 `$SRV` 发现与统计适配器（`WithMicroDiscovery`），不替代 NATS 自身的鉴权、TLS 与账号体系。`$SRV` 回复里的 `id` 是独立生成的随机串，与路由用的实例 token 不同源，monitor 读不到可拼 inbox 的标识。

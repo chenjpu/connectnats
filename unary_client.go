@@ -101,6 +101,14 @@ type unaryCall struct {
 	slotOnce    sync.Once
 	detachOnce  sync.Once
 	cleanupOnce sync.Once
+	// watchStop stops the context watcher registered after construction. It is
+	// guarded by mu, and cleanup clears it so a completed call no longer pins
+	// the caller's context.
+	watchStop func() bool
+	// cleaned records that cleanup has run, so the constructor does not
+	// register a watcher after a concurrent Transport.Close already released
+	// the call.
+	cleaned bool
 }
 
 var _ connect.ClientStream = (*unaryCall)(nil)
@@ -180,8 +188,46 @@ func newUnaryCall(ctx context.Context, t *Transport, spec connect.Spec) (*unaryC
 	if t.opts.wantsStreamStarted() {
 		t.opts.streamStartedFromConstructor(call.metricsInfo())
 	}
+	call.watchContext()
 	constructed = true
 	return call, nil
+}
+
+// watchContext makes a call that the caller abandons without Receive or Close
+// release itself when its context ends. context.AfterFunc adds no goroutine to
+// an in-flight call; contexts with a nil Done channel can never end and skip
+// registration entirely.
+func (c *unaryCall) watchContext() {
+	if c.ctx.Done() == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cleaned {
+		return
+	}
+	// Register under mu so an already-canceled context cannot run
+	// onContextDone before watchStop is stored.
+	c.watchStop = context.AfterFunc(c.ctx, c.onContextDone)
+}
+
+// onContextDone releases a call whose context ended before the caller drained
+// or closed it. A response already handed to deliver wins: Receive still
+// returns it and owns the cleanup. An already terminal call keeps the
+// termination reason it recorded first.
+func (c *unaryCall) onContextDone() {
+	ctxErr := c.ctx.Err()
+	c.mu.Lock()
+	if c.cleaned || c.received || c.terminal {
+		c.mu.Unlock()
+		return
+	}
+	c.terminal = true
+	c.terminalErr = contextError(ctxErr)
+	c.signalLocked()
+	c.mu.Unlock()
+	c.publishCancel()
+	c.cleanup()
 }
 
 // metricsInfo is the immutable identity reported to Metrics callbacks.
@@ -655,7 +701,8 @@ func (c *unaryCall) releaseSlot() { c.slotOnce.Do(c.t.releaseSlot) }
 func (c *unaryCall) detach() { c.detachOnce.Do(func() { c.t.detach(c) }) }
 
 // cleanup releases the call exactly once: the response-inbox route, the
-// transport's concurrency slot, and any Receive still waiting for an answer.
+// transport's concurrency slot, the context watcher, and any Receive still
+// waiting for an answer.
 func (c *unaryCall) cleanup() {
 	claimed := false
 	c.cleanupOnce.Do(func() {
@@ -664,8 +711,14 @@ func (c *unaryCall) cleanup() {
 		// call has no derived context to cancel, so closing wake is what turns
 		// that state into a prompt return for a Receive on another goroutine.
 		c.mu.Lock()
+		stop := c.watchStop
+		c.watchStop = nil
+		c.cleaned = true
 		c.signalLocked()
 		c.mu.Unlock()
+		if stop != nil {
+			stop()
+		}
 		c.releaseSlot()
 		c.detach()
 	})

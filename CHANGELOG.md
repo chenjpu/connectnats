@@ -12,6 +12,7 @@
 
 ### 修复
 
+- **一元调用放弃后随 ctx 结束自动清理（ADR-091）**：`newUnaryCall` 对带 `Done()` 的调用方 ctx 注册 `context.AfterFunc`；ctx 结束时若响应尚未交付，置终态、唤醒 `Receive`、按需发布取消并释放路由与并发名额；已交付响应（`received`）优先，仍由 `Receive`/`Close` 收尾。`Background`/`TODO` 等 `Done()==nil` 不注册，预算不变；可取消 ctx 的测量为 55 allocs/op、约 5062 B（+3 allocs、约 +142 B）。不派生 context，不改 Go API、线协议、选项默认值或指标。
 - **关停窗口无回复请求不再误报 WARN（N12）**：`Service.rejectClosed` 对 `msg.Reply == ""` 的请求直接静默丢弃，不再因无法回复而写 `msgDroppedStatus`/`msgDroppedEnd` WARN，与正常路径的 `dispatchUnary` 一致；带回复 inbox 的请求仍返回 `Unavailable`。
 - **一元 `Receive` 提前返回也释放请求体（N13）**：`serverUnaryCall.Receive` 在调用已被中止或对端已取消的提前返回分支清空 `request` 与内嵌 `requestData`，handler 未读取的请求载荷不再随调用保留。
 - **发布失败计数与 `StreamEnded` 对齐**：帧流的 `timeout`/`abortWith`/`keepaliveIdleExpired` 在持有流锁时、唤醒 handler 前计数，`finalize` 在清理前计数；一元 `abortWith` 在取消 handler 前设置完成信号，`cleanup` 上报 `StreamEnded` 前等待状态发布结束，避免新字段偶发为 0。`abortWith` 仍在锁外发布，未新增锁内网络 I/O。
@@ -30,7 +31,7 @@
 
 ### 证据
 
-- 新增回归：`TestRejectClosedWithoutReplyIsSilent`、`TestUnaryReceiveEarlyReturnReleasesTheRequestPayload`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresCountsFailedAttempts`、`TestMetricsPublishFailuresUnaryCall`、`TestFinalizeClaimsTerminalState`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestCanonicalizeHeadersWithResponseMetadata`、`TestTransportShutdownWaitsForPendingSetup`、`TestTransportShutdownHonorsContextWhilePending`、`TestTransportShutdownWithClosedConnection`、`TestMapPublishError`，并复用既有响应元数据、keepalive 与关停用例。默认/夜间 `trustlab` 证据与 `ci`/`nightly` 将在版本冻结提交上重跑；ADR-085/ADR-086、ADR-087、ADR-088、ADR-089、ADR-090、tracker §18/§19/§20/§21/§22/§23。
+- 新增回归：`TestRejectClosedWithoutReplyIsSilent`、`TestUnaryReceiveEarlyReturnReleasesTheRequestPayload`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresCountsFailedAttempts`、`TestMetricsPublishFailuresUnaryCall`、`TestFinalizeClaimsTerminalState`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestCanonicalizeHeadersWithResponseMetadata`、`TestTransportShutdownWaitsForPendingSetup`、`TestTransportShutdownHonorsContextWhilePending`、`TestTransportShutdownWithClosedConnection`、`TestMapPublishError`，并复用既有响应元数据、keepalive 与关停用例。默认/夜间 `trustlab` 证据与 `ci`/`nightly` 将在版本冻结提交上重跑；ADR-085/ADR-086、ADR-087、ADR-088、ADR-089、ADR-090、ADR-091（新增 `unary_context_watch_test.go`）、tracker §18/§19/§20/§21/§22/§23。
 
 ## [1.0.3] - 2026-12-15
 
