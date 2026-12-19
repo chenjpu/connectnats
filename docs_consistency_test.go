@@ -14,7 +14,8 @@ import (
 
 // TestDocumentationConsistency keeps the mechanically checkable parts of the
 // docs from drifting. Every rule below either holds or names the file and line;
-// none of them tries to read prose.
+// most rules check structure, while staleClaims keeps a short denylist of
+// previously false prose claims out of the docs.
 //
 // It deliberately does not compare the gate/mutation/claim counts with
 // trustlab's spec: the spec lives in another repository, so that comparison
@@ -23,6 +24,7 @@ import (
 func TestDocumentationConsistency(t *testing.T) {
 	t.Run("adr numbering", testADRNumbering)
 	t.Run("adr references", testADRReferences)
+	t.Run("stale claims", testStaleClaims)
 	t.Run("relative links", testRelativeLinks)
 	t.Run("changelog", testChangelog)
 }
@@ -30,6 +32,7 @@ func TestDocumentationConsistency(t *testing.T) {
 var (
 	adrHeading      = regexp.MustCompile(`(?m)^## ADR-(\d{3})\s+\S`)
 	adrReference    = regexp.MustCompile(`\bADR-(\d{3})\b`)
+	adrStatusRange  = regexp.MustCompile(`ADR-001 ~ ADR-(\d{3})`)
 	markdownLink    = regexp.MustCompile(`\[[^\]]*\]\(([^)\s]+)\)`)
 	changelogEntry  = regexp.MustCompile(`(?m)^## \[(\d+)\.(\d+)\.(\d+)\] - (\d{4}-\d{2}-\d{2})`)
 	decisionsDocRel = "docs/decisions.md"
@@ -108,6 +111,82 @@ func testADRReferences(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("walk repository: %v", err)
+	}
+}
+
+// testStaleClaims keeps a small set of statements that were true of an older
+// implementation from reappearing in the docs. The docs mostly test structure
+// rather than prose; this denylist exists because these specific claims
+// survived review after the code had already changed.
+func testStaleClaims(t *testing.T) {
+	t.Helper()
+	decisions, err := os.ReadFile(decisionsDocRel)
+	if err != nil {
+		t.Fatalf("read %s: %v", decisionsDocRel, err)
+	}
+	headings := adrHeading.FindAllSubmatchIndex(decisions, -1)
+	if len(headings) == 0 {
+		t.Fatalf("%s has no ADR headings", decisionsDocRel)
+	}
+	last := headings[len(headings)-1]
+	lastNumber := string(decisions[last[2]:last[3]])
+	match := adrStatusRange.FindSubmatchIndex(decisions)
+	if match == nil {
+		t.Errorf("%s: status header has no \"ADR-001 ~ ADR-NNN\" range", decisionsDocRel)
+	} else if got := string(decisions[match[2]:match[3]]); got != lastNumber {
+		t.Errorf("%s:%d: status range ends at ADR-%s, but the last heading is ADR-%s",
+			decisionsDocRel, lineOf(decisions, match[0]), got, lastNumber)
+	}
+
+	rules := []struct {
+		file    string
+		forbid  []string
+		require []string
+	}{
+		{
+			file: "docs/stream-lifecycle.md",
+			forbid: []string{
+				"服务端指标回调 panic 仍是进程级问题",
+				"`cancelRoutes`（`sync.Map`",
+				"`routes`（`sync.Map`",
+				"`cancelRoutes` 没有长度",
+			},
+			require: []string{
+				"cancelRouteCount()",
+				"routeCount()",
+				"recoverCallback",
+				"ADR-068",
+			},
+		},
+		{
+			file: "docs/design.md",
+			forbid: []string{
+				"routes     sync.Map",
+				"路由表是 `sync.Map`",
+				"注册进实例池的 `sync.Map`",
+			},
+			require: []string{
+				"routesMu",
+				"ADR-068",
+				"poolRoutes`（`sync.Map`",
+			},
+		},
+	}
+	for _, rule := range rules {
+		body, err := os.ReadFile(rule.file)
+		if err != nil {
+			t.Fatalf("read %s: %v", rule.file, err)
+		}
+		for _, bad := range rule.forbid {
+			if pos := bytes.Index(body, []byte(bad)); pos >= 0 {
+				t.Errorf("%s:%d: stale claim %q", rule.file, lineOf(body, pos), bad)
+			}
+		}
+		for _, want := range rule.require {
+			if !bytes.Contains(body, []byte(want)) {
+				t.Errorf("%s: missing current description %q", rule.file, want)
+			}
+		}
 	}
 }
 

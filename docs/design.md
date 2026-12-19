@@ -305,7 +305,8 @@ type Transport struct {
 
     poolPrefix string              // <inboxPrefix>.<transportToken>.
     poolSub    *nats.Subscription  // ChanSubscribe(poolPrefix + "*.resp")
-    routes     sync.Map            // streamToken → *clientStream
+    routesMu   sync.RWMutex
+    routes     map[string]clientCall // streamToken → 调用；由 routesMu 保护（ADR-068）
 }
 
 // conn 由调用方持有，Transport 不负责关闭它。
@@ -322,7 +323,7 @@ func (t *Transport) Shutdown(ctx context.Context) error
 每个 `Transport` 在 `NewTransport` 时订阅一次 `<inboxPrefix>.<transportToken>.*.resp` 并 flush，此后每个 RPC 只往 `<inboxPrefix>.<transportToken>.<streamToken>.resp` 发布；订阅足迹与并发无关（ADR-028）。
 
 - **启动期 fail-fast**：订阅后 flush，并比较 flush 前后的 `conn.LastError()`（`nats.go` 的异步 `-ERR` 只有连接级）。被拒的池订阅映射为 `PermissionDenied`（ACL）或 `ResourceExhausted`（`max_subscriptions`），而不是留到第一次调用时静默挂起。
-- **demux 只信 subject token**：`Connect-Stream` 是诊断字段，不能用于路由（否则可伪造后往别人的流里注入）。路由表是 `sync.Map`，投递路径不加 transport 锁。
+- **demux 只信 subject token**：`Connect-Stream` 是诊断字段，不能用于路由（否则可伪造后往别人的流里注入）。路由表是 `map + routesMu`（查询取 `RLock`、增删取 `Lock`，ADR-068），投递路径不阻塞在 `Transport` 的主锁上。
 - **每流有界队列**：容量 `window + controlSlack`（`WithWindow(0)` 时为 `readBuffer + controlSlack`）。队列满时 demux 非阻塞地关闭该流的 `overflow` 信号，reader 以 `DataLoss` 结束该流，其他流不受影响；控制帧与数据帧共用队列，但 `controlSlack` 为它们预留容量，所以「队列满」只可能由数据洪峰造成。
 - **连接级错误**：池订阅的 closed handler 只关闭一个 channel；demux 在 channel 上醒来后把全部在飞流以 `Unavailable` 结束。重连由 `nats.go` 自动恢复同一条订阅，transport 不重建池。
 
@@ -503,7 +504,7 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 1. 解析 `open`，校验 `Connect-Protocol-Version`、流类型、subject 前缀、service 归属（不一致则静默丢弃）；
 2. 查路由表取 `Spec`（未注册时用 open subject 对应的 `Spec` 占位，`StreamType` 取客户端声明值）；
 3. 用信号量限制并发（`WithMaxConcurrentCalls`）；超限直接回 `end` + `ResourceExhausted`。拒绝发生在注册路由之前：被拒调用不建任何订阅或路由，也不占并发槽；槽在流 `finalize` 后释放（流式调用按整个流计）；
-4. 生成 `routeToken` 与 `reqInbox = <inboxPrefix>.<instanceToken>.<routeToken>.req`，把该调用注册进实例池的 `sync.Map`；
+4. 生成 `routeToken` 与 `reqInbox = <inboxPrefix>.<instanceToken>.<routeToken>.req`，把该调用注册进实例池的 `poolRoutes`（`sync.Map`；ADR-068 只把每调用的 `routes` / `cancelRoutes` 改为普通 map + 锁）；
 5. 起一个 goroutine：先发 `ready`（含 codec、响应编码、服务端窗口与 `Connect-Request-Subject`），再构造 `*connect.CallInfo{Spec: spec, Protocol: "nats", Codec: ..., RequestEncoding: ..., ResponseEncoding: ..., TransportInfo: &ServerInfo{...}}`，调 `server.Call(ctx, spec.Procedure, info, stream)`；
 6. handler 返回后走统一 `finalize(err)`：发 `end`、从池路由表移除、取消 ctx、释放信号量、注销 keepalive。
 

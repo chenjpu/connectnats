@@ -17,7 +17,7 @@
 
 客户端的终止原因是**本地优先**的：自己的 ctx 到期、传输关闭、池丢失，都会直接决定调用者看到的 code；之后到达的对端帧只被丢弃，不覆盖已记录的原因。服务端的终止原因是**先到先得**的：`endSent`/`aborted` 之后，重复的 end、cancel、deadline 都只保留第一次（`finalize` 的 `finishOnce`、`serverUnaryCall.abortWith` 的 `aborted`）。
 
-`StreamStarted` 与 `StreamEnded` 一一对应：两端的结束路径都在 `cleanupOnce`（或 `finishOnce`）内调用 `streamEnded`，所以并发终止不会产生两条结束记录。`termination_matrix_test.go` 在 20 个格子里逐个断言这一点。
+`StreamStarted` 与 `StreamEnded` 一一对应：客户端流与一元客户端的 `streamEnded` 由 `cleanupOnce` 的唯一执行者在 `Do` 返回之后调用（避免回调内 `Close()` 重入 `sync.Once`）；服务端流在 `finish` 中、一元服务端在 `cleanupOnce.Do` 内调用；所以并发终止不会产生两条结束记录。`termination_matrix_test.go` 在 20 个格子里逐个断言这一点。
 
 ## 2. 本地终止矩阵
 
@@ -40,11 +40,11 @@
 
 一次调用结束必须让下列计数回到基线；矩阵在每个格子结束时（`Shutdown` + `Close` 之后）轮询到全零：
 
-- 服务端：`unaryLive`（受 `mu` 保护）、`len(streams)`、`cancelRoutes`（`sync.Map`，只能 range 计数）、`poolRoutes`（同上）。
-- 客户端：`len(streams)`、`pending`（预留了并发槽但尚未 attach 的调用）、`routes`（`sync.Map`）。
+- 服务端：`unaryLive` 与 `cancelRoutes`（受 `mu` 保护的普通 map，ADR-068）、`len(streams)`、`poolRoutes`（`sync.Map`，测试内 `syncMapLen` 计数）。
+- 客户端：`len(streams)`、`pending`（预留了并发槽但尚未 attach 的调用）、`routes`（受 `routesMu` 保护的普通 map，ADR-068）。
 - 订阅：`Service.SubscriptionCount()` 与 `Transport.SubscriptionCount()` 为 0。
 
-`cancelRoutes` 没有长度，是此前「路由映射已释放」无法断言的原因。矩阵用测试内的 `syncMapLen` 计数，不改变生产代码。`Transport.pending` 也纳入检查：它正是 `Close` 在 setup 与终止之间等待的对象。
+`cancelRoutes` 与 `routes` 用测试计数钩子 `Service.cancelRouteCount()` / `Transport.routeCount()` 断言释放；`poolRoutes` 仍是 `sync.Map`，矩阵用测试内的 `syncMapLen` 计数，不改变生产代码。`Transport.pending` 也纳入检查：它正是 `Close` 在 setup 与终止之间等待的对象。
 
 本节只给「结束时必须归零」的断言；逐事件的删除点、分支与异常路径以 `pool-registry-audit.md` §2/§3 为准，两边不重复维护同一张矩阵。
 
@@ -54,7 +54,7 @@
 - **安静的池不轮询**：两端只在池里还有消息到达时读取 `subscription.Dropped()`。丢弃之后如果再无消息，调用会等到自己的 deadline，而不是立即 `DataLoss`（`docs/observability.md` §8）。
 - **keepalive 过期**：服务端认为对端已死时不发 end frame（对端大概率收不到），handler 由 `keepaliveExpired` 释放。客户端此时看到的是自己的 ctx 或连接状态，不是服务端的 code。该路径不在本矩阵内。**配置必须双侧对称**：一侧 `WithKeepalive(0,0)` 时，静默期间另一侧会按 timeout 判死健康流；协议没有保活能力位，运行期无法检测。
 - **handler 不返回（无库内根治方案）**：所有通知路径只 `cancel()` 上下文，删除由 handler 返回触发。忽略 ctx 的 handler 会永久占 1 个并发名额与 1 条路由，累计到 `maxConcurrent` 后服务不可用；`Shutdown` 到期返回 ctx 错误，并记录 `msgShutdownResidue`（残留的 `streams`、`unary_calls`、`cancel_routes` 数）。Go 无法终止 goroutine，强删路由又会串话并让 goroutine 数失去上界，因此只能靠上界、观测与部署契约（`pool-registry-audit.md` §4.7）。
-- **指标回调 panic（客户端已加固）**：`attach` 之后、`arm` 之前用户 hook panic 时，构造函数现在会释放条目与名额、补一次 `StreamEnded`，再把 panic 原样抛给调用方，`Close()` 不会因此阻塞（`pool-registry-audit.md` 任务 I，证据 C12）。服务端指标回调 panic 仍是进程级问题：NATS 回调 goroutine 没有 recover。
+- **指标回调 panic（运行期已加固）**：运行期回调（`StreamStarted` / `StreamReady` / `StreamEnded` / `CreditBlocked`）的 panic 在回调边界由 `recoverCallback` 恢复，记录回调名、panic 值与栈并计数，调用继续（`metrics.go`、`panic.go`）。唯一例外是客户端构造期的 `StreamStarted`：`attach` 之后、`arm` 之前用户 hook panic 时，构造函数释放条目与名额、补一次 `StreamEnded`，再把 panic 原样抛给调用方，`Close()` 不会因此阻塞（`pool-registry-audit.md` 任务 I，证据 C12）。
 - **一元无 keepalive（有方案；严格 deadline 已实现，默认关闭）**：流式有 90 s 帧静默上界，一元没有可往返的帧；响应丢失时只能等 ctx 或连接关闭。方案一是 opt-in 的严格 deadline 检查（`WithUnaryDeadlineRequired()`，ADR-035，默认关闭），方案二是给一元加保活，属于协议不兼容变更，按 v2.x 处理。
 - **broker 重启不等于对端消失**：只有 broker 重启、两端进程与流状态都在且没有序号缺口时，旧流可以继续；对端进程或订阅消失才走 keepalive 超时（`design.md` §8.4）。
 - **对端正常结束**：clean end、错误 end、一元零响应等由 `state_matrix_test.go` 与 conformance 用例覆盖；本文不重复。
