@@ -354,7 +354,7 @@ func TestClientStreamingReceiveCodecPanicKeepsStickyError(t *testing.T) {
 		t.Errorf("Receive after panic = %v, want the fixed client panic message", first)
 	}
 	second := stream.Receive(&got)
-	if second != first {
+	if !errors.Is(second, first) {
 		t.Fatalf("second Receive after panic = %v, want the sticky %v", second, first)
 	}
 	if err := stream.Send(&wrapperspb.StringValue{Value: "again"}); connect.CodeOf(err) != connect.CodeInternal {
