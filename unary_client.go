@@ -305,6 +305,36 @@ func (c *unaryCall) sendBlockerLocked() error {
 	return nil
 }
 
+// encode marshals and optionally compresses the single request message.
+func (c *unaryCall) encode(buffer *bytes.Buffer, msg any) ([]byte, connect.MessageStats, error) {
+	defer recoverClientPanic(c)
+	return encodeMessageInto(
+		c.ctx,
+		buffer,
+		c.codec,
+		c.compressor,
+		c.opts.compressMinBytes,
+		c.opts.sendMaxBytes,
+		msg,
+	)
+}
+
+// abortPanic ends the call after a panic in user-supplied codec or compressor
+// code. The panic still propagates; this only records a terminal error and
+// releases the call's local resources.
+func (c *unaryCall) abortPanic() {
+	err := errorf(connect.CodeInternal, "panic in client codec")
+	c.mu.Lock()
+	if !c.terminal {
+		c.terminal = true
+		c.terminalErr = err
+	}
+	c.signalLocked()
+	c.mu.Unlock()
+	c.publishCancel()
+	c.cleanup()
+}
+
 // Send publishes the single request message. A second Send, including one that
 // runs concurrently with the first, is a programming error and fails without
 // touching the wire.
@@ -336,15 +366,7 @@ func (c *unaryCall) Send(msg any) error {
 	// The buffer holds the payload until PublishMsg has copied it, so it is
 	// released on every return path by the deferred call.
 	defer releaseEncodeBuffer(buffer)
-	payload, stats, err := encodeMessageInto(
-		c.ctx,
-		buffer,
-		c.codec,
-		c.compressor,
-		c.opts.compressMinBytes,
-		c.opts.sendMaxBytes,
-		msg,
-	)
+	payload, stats, err := c.encode(buffer, msg)
 	if err != nil {
 		return err
 	}
@@ -486,6 +508,7 @@ func (c *unaryCall) Receive(msg any) (retErr error) {
 //
 //nolint:gocyclo // one branch per response shape; splitting it would repeat the header validation.
 func (c *unaryCall) decodeResponse(raw *nats.Msg, msg any) error {
+	defer recoverClientPanic(c)
 	// A NATS status message carries Status instead of Connect-Error-Code. It is
 	// how a publish with no subscribers reports itself.
 	if status := raw.Header.Get(natsStatusHeader); status != "" {

@@ -38,3 +38,23 @@ func (o *options) recoverCallback(where string) {
 	o.callbackPanics.Add(1)
 	o.logCallbackPanic(where, recovered, debug.Stack())
 }
+
+// panicCleaner is a client call that can end itself after a panic in
+// user-supplied codec or compressor code.
+type panicCleaner interface {
+	abortPanic()
+}
+
+// recoverClientPanic is deferred by a helper that invokes user-supplied codec
+// or compressor code. The panic still reaches the caller, but the call must not
+// stay attached without a terminal state: release it first, then re-panic with
+// the original value. The defer must sit in a helper that holds no call lock,
+// because abortPanic takes the call's lock to record the terminal state.
+func recoverClientPanic(call panicCleaner) {
+	recovered := recover()
+	if recovered == nil {
+		return
+	}
+	call.abortPanic()
+	panic(recovered)
+}

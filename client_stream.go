@@ -1112,6 +1112,35 @@ func (s *clientStream) abort(err error) {
 	s.cleanup()
 }
 
+// abortPanic ends the stream after a panic in user-supplied codec or
+// compressor code. The panic still propagates; this only moves the stream to a
+// terminal state and releases its local resources. It deliberately skips
+// abort: a user hook panic is not a protocol violation, so it neither counts in
+// ProtocolErrors nor logs.
+func (s *clientStream) abortPanic() {
+	final := errorf(connect.CodeInternal, "panic in client codec")
+	s.mu.Lock()
+	// receiveSingle marks cardinalityDone before decoding, so a panic inside
+	// receiveOne never reaches rememberSingleErr. Record the sticky failure
+	// here for a client-streaming Receive; unary streams keep reporting io.EOF
+	// after a failed Receive (ADR-025).
+	if s.spec.StreamType == connect.StreamTypeClient && s.singleErr == nil {
+		s.singleErr = final
+	}
+	if !s.terminateLocked(final) {
+		s.mu.Unlock()
+		s.cleanup()
+		return
+	}
+	opened, ready := s.opened, s.ready
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	if opened && ready {
+		s.publishCancel()
+	}
+	s.cleanup()
+}
+
 // watchContext wakes blocked calls when the RPC context ends.
 func (s *clientStream) watchContext() {
 	select {
@@ -1356,6 +1385,7 @@ func (s *clientStream) recordSendLocked(stats connect.MessageStats) {
 
 // encode marshals and optionally compresses one request message.
 func (s *clientStream) encode(msg any) ([]byte, connect.MessageStats, error) {
+	defer recoverClientPanic(s)
 	return encodeMessage(
 		s.ctx,
 		s.codec,
@@ -1368,6 +1398,7 @@ func (s *clientStream) encode(msg any) ([]byte, connect.MessageStats, error) {
 
 // decodeMessage decompresses and size-checks one response message.
 func (s *clientStream) decodeMessage(message streamMessage) (streamMessage, error) {
+	defer recoverClientPanic(s)
 	return decompressMessage(message, s.decompressor, s.responseCoding, s.opts.readMaxBytes)
 }
 
@@ -1377,6 +1408,7 @@ func (s *clientStream) decodeMessage(message streamMessage) (streamMessage, erro
 // codec that honors cancellation would otherwise reject data that already
 // arrived.
 func (s *clientStream) unmarshalMessage(message streamMessage, msg any) error {
+	defer recoverClientPanic(s)
 	if err := s.codec.UnmarshalRead(s.callerCtx, bytes.NewReader(message.data), msg); err != nil {
 		return errorf(connect.CodeInvalidArgument, "unmarshal message: %v", err).WithCause(err)
 	}
