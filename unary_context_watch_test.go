@@ -110,6 +110,15 @@ func clientEndCount(recorder *metricsRecorder) int {
 	return count
 }
 
+func requireUnaryCall(t *testing.T, stream connect.ClientStream) *unaryCall {
+	t.Helper()
+	call, ok := stream.(*unaryCall)
+	if !ok {
+		t.Fatalf("stream is %T, want *unaryCall", stream)
+	}
+	return call
+}
+
 func TestUnaryContextWatchCleansUpWithoutReceive(t *testing.T) {
 	t.Parallel()
 	recorder := newMetricsRecorder()
@@ -241,7 +250,7 @@ func TestUnaryContextWatchReceivedResponseWins(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClientStream: %v", err)
 	}
-	call := stream.(*unaryCall)
+	call := requireUnaryCall(t, stream)
 	if err := stream.Send(&wrapperspb.StringValue{Value: "hi"}); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
@@ -290,7 +299,7 @@ func TestUnaryContextWatchBeforeResponseDiscardsLateReply(t *testing.T) {
 	recorder := newMetricsRecorder()
 	started := make(chan struct{}, 1)
 	respond := make(chan struct{})
-	handlerDone := make(chan error, 1)
+	handlerDone := make(chan struct{}, 1)
 	server := connect.NewServer()
 	server.Register(connect.Method{
 		Spec: testSpec(),
@@ -302,7 +311,7 @@ func TestUnaryContextWatchBeforeResponseDiscardsLateReply(t *testing.T) {
 			started <- struct{}{}
 			<-respond
 			err := stream.Send(&wrapperspb.StringValue{Value: "late"})
-			handlerDone <- err
+			handlerDone <- struct{}{}
 			return err
 		},
 	})
@@ -343,7 +352,7 @@ func TestUnaryContextWatchBeforeResponseDiscardsLateReply(t *testing.T) {
 	if got := clientEndCount(recorder); got != 1 {
 		t.Errorf("client StreamEnded calls = %d, want 1", got)
 	}
-	if got := stream.(*unaryCall).duplicateResponses.Load(); got != 0 {
+	if got := requireUnaryCall(t, stream).duplicateResponses.Load(); got != 0 {
 		t.Errorf("duplicate responses = %d, want 0", got)
 	}
 	if err := stream.Close(); err != nil {
@@ -406,7 +415,7 @@ func TestUnaryContextWatchCancelSurvivesBlockedSend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClientStream: %v", err)
 	}
-	call := stream.(*unaryCall)
+	call := requireUnaryCall(t, stream)
 	route, err := transport.routeFor(testSpec().Procedure)
 	if err != nil {
 		t.Fatalf("routeFor: %v", err)
@@ -495,7 +504,7 @@ func TestUnaryContextWatchStopsAfterSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClientStream: %v", err)
 	}
-	call := stream.(*unaryCall)
+	call := requireUnaryCall(t, stream)
 	if err := stream.Send(&wrapperspb.StringValue{Value: "hi"}); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
@@ -536,7 +545,7 @@ func TestUnaryBackgroundContextRegistersNoWatcher(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClientStream: %v", err)
 	}
-	call := stream.(*unaryCall)
+	call := requireUnaryCall(t, stream)
 	call.mu.Lock()
 	hasWatcher := call.watchStop != nil
 	call.mu.Unlock()
