@@ -174,11 +174,9 @@ func (p *Proxy) accept() {
 			_ = conn.Close()
 			continue
 		}
-		p.wg.Add(1)
-		go func() {
-			defer p.wg.Done()
+		p.wg.Go(func() {
 			p.handle(conn)
-		}()
+		})
 	}
 }
 

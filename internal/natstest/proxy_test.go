@@ -42,22 +42,18 @@ func startEchoServer(t *testing.T) string {
 		_ = listener.Close()
 		wg.Wait()
 	})
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			conn, acceptErr := listener.Accept()
 			if acceptErr != nil {
 				return
 			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				defer conn.Close()
 				_, _ = io.Copy(conn, conn)
-			}()
+			})
 		}
-	}()
+	})
 	return listener.Addr().String()
 }
 
