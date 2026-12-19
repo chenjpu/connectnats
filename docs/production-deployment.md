@@ -171,6 +171,7 @@
   - 服务端实例与流的订阅一并消失（进程重启）时，旧流在 keepalive 超时内以 `Unavailable` 结束，不会挂起。
   - 只有 broker 重启、两端进程与流状态都在且没有序号缺口时，旧流可以继续（同机重启已由 `TestInflightStreamSurvivesBothSidesReconnect` 覆盖）；对端消失的旧流不续传。
   - 重连完成后，新的一元调用与流式调用正常。
+  - 连接永久关闭（池订阅关闭）时，`Service` 以 `Unavailable` 中止全部在飞调用：帧式流与一元调用都会取消 handler ctx，并停止接收新调用；短时断连/重连中不触发该路径，仍由 keepalive、deadline、`WithMaxCallDuration` 与 `Service.Shutdown` 兜底（ADR-092）。
   - 指标 `ReconnectFailure` 只在「终止码为 `Unavailable` 且流释放时连接仍在重连」时为真，用于区分重连失败与普通业务不可用。
 - **keepalive 必须双侧对称**：`WithKeepalive(0, 0)` 关闭保活后，静默死亡的 peer 只能靠调用 ctx 或 NATS 连接关闭发现；若只有一侧关闭，静默期间另一侧会在 `timeout`（默认 90 s）后把**健康流**判死。协议没有保活能力位，运行期无法检测这种不对称，只能靠部署约定。
 - **`timeout` 至少是 `interval` 的 2 倍**：构造时校验 `timeout ≥ 2×interval`（ADR-034），`WithKeepalive(30s, 31s)` 直接返回错误。默认 30/90 已有 3 倍余量；进程/VM 挂起超过 timeout 的流恢复后需要重建，服务端按设计不发 end。
@@ -186,6 +187,18 @@
 - 传输层不自动重试，也不提供「可安全重试」标志。是否重试由调用方或拦截器按 `connect.Code` 与 `Spec.IdempotencyLevel` 决定。
 - 有副作用的调用必须携带业务幂等键。`StreamID` 只用于日志关联，跨重试不稳定。
 - `Unavailable`/`Canceled`/`DataLoss` 都可能是「handler 已提交、响应丢失」；`DataLoss` 只表示消息缺失，不能推断「服务端未执行」。六阶段表见 [README](../README.md#结果不确定性与重试)。
+
+### 8.1 异常终止与标准用法（note）
+
+客户端/服务端进程崩溃、被 `kill`、网络分区或 NATS server 重启时，库只能回收自己观察到的资源：连接永久关闭时客户端 `Transport` 与服务端 `Service` 会自动收尾（ADR-092），帧式静默由 keepalive（默认 30s/90s）兜底。协议 v1 的一元调用没有每调用通道和保活，因此生产按以下标准用法避免把「对端已死」变成无界占用：
+
+- 客户端一元调用必须带 deadline，生产开启 `WithUnaryDeadlineRequired()`；直接使用 `Transport.NewClientStream` 时在放弃或读完后 `Close`（生成方法/`CallUnary` 自带 `Close`）。
+- 服务端 `Mount` 配置 `WithMaxCallDuration(d)`（取业务合法最长调用时长）；handler 必须尊重 ctx 并及时返回，不在 handler 中做无超时阻塞 I/O。只服务帧式流时也至少配置 `WithStreamIdleTimeout(d)`。
+- 帧式调用保持 `WithKeepalive` 默认开启且双侧对称，不把 `WithKeepalive(0, 0)` 当作性能优化。
+- NATS 连接显式配置 `MaxReconnects`/`ReconnectWait`/`ReconnectBufSize`/`PingInterval`/`MaxPingsOut`；监听 `ClosedHandler` 或由 supervisor 发现永久关闭后，调用 `Service.Shutdown(ctx)` / `Transport.Shutdown(ctx)` 并重建连接与对象；正常退出先 `Shutdown` 再 `conn.Close()`。
+- 监控 `StreamStarted` 与 `StreamEnded` 差值、`ReconnectFailure`、`Shutdown` 的 `msgShutdownResidue` 日志、`SubscriptionCount` 与 handler 执行时长。
+- **残余边界**：`WithMaxCallDuration`/handler ctx 只能通知取消，不能强杀 goroutine；handler 忽略 ctx 或永久阻塞时，资源仍到 handler 返回或进程重启才回收，`WithMaxCallDuration` 不是强杀保证。绑定在永久关闭的 `*nats.Conn` 上的 `Service`/`Transport` 也不会自行重建。
+- **启动提示**：`WithMaxCallDuration` 与 `WithStreamIdleTimeout` 均未设置时，配置了 `WithLogger` 的 `Mount` 会记录 `connectnats: calls have no service-side duration bound` WARN（ADR-093）；它只是提醒，不会拒绝启动，也不会改变默认值。
 
 ## 9. 滚动升级与退出
 

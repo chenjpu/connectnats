@@ -426,6 +426,23 @@ func warnLargeMemoryBudget(conn *nats.Conn, opts *options) {
 	)
 }
 
+// warnCallDurationUnbounded reports a Mount that enables neither server-side
+// call bound. Keepalive detects a silent framed peer but caps neither a call's
+// total duration nor a unary call, which has no keepalive; without a bound, a
+// handler that never returns holds its concurrency slot until process exit.
+// Mount only warns because the right duration depends on the service's
+// legitimate call length, and forcing a default would break long calls.
+func warnCallDurationUnbounded(opts *options) {
+	if opts.logger == nil || opts.maxCallDuration > 0 || opts.streamIdleTimeout > 0 {
+		return
+	}
+	opts.logger.Warn(
+		msgCallDurationUnbounded,
+		"maxCallDuration", opts.maxCallDuration,
+		"streamIdleTimeout", opts.streamIdleTimeout,
+	)
+}
+
 // perStreamBudget is the largest number of bytes one call can hold at once:
 // the count window at the effective per-message limit, capped by the per-stream
 // byte budget. With no count window the byte budget is the only bound, and

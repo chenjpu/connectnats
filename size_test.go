@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"github.com/chenjpu/connectnats/internal/natstest"
@@ -155,6 +156,39 @@ func TestMountWarnsAboutUnboundedMemoryBudget(t *testing.T) {
 			t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 			if got := log.String(); !strings.Contains(got, testCase.wants) {
 				t.Fatalf("Mount log has no %q warning:\n%s", testCase.wants, got)
+			}
+		})
+	}
+}
+
+// TestMountWarnsAboutUnboundedCallDuration pins the Mount-time warning for a
+// service with neither server-side call bound: WithMaxCallDuration and
+// WithStreamIdleTimeout are both zero. Either bound silences the warning.
+func TestMountWarnsAboutUnboundedCallDuration(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		opts  []Option
+		wants bool
+	}{
+		{name: "neither bound", wants: true},
+		{name: "max call duration", opts: []Option{WithMaxCallDuration(time.Second)}},
+		{name: "stream idle timeout", opts: []Option{WithStreamIdleTimeout(time.Second)}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			conn, _ := natstest.RunServer(t)
+			var log syncBuffer
+			opts := append([]Option{WithLogger(slog.New(slog.NewTextHandler(&log, nil)))}, testCase.opts...)
+			service, err := Mount(conn, connect.NewServer(), opts...)
+			if err != nil {
+				t.Fatalf("Mount: %v", err)
+			}
+			t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+			got := strings.Contains(log.String(), msgCallDurationUnbounded)
+			if got != testCase.wants {
+				t.Fatalf("Mount logged duration warning = %v, want %v:\n%s", got, testCase.wants, log.String())
 			}
 		})
 	}

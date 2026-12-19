@@ -154,6 +154,7 @@ func Mount(conn *nats.Conn, server *connect.Server, options ...Option) (*Service
 	previousErr := conn.LastError()
 	warnReadLimitAboveMaxPayload(conn, opts)
 	warnLargeMemoryBudget(conn, opts)
+	warnCallDurationUnbounded(opts)
 
 	routes := make(map[string]connect.Spec)
 	owners := make(map[string]string)
@@ -431,21 +432,50 @@ func (s *Service) abortStreams(err *connect.Error) {
 
 // closePool ends every registered call and refuses new ones. It is reserved for
 // the subscription actually going away: Shutdown, a closed connection, or NATS
-// closing the subscription.
+// closing the subscription. Closing the pool also ends single-message unary
+// calls: unlike a frame stream, a unary call has no keepalive or pool frame to
+// observe the loss, and a client cannot receive a response or cancel once the
+// pool is gone.
 func (s *Service) closePool(err *connect.Error) {
 	s.mu.Lock()
 	s.poolClosed = true
+	if s.closed.Load() {
+		// Shutdown set closed before unsubscribing the pool, so it owns
+		// aborting every call with its own Unavailable message. Returning here
+		// avoids racing it with a second abort path.
+		s.mu.Unlock()
+		return
+	}
+	streams := make([]*serverStream, 0, len(s.streams))
+	for stream := range s.streams {
+		streams = append(streams, stream)
+	}
+	calls := make([]*serverUnaryCall, 0, len(s.cancelRoutes))
+	for _, call := range s.cancelRoutes {
+		calls = append(calls, call)
+	}
 	s.mu.Unlock()
-	s.abortStreams(err)
+	for _, stream := range streams {
+		stream.abortWith(err)
+	}
+	for _, call := range calls {
+		call.abortWith(err)
+	}
 }
 
 // SubscriptionCount returns the number of NATS subscriptions this service
 // owns: one request-inbox pool, plus one method subscription and one
 // cancellation subscription per registered service. When micro discovery is
 // enabled it also includes the single $SRV.> subscription. It is zero after
-// Shutdown. The connection may carry subscriptions created by other users; only
-// the ones Mount created are counted.
+// Shutdown or once the pool subscription has closed. The connection may carry
+// subscriptions created by other users; only the ones Mount created are
+// counted.
 func (s *Service) SubscriptionCount() int {
+	select {
+	case <-s.poolGone:
+		return 0
+	default:
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	count := len(s.subs)

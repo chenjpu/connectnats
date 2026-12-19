@@ -679,6 +679,9 @@ func (s *Service) registerUnary(call *serverUnaryCall) error {
 	if s.closed.Load() {
 		return errorf(connect.CodeUnavailable, "server is not accepting calls")
 	}
+	if s.poolClosed {
+		return errorf(connect.CodeUnavailable, "request inbox pool closed")
+	}
 	if _, exists := s.cancelRoutes[call.streamID]; exists {
 		return errorf(connect.CodeInvalidArgument, "stream ID %q is already active", call.streamID)
 	}

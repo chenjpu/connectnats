@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-091） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-093） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -2914,3 +2914,52 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **为回调另造错误码或吞掉异常**：回调与 `Receive` 路径共用 `terminalErr`、上下文错误映射和既有清理流程；不新增公开错误面。
 
 **后果与复查条件**：修订 ADR-058「做不到的部分」中「ctx 结束且不 `Receive`/`Close` 时资源不自动释放」的结论，以及 ADR-075 第 5 条与 README 对现状的描述；ADR-058 的其余结论（不派生 ctx、`wake` 通道、流式保留 watcher）不变。若以后把一元调用改成异步发送队列或给 `AfterFunc` 增加每次调用的预算约束，重算 `sent` 与取消的先后及可取消 ctx 的分配成本。`TestBenchmarkBudgets` 仍以 `context.Background()` 的 `BenchmarkUnary` 为准。
+
+---
+
+## ADR-092 服务端一元调用在连接永久关闭时随 `closePool` 自动收尾（修订 `stream-lifecycle` 的 `connection_close` 契约）
+
+**背景**：ADR-091 让客户端一元调用在 ctx 结束时能释放本地资源；服务端一元调用仍只把 ctx 绑在客户端 `Connect-Timeout-Ms` 与 `WithMaxCallDuration` 上，没有 keepalive 或连接状态监听（`unary_server.go:183-194`）。连接永久关闭时 `poolGone` 触发 `closePool`，但它只调用 `abortStreams` 处理帧式流（`server.go:420-463`），`cancelRoutes` / `unaryLive` 只有 `Service.Shutdown` 才会处理（`server.go:503-519`）。因此连接关闭后若进程不 `Shutdown`，且没有 deadline / `WithMaxCallDuration`、handler 又不自己返回，handler goroutine、并发槽、`cancelRoutes` 与 `unaryLive` 会一直保留；而池已消失，客户端既收不到响应，也无法再送达取消。此前 `docs/stream-lifecycle.md` 的 `connection_close` 行把这条写成由 `Shutdown` 收尾的显式边界。
+
+**决策**：
+
+1. **`closePool` 同时中止一元调用**：在 `s.mu` 下设置 `poolClosed = true`，并在同一临界区快照 `s.streams` 与 `s.cancelRoutes`；解锁后分别对帧式流与一元调用执行 `abortWith(err)`（`Unavailable`）。一元 `abortWith` 置 `aborted`/`publishedErr`、取消 handler ctx、尝试发布状态并关闭 `statusPublishDone`；handler 返回后既有 `cleanup` 注销 `cancelRoutes`/`unaryLive`、释放并发槽并上报 `StreamEnded`。连接已断时状态发布失败按既有口径计入 `publishFailures`/日志，不阻碍本地清理。
+2. **`Shutdown` 优先，不产生第二条中止路径**：`closePool` 发现 `s.closed` 已置位时只记录 `poolClosed` 并返回，由 `Shutdown` 用自己的 `Unavailable` 文案中止全部调用；`Shutdown` 在此之前已置 `closed`，新调用无法再注册。连接关闭先发生时 `closePool` 设置 `poolClosed` 并 abort 调用；随后进入的 `Shutdown` 由 `abortWith` 的 first-wins 守卫（`unary_server.go:603-608`）保证不会重复取消或重复上报。不在 `closePool` 里置 `closed`，以免破坏 `Shutdown` 的 `first` 分支与 `teardownDone`。
+3. **`registerUnary` 拒绝已关闭的池**：在 `s.closed` 之外检查 `s.poolClosed`，返回 `Unavailable`（`request inbox pool closed`），与帧式 `register`（`server_dispatch.go:264-272`）一致；并发注册要么已被快照 abort，要么注册失败并释放槽。
+4. **`Service.SubscriptionCount` 与 `Transport` 对齐**：`poolGone` 已关闭时返回 0，不再把 NATS 已关闭的订阅计为有效；`s.subs`/`s.poolSub` 的引用释放仍留给 `Shutdown`/GC，属有界保留。
+5. **只处理永久关闭，不改变短时断连契约**：短时断连/重连中 `poolGone` 不关闭，帧式流仍由 keepalive 或 deadline/`WithMaxCallDuration` 兜底，一元调用仍依赖客户端 deadline、`WithMaxCallDuration`、handler 返回或 `Service.Shutdown`；`_cancel` 在断连期间仍可能丢失。handler 忽略 ctx 永不返回时资源仍无法回收（`docs/stream-lifecycle.md` §4）。不新增 API、选项、线协议或默认值。
+
+**证据**：`unary_server_disconnect_test.go` 覆盖：服务端连接关闭取消无 deadline 的一元 handler、释放 `cancelRoutes`/`unaryLive`/并发槽并使 `SubscriptionCount` 归零且 `StreamEnded` 为 `Unavailable`；`Shutdown` 与连接关闭竞态时只结束一次；handler 忽略 ctx 时 `closePool` 不阻塞 demux、残留仍由 handler 返回或 `Shutdown` 收尾；`poolClosed` 后 `registerUnary` 被拒绝。既有 `TestCallsResumeAfterNATSRestart`、`TestInflightStreamSurvivesBothSidesReconnect` 与 `testgate` 覆盖短时断连不回归。
+
+**已否决**：
+
+- **短时断连也立即取消服务端一元调用**：库不拥有 `nats.Conn`，不应覆盖用户的连接回调；短暂断连后 nats.go 可能重连并完成调用，立即取消会误杀仍可完成的请求，也破坏“双方重连后旧流可继续”的既有语义。
+- **只改文档、要求每个应用在 `ClosedHandler` 调用 `Service.Shutdown`**：连接永久关闭后池已不可用，库能自行完成的收尾不应依赖每个使用方都不遗漏；`Shutdown` 仍是进程退出与短时断连的兜底，但不是唯一自愈路径。
+- **在 `closePool` 里直接置 `s.closed = true`**：`Shutdown` 用 `first := !s.closed.Load()` 决定是否执行退订、中止、flush 与关闭 `teardownDone`；提前置位会让后续 `Shutdown` 跳过 teardown 并可能永久等待。用 `poolClosed` 单独表达池/连接不可用更清晰。
+- **连接关闭时跳过所有状态发布与 WARN**：会改变 `PublishFailures` 口径并与帧式 `abortWith` 行为不一致；当前保留失败计数与日志。
+
+**后果与复查条件**：`docs/stream-lifecycle.md` 的 `connection_close` 行由“由 `Shutdown` 收尾 / handler 只在 deadline 或 `Shutdown` 退出”改为“`closePool` 自动中止并取消 handler ctx”，§4“单消息一元 + 连接断开”拆分为永久关闭与短时断连两种情形；`docs/production-deployment.md` §7 同步。行为变化是连接永久关闭时服务端一元 handler 会更早收到 ctx 取消，客户端是否收到错误仍取决于客户端自己的连接/ctx。若将来给一元增加保活或连接级信号（协议 v2），重新评估短时断连路径与 `WithMaxCallDuration` 的必要性。
+
+---
+
+## ADR-093 异常终止的残余边界用标准用法 note 与 `Mount` 启动 WARN 表达，不改协议或强制默认上限
+
+**背景**：ADR-092 已让服务端一元调用随自身池关闭自动收尾；客户端一元由 ADR-091 的 ctx watcher 与连接永久关闭的 `abortAll` 收尾。仍存在的边界是“远端进程死掉但对端 NATS 连接仍活”、`WithKeepalive(0,0)`、`MaxReconnects(-1)`，以及 handler 忽略 ctx 或永久阻塞：前者没有连接关闭信号，后者 Go 无法终止 goroutine。是否应改协议（给一元加保活/每调用通道）或把 `WithMaxCallDuration` 改成强制默认，需要明确裁决。
+
+**决策**：
+
+1. **不改协议、不强制默认 `WithMaxCallDuration`**：协议 v1 已冻结，给一元加每调用通道/保活属于 v2 级变更，且即使有取消信号也不能终止忽略 ctx 的 handler；默认强制调用时长会误杀合法的长调用，库无法替业务选定合法时长（`connectnats.go:666-676`）。`WithMaxCallDuration`、`WithStreamIdleTimeout`、`WithUnaryDeadlineRequired` 保持 opt-in。
+2. **补标准用法 note**：在 `docs/production-deployment.md` §8.1 集中写明异常终止场景的标准配置（客户端一元 deadline、`WithUnaryDeadlineRequired`、直接流 `Close`、服务端 `WithMaxCallDuration`/`WithStreamIdleTimeout`、keepalive 双侧开启、有界 NATS 重连、`ClosedHandler`/supervisor 后 `Shutdown` 并重建、指标观测），并明确“忽略 ctx 的 handler 仍只能靠进程重启回收”的残余边界；README 硬限制段引用该节。
+3. **加一个零 API/零协议变化的启动提示**：`Mount` 在 `WithMaxCallDuration` 与 `WithStreamIdleTimeout` 均为 0 且配置了 `WithLogger` 时记录一条 `connectnats: calls have no service-side duration bound` WARN（`msgCallDurationUnbounded`，带两个配置值）；只提醒、不拒绝、不改默认值，任一上界已配置则保持静默。`NewTransport` 不打印该提示，因为两项仅服务端生效。
+4. **残余边界继续由指标与进程生命周期兜底**：`StreamStarted`/`StreamEnded` 差值、`Shutdown` residue、`ReconnectFailure`、`SubscriptionCount` 与 handler 执行时长用于发现异常；`Transport.Close` 对未 detach 流记 residue 的 X-3 另一半仍留待后续，不在本条范围。
+
+**证据**：新增 `TestMountWarnsAboutUnboundedCallDuration`（`size_test.go`）：两项均未配置时 `Mount` 通过 `WithLogger` 记录该 WARN；仅配置 `WithMaxCallDuration` 或仅配置 `WithStreamIdleTimeout` 时不再记录；既有 `TestMountWarnsAboutLargeDefaultMemoryBudget` 等日志测试不回归。`TestDocumentationConsistency` 校验 ADR 编号、引用与链接。标准用法 note 在 `docs/production-deployment.md` §8.1 与 README 硬限制段。
+
+**已否决**：
+
+- **强制默认 `WithMaxCallDuration`**：改变既有调用语义，长调用会被业务外的时间上限截断；且不解决忽略 ctx 的 handler，只会让运维误以为已有强杀保证。
+- **现在给一元加协议保活（v2）**：协议不兼容，且对不返回的 handler 仍无解；等出现第二方使用或线上 `StreamStarted`/`StreamEnded` 持续失衡（`docs/code-review-tracker.md` X-5）再评估。
+- **只写文档不加启动提示**：默认配置仍然静默，使用方容易漏配；启动 WARN 在已接入 `WithLogger` 的部署中给出一次性提醒，不增加正常配置的日志噪声。
+- **在 `NewTransport` 也打印该提示**：两个上限只对 `Mount` 生效，客户端提示会产生误导。
+
+**后果与复查条件**：无 API、协议、默认值变化；启用 `WithLogger` 且两个上界均关闭的 `Mount` 会多一条 WARN。标准用法 note 是异常终止场景的权威说明；若未来协议 v2 引入一元保活、或强制默认上界被证明安全（有业务时长分布证据），另立 ADR 修订。`docs/code-review-tracker.md` X-3 的 Mount WARN 项标记为已落地，`Transport.Close` residue 项保持未做。

@@ -27,7 +27,7 @@
 |---|---|---|---|---|---|
 | `deadline` | 调用方 ctx | `DeadlineExceeded` | 是（服务端自己也有同一个 deadline，客户端再补一条 best-effort cancel） | `DeadlineExceeded` 或 `Canceled` | 服务端 deadline 到期，或取消先到 |
 | `cancel` | 调用方 `cancel()` | `Canceled` | 是（`_cancel` / `cancel` 帧） | `Canceled` | 立即 |
-| `connection_close` | 调用方 `*nats.Conn` 关闭 | `Unavailable` | **否**（连接已断，没有通道） | `Unavailable`（由 `Shutdown` 收尾） | 只在 deadline 或 `Service.Shutdown` 时 |
+| `connection_close` | 调用方 `*nats.Conn` 关闭 | `Unavailable` | **否**（连接已断，没有通道） | `Unavailable`（`closePool` 自动中止；`Shutdown` 同样收尾） | 永久关闭时 `closePool` 取消 handler ctx；handler 需返回；短时断连仍看 deadline 或 `Service.Shutdown` |
 | `service_shutdown` | `Service.Shutdown` | `Unavailable` | 是（每条在飞调用收到 end/状态） | `Unavailable` | 立即 |
 | `transport_close` | `Transport.Close`/`Shutdown` | `Canceled` | 帧形态与一元形态都发布 cancel | `Canceled` | 立即（连接仍可用时） |
 
@@ -50,7 +50,7 @@
 
 ## 4. 已知缺口
 
-- **单消息一元 + 连接断开**：没有每调用的请求方向通道，客户端连接消失后服务端无法得知。handler 会继续执行到它收到的 deadline，或直到 `Service.Shutdown`；在此期间它可能已经产生了副作用，而调用者看到的是 `Unavailable`。这与 `protocol.md` §13.3 的取消扇出取舍是同一件事，属于已声明行为，不是待修 bug。帧形态在连接仍然存在时可以发布 cancel，但连接断了也只能等 deadline。
+- **单消息一元 + 连接断开**：分两种情形。连接永久关闭（`poolGone`）时 `closePool` 与帧式流一样对每个一元调用执行 `abortWith(Unavailable)`，取消 handler ctx；handler 仍需尊重 ctx 并返回，否则按 handler 不返回的边界残留（ADR-092）。短时断连/重连中池订阅仍活，客户端发出的 `_cancel` 可能丢失，服务端没有每调用请求通道可感知，handler 会继续执行到它收到的 deadline、`WithMaxCallDuration` 或 `Service.Shutdown`；在此期间它可能已经产生副作用，而调用者看到的是 `Unavailable`。这与 `protocol.md` §13.3 的取消扇出取舍是同一件事，属于已声明行为。
 - **安静的池不轮询**：两端只在池里还有消息到达时读取 `subscription.Dropped()`。丢弃之后如果再无消息，调用会等到自己的 deadline，而不是立即 `DataLoss`（`docs/observability.md` §8）。
 - **keepalive 过期**：服务端认为对端已死时不发 end frame（对端大概率收不到），handler 由 `keepaliveExpired` 释放。客户端此时看到的是自己的 ctx 或连接状态，不是服务端的 code。该路径不在本矩阵内。**配置必须双侧对称**：一侧 `WithKeepalive(0,0)` 时，静默期间另一侧会按 timeout 判死健康流；协议没有保活能力位，运行期无法检测。
 - **handler 不返回（无库内根治方案）**：所有通知路径只 `cancel()` 上下文，删除由 handler 返回触发。忽略 ctx 的 handler 会永久占 1 个并发名额与 1 条路由，累计到 `maxConcurrent` 后服务不可用；`Shutdown` 到期返回 ctx 错误，并记录 `msgShutdownResidue`（残留的 `streams`、`unary_calls`、`cancel_routes` 数）。Go 无法终止 goroutine，强删路由又会串话并让 goroutine 数失去上界，因此只能靠上界、观测与部署契约（`pool-registry-audit.md` §4.7）。
@@ -69,6 +69,7 @@
 | 帧接受表、迟到帧不可见 | `state_matrix_test.go`、`TestClientLateFrameAfterEndInvisible`、`TestServerFramesAfterCancelInvisible` |
 | 取消的负向边界与跨服务作用域 | `cancel_negative_test.go` |
 | 连接关闭 / 池关闭 / `Transport.Close` 的在飞调用 | `client_test.go`、`pool_test.go`、`transport_close_test.go` |
+| 服务端一元随连接关闭取消、与 `Shutdown` 竞态、忽略 ctx 的残留 | `unary_server_disconnect_test.go`（ADR-092） |
 | 服务端 `Shutdown` 的等待与并发调用者 | `shutdown_test.go` |
 | deadline 的 end frame 与 handler 取消 | `deadline_test.go` |
 | broker 重启时单侧消失 / 双侧重连的在飞流 | `TestStreamFailsAfterNATSRestart`、`TestCallsResumeAfterNATSRestart`、`TestInflightStreamSurvivesBothSidesReconnect` |

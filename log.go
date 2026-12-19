@@ -42,6 +42,10 @@ const (
 	// per rejection class, so a second rejection compares equal to the first.
 	// The probe is what decided the subscription is not receiving.
 	msgPoolRejectionAmbiguous = "connectnats: pool subscription was rejected again after the connection had already reported the same error"
+	// msgCallDurationUnbounded reports a service mounted without either
+	// server-side call bound. Keepalive only detects a silent framed peer and
+	// does not cap a call; unary calls have no keepalive at all.
+	msgCallDurationUnbounded = "connectnats: calls have no service-side duration bound"
 )
 
 // logProtocolFieldMaxBytes bounds each peer-controlled field in a protocol

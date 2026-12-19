@@ -13,6 +13,8 @@
 ### 修复
 
 - **一元调用放弃后随 ctx 结束自动清理（ADR-091）**：`newUnaryCall` 对带 `Done()` 的调用方 ctx 注册 `context.AfterFunc`；ctx 结束时若响应尚未交付，置终态、唤醒 `Receive`、按需发布取消并释放路由与并发名额；已交付响应（`received`）优先，仍由 `Receive`/`Close` 收尾。`Background`/`TODO` 等 `Done()==nil` 不注册，预算不变；可取消 ctx 的测量为 55 allocs/op、约 5062 B（+3 allocs、约 +142 B）。不派生 context，不改 Go API、线协议、选项默认值或指标。
+- **服务端一元调用在连接永久关闭时自动收尾（ADR-092）**：`Service.closePool` 在请求池订阅消失时在同一临界区快照帧式流与全部一元调用，并分别 `abortWith(Unavailable)`；一元 handler ctx 随之取消，返回后释放 `cancelRoutes`/`unaryLive`/并发槽，不再只依赖 `Service.Shutdown` 兜底。`Shutdown` 已开始时由它统一中止，`registerUnary` 拒绝 `poolClosed` 后的注册，`Service.SubscriptionCount()` 在 `poolGone` 后归零。短时断连/重连中不触发该路径，仍由 keepalive、deadline、`WithMaxCallDuration` 与 `Shutdown` 兜底；不新增 API、线协议或默认值。
+- **异常终止标准用法说明与 `Mount` 启动 WARN（ADR-093）**：`docs/production-deployment.md` §8.1 集中写明客户端/服务端/NATS server 异常终止时的标准配置与残余边界（一元 deadline、`WithUnaryDeadlineRequired`、`WithMaxCallDuration`/`WithStreamIdleTimeout`、keepalive、有界重连与 `Shutdown` 重建、指标观测；忽略 ctx 的 handler 仍只能靠进程重启）；`Mount` 在两项服务端调用上界均未设置且启用 `WithLogger` 时记录 `connectnats: calls have no service-side duration bound` WARN，只提醒不拒绝、不改默认值。
 - **关停窗口无回复请求不再误报 WARN（N12）**：`Service.rejectClosed` 对 `msg.Reply == ""` 的请求直接静默丢弃，不再因无法回复而写 `msgDroppedStatus`/`msgDroppedEnd` WARN，与正常路径的 `dispatchUnary` 一致；带回复 inbox 的请求仍返回 `Unavailable`。
 - **一元 `Receive` 提前返回也释放请求体（N13）**：`serverUnaryCall.Receive` 在调用已被中止或对端已取消的提前返回分支清空 `request` 与内嵌 `requestData`，handler 未读取的请求载荷不再随调用保留。
 - **发布失败计数与 `StreamEnded` 对齐**：帧流的 `timeout`/`abortWith`/`keepaliveIdleExpired` 在持有流锁时、唤醒 handler 前计数，`finalize` 在清理前计数；一元 `abortWith` 在取消 handler 前设置完成信号，`cleanup` 上报 `StreamEnded` 前等待状态发布结束，避免新字段偶发为 0。`abortWith` 仍在锁外发布，未新增锁内网络 I/O。
@@ -31,7 +33,7 @@
 
 ### 证据
 
-- 新增回归：`TestRejectClosedWithoutReplyIsSilent`、`TestUnaryReceiveEarlyReturnReleasesTheRequestPayload`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresCountsFailedAttempts`、`TestMetricsPublishFailuresUnaryCall`、`TestFinalizeClaimsTerminalState`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestCanonicalizeHeadersWithResponseMetadata`、`TestTransportShutdownWaitsForPendingSetup`、`TestTransportShutdownHonorsContextWhilePending`、`TestTransportShutdownWithClosedConnection`、`TestMapPublishError`，并复用既有响应元数据、keepalive 与关停用例。默认/夜间 `trustlab` 证据与 `ci`/`nightly` 将在版本冻结提交上重跑；ADR-085/ADR-086、ADR-087、ADR-088、ADR-089、ADR-090、ADR-091（新增 `unary_context_watch_test.go`）、tracker §18/§19/§20/§21/§22/§23。
+- 新增回归：`TestRejectClosedWithoutReplyIsSilent`、`TestUnaryReceiveEarlyReturnReleasesTheRequestPayload`、`TestMetricsPublishFailuresFrameStream`、`TestMetricsPublishFailuresCountsFailedAttempts`、`TestMetricsPublishFailuresUnaryCall`、`TestFinalizeClaimsTerminalState`、`TestUnaryCleanupWaitsForAbortStatusPublish`、`TestCanonicalizeHeadersWithResponseMetadata`、`TestTransportShutdownWaitsForPendingSetup`、`TestTransportShutdownHonorsContextWhilePending`、`TestTransportShutdownWithClosedConnection`、`TestMapPublishError`，并复用既有响应元数据、keepalive 与关停用例。默认/夜间 `trustlab` 证据与 `ci`/`nightly` 将在版本冻结提交上重跑；ADR-085/ADR-086、ADR-087、ADR-088、ADR-089、ADR-090、ADR-091（新增 `unary_context_watch_test.go`）、ADR-092（新增 `unary_server_disconnect_test.go`）、ADR-093（`TestMountWarnsAboutUnboundedCallDuration`）、tracker §18/§19/§20/§21/§22/§23。
 
 ## [1.0.3] - 2026-12-15
 
