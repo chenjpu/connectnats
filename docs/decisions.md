@@ -2982,7 +2982,7 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **决策**：
 
 1. **解 reader 复用**：`message.go` 新增 `unmarshalReaderPool`、`acquireUnmarshalReader`、`releaseUnmarshalReader`（归还前 `Reset(nil)`）。`clientStream.unmarshalMessage`、`serverStream.unmarshalMessage`、`unaryCall.decodeResponse`、`serverUnaryCall.Receive` 四处 `UnmarshalRead` 调用改用池化 reader；`TestReleaseUnmarshalReaderResets` 钉住归还清空。
-2. **帧流编码缓冲复用**：`clientStream.Send` 与 `serverStream.Send` 从 `encodeBufferPool` 取缓冲并 `defer releaseEncodeBuffer`，`clientStream.encode`/`serverStream.marshalMessage` 改走 `encodeMessageInto`；`encodeMessage` 保留原签名供测试/现有调用。`message.go` 的池注释同步说明一元与帧流都同步发布。
+2. **帧流编码缓冲复用**：`clientStream.Send` 与 `serverStream.Send` 从 `encodeBufferPool` 取缓冲并 `defer releaseEncodeBuffer`，`clientStream.encode`/`serverStream.marshalMessage` 改走 `encodeMessageInto`；原 `encodeMessage` 包装已无调用方，删除（所有发送路径都传缓冲）。`message.go` 的池注释同步说明一元与帧流都同步发布。
 3. **栈上解析帧**：`wire.go` 新增 `parseFrameInto`，生产入站路径（`client_stream.go`、`server_stream.go`、`server_dispatch.go`）改用栈上 `var frame frame`；`parseFrame` 保留为包装，供测试/基准使用并保留 `BenchmarkParseFrame` 的 1 alloc/48 B 预算。
 4. **只改这三项**：`sliceReader`、预分配 header map、header map 复用不做；不做 `sync.Pool` 复用 `frame`；不改默认窗口、不新增自动调优选项、不加透明合批 API；线协议、Go API、`WithWindow(16)` 及其他默认值不变。
 

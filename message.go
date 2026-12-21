@@ -155,24 +155,13 @@ func releaseUnmarshalReader(reader *bytes.Reader) {
 	unmarshalReaderPool.Put(reader)
 }
 
-// encodeMessage encodes and optionally compresses one outbound message. The size
-// limit applies to the bytes that actually go on the wire, matching connect's
-// sendMaxBytes: an uncompressed payload is compared directly, a compressed one
-// after compression.
-func encodeMessage(
-	ctx context.Context,
-	codec connect.Codec,
-	compressor connect.Compressor,
-	compressMinBytes, sendMaxBytes int,
-	msg any,
-) ([]byte, connect.MessageStats, error) {
-	return encodeMessageInto(ctx, new(bytes.Buffer), codec, compressor, compressMinBytes, sendMaxBytes, msg)
-}
-
-// encodeMessageInto is encodeMessage with the marshal buffer supplied by the
-// caller. When the returned payload aliases buffer, the caller must keep buffer
-// alive until the payload has been published; when it is a compressed copy,
-// buffer is free as soon as this returns.
+// encodeMessageInto encodes and optionally compresses one outbound message into
+// the caller-supplied marshal buffer. The size limit applies to the bytes that
+// actually go on the wire, matching connect's sendMaxBytes: an uncompressed
+// payload is compared directly, a compressed one after compression. When the
+// returned payload aliases buffer, the caller must keep buffer alive until the
+// payload has been published; when it is a compressed copy, buffer is free as
+// soon as this returns.
 func encodeMessageInto(
 	ctx context.Context,
 	buffer *bytes.Buffer,
