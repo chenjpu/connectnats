@@ -144,6 +144,17 @@
 
 `Service.SubscriptionCount()` 与 `Transport.SubscriptionCount()` 可用于启动自检；`Close`/`Shutdown` 后应为 0。
 
+### 5.1 吞吐调优：窗口与合批
+
+实测口径与原始表格见 [design.md](design.md) §8.5；本节只给部署动作。默认窗口 16 不变，库不提供自动窗口或自动调优选项。
+
+- **窗口是接收侧配置，按方向生效**：客户端 `WithWindow` 决定服务端→客户端（响应）方向的未消费条数，服务端 `WithWindow` 决定客户端→服务端（请求）方向。只调大发送侧没有用，要调的是接收侧。
+- **默认 16 是通用折中**：它避开了窗口 1「每条消息等一次 credit 往返」的悬崖，同时压住默认最坏内存上界。进程内 NATS、1000 条消息/流实测（linux/amd64）：窗口 1 约 20–21k msgs/s，16 约 192–201k，64 约 320–333k，不限（显式 `WithStreamMaxBytes(64<<20)`）约 615–632k。单流稳态上限约为 `window / credit 往返延迟`（量级估计），高 RTT 链路受影响明显。
+- **什么时候调大**：服务端流或大量响应先按默认值上线；若 profile 显示发送端阻塞在 credit 往返、且接收端消费得过来，把**接收侧**调到 `WithWindow(64)`。调到 64 后必须重算预算：`每流上界 = min(64 × 有效接收上限, WithStreamMaxBytes)`；关闭 `WithStreamMaxBytes` 时最坏上界是默认的 4 倍，应按 §5 的表缩小 `WithMaxConcurrentCalls`，或显式设置 `WithStreamMaxBytes`。
+- **`WithWindow(0)`（不限）只用于可信内网或基准**：必须同时设置 `WithStreamMaxBytes`，否则构造失败；慢消费者溢出按 `DataLoss` 暴露，`WithReadBuffer` 决定每流队列容量（默认 1024）与共享池队列下限 256。不要把不限窗口当成通用吞吐开关。
+- **低延迟小消息不要盲目调大**：窗口越大，慢消费者或突发流量时允许的未消费缓冲峰值越高；先确认接收速度跟得上。
+- **应用层合批优先于调窗口**：每个 `Send` 就是一条独立消息边界，参与序号、credit、压缩、`sendMaxBytes`、`MessageStats` 与逐消息错误处理，库不会在内部透明合并多次 `Send`。需要高吞吐时把多个业务项放进一条 protobuf 消息（`repeated` 字段或批量请求），或定义批量一元方法：消息数少 N 倍，帧头、credit、解析与每消息分配也同步少 N 倍，这是比调窗口更大的杠杆，批量语义由业务显式约定。
+
 ## 6. `$SRV` 发现（可选）
 
 `WithMicroDiscovery` 默认关闭，关闭时零订阅、零行为变化。启用时每个 `Service` 增加一条 `$SRV.>` 纯订阅（不参与 queue group），并读取 `Metrics` 的 `StreamEnded` 生成 `num_requests`/`num_errors`。

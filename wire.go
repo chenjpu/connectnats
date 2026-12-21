@@ -112,28 +112,39 @@ type frame struct {
 // must be a known frame name. Frame-specific headers are validated by the
 // caller so that each failure can carry the code the protocol prescribes.
 func parseFrame(raw map[string][]string, payload []byte) (*frame, error) {
+	parsed := new(frame)
+	if err := parseFrameInto(parsed, raw, payload); err != nil {
+		return nil, err
+	}
+	return parsed, nil
+}
+
+// parseFrameInto fills f with the validated frame. Production callers pass a
+// stack frame so parsing a received message does not allocate.
+func parseFrameInto(f *frame, raw map[string][]string, payload []byte) error {
 	header, responseMetaPresent, responseMetaBytes, err := canonicalizeHeadersWithResponseMetadata(raw)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	kindName, ok, err := headerSingle(header, headerFrame)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !ok {
-		return nil, errorf(connect.CodeInternal, "missing %s header", headerFrame)
+		return errorf(connect.CodeInternal, "missing %s header", headerFrame)
 	}
 	kind, known := knownFrameKinds[kindName]
 	if !known {
-		return nil, errorf(connect.CodeInternal, "unknown frame %q", kindName)
+		return errorf(connect.CodeInternal, "unknown frame %q", kindName)
 	}
-	return &frame{
+	*f = frame{
 		kind:                kind,
 		header:              header,
 		payload:             payload,
 		responseMetaPresent: responseMetaPresent,
 		responseMetaBytes:   responseMetaBytes,
-	}, nil
+	}
+	return nil
 }
 
 // string reads a single-valued string header.

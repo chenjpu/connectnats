@@ -20,18 +20,33 @@ import (
 )
 
 // TestReleaseEncodeBufferResets pins the part of the pool contract the unary
-// send paths rely on: a released buffer holds no bytes, so the next owner can
-// marshal into it without a prefix of the previous message. The reset is
-// observed on the buffer itself, so the test does not depend on sync.Pool
-// handing the same object back. It is deliberately not parallel: the released
-// buffer is back in the shared pool, and another goroutine owning it would make
-// the length read a race.
+// and frame-stream send paths rely on: a released buffer holds no bytes, so the
+// next owner can marshal into it without a prefix of the previous message. The
+// reset is observed on the buffer itself, so the test does not depend on
+// sync.Pool handing the same object back. It is deliberately not parallel: the
+// released buffer is back in the shared pool, and another goroutine owning it
+// would make the length read a race.
 func TestReleaseEncodeBufferResets(t *testing.T) {
 	buffer := acquireEncodeBuffer()
 	buffer.WriteString("previous payload")
 	releaseEncodeBuffer(buffer)
 	if buffer.Len() != 0 {
 		t.Fatalf("released buffer still holds %d bytes", buffer.Len())
+	}
+}
+
+// TestReleaseUnmarshalReaderResets pins the same contract for the reader passed
+// to Codec.UnmarshalRead: releasing clears it so a later reader cannot observe
+// bytes from a previous message. Like the encode-buffer test, it is deliberately
+// not parallel because the released reader returns to the shared pool.
+func TestReleaseUnmarshalReaderResets(t *testing.T) {
+	reader := acquireUnmarshalReader([]byte("previous payload"))
+	if reader.Len() != len("previous payload") {
+		t.Fatalf("acquired reader holds %d bytes, want %d", reader.Len(), len("previous payload"))
+	}
+	releaseUnmarshalReader(reader)
+	if reader.Len() != 0 {
+		t.Fatalf("released reader still holds %d bytes", reader.Len())
 	}
 }
 

@@ -329,8 +329,8 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 		s.lateFrames.Add(1)
 		return false
 	}
-	frame, err := parseFrame(msg.Header, msg.Data)
-	if err != nil {
+	var frame frame
+	if err := parseFrameInto(&frame, msg.Header, msg.Data); err != nil {
 		s.terminate(err)
 		return false
 	}
@@ -341,7 +341,7 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 	// Connect-Consumed may ride on any frame, not only on credit (protocol.md
 	// §8.3), so merge it before dispatching by kind.
 	advanced := false
-	if consumed, ok, err := consumedOf(frame); err != nil {
+	if consumed, ok, err := consumedOf(&frame); err != nil {
 		s.terminate(err)
 		return false
 	} else if ok {
@@ -355,7 +355,7 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 	case frameMsg:
 		// A data frame is the primary sign of progress.
 		s.progress.markSeen()
-		return s.handleInboundMsg(frame)
+		return s.handleInboundMsg(&frame)
 	case frameCloseSend:
 		s.mu.Lock()
 		if s.terminating == nil {
@@ -370,7 +370,7 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 	case frameCredit:
 		// The value was merged above; a credit frame without the header is a
 		// protocol error.
-		if _, ok, _ := consumedOf(frame); !ok {
+		if _, ok, _ := consumedOf(&frame); !ok {
 			s.terminate(errorf(connect.CodeInternal, "frame credit: missing %s header", headerConsumed))
 			return false
 		}
@@ -581,7 +581,9 @@ func (s *serverStream) flushHeadersLocked() error {
 // WithSendStallTimeout set, a full window that stays full for the whole timeout
 // returns CodeResourceExhausted instead of blocking the handler forever.
 func (s *serverStream) Send(msg any) error {
-	payload, stats, err := s.marshalMessage(msg)
+	buffer := acquireEncodeBuffer()
+	defer releaseEncodeBuffer(buffer)
+	payload, stats, err := s.marshalMessage(buffer, msg)
 	if err != nil {
 		return err
 	}
@@ -1050,7 +1052,9 @@ func (s *serverStream) decodeMessage(message streamMessage) (streamMessage, erro
 // unmarshalMessage decodes one request message and records its size.
 func (s *serverStream) unmarshalMessage(message streamMessage, msg any) error {
 	if len(message.data) > 0 {
-		if err := s.codec.UnmarshalRead(s.ctx, bytes.NewReader(message.data), msg); err != nil {
+		reader := acquireUnmarshalReader(message.data)
+		defer releaseUnmarshalReader(reader)
+		if err := s.codec.UnmarshalRead(s.ctx, reader, msg); err != nil {
 			return errorf(connect.CodeInvalidArgument, "unmarshal message: %v", err).WithCause(err)
 		}
 	}
@@ -1062,9 +1066,10 @@ func (s *serverStream) unmarshalMessage(message streamMessage, msg any) error {
 }
 
 // marshalMessage encodes and optionally compresses one response message.
-func (s *serverStream) marshalMessage(msg any) ([]byte, connect.MessageStats, error) {
-	return encodeMessage(
+func (s *serverStream) marshalMessage(buffer *bytes.Buffer, msg any) ([]byte, connect.MessageStats, error) {
+	return encodeMessageInto(
 		s.ctx,
+		buffer,
 		s.codec,
 		s.compressor,
 		s.opts.compressMinBytes,

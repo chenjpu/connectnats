@@ -90,11 +90,11 @@ func decompressMessage(
 	return streamMessage{data: data, size: len(data), compressedSize: size, decoded: true}, nil
 }
 
-// encodeBufferPool recycles the marshal buffers of single-message unary calls.
-// A frame stream keeps its buffer because an outbound frame's payload can wait
-// in the outbox until the peer grants credit; a unary call publishes once, and
-// nats.go copies the payload into its write buffer before PublishMsg returns,
-// so the buffer is reusable as soon as that call returns.
+// encodeBufferPool recycles the marshal buffers of outbound messages. Both
+// single-message unary calls and frame-stream Sends publish synchronously and
+// return only after PublishMsg has copied the payload into nats.go's write
+// buffer, so the buffer is reusable as soon as the send path returns. The
+// client outbox holds only control frames and carries no payload.
 var encodeBufferPool = sync.Pool{
 	New: func() any { return new(bytes.Buffer) },
 }
@@ -130,6 +130,29 @@ func releaseEncodeBuffer(buffer *bytes.Buffer) {
 // cannot pin its backing array on every P for the life of the process.
 func encodeBufferKeepable(buffer *bytes.Buffer) bool {
 	return buffer.Cap() <= encodeBufferPoolMax
+}
+
+// unmarshalReaderPool recycles the reader passed to Codec.UnmarshalRead. The
+// codec contract keeps src valid only for the duration of the call, so the
+// reader is free as soon as UnmarshalRead returns.
+var unmarshalReaderPool = sync.Pool{
+	New: func() any { return new(bytes.Reader) },
+}
+
+// acquireUnmarshalReader returns a pooled bytes.Reader positioned at data.
+func acquireUnmarshalReader(data []byte) *bytes.Reader {
+	reader, ok := unmarshalReaderPool.Get().(*bytes.Reader)
+	if !ok {
+		return bytes.NewReader(data)
+	}
+	reader.Reset(data)
+	return reader
+}
+
+// releaseUnmarshalReader clears and returns reader to the pool.
+func releaseUnmarshalReader(reader *bytes.Reader) {
+	reader.Reset(nil)
+	unmarshalReaderPool.Put(reader)
 }
 
 // encodeMessage encodes and optionally compresses one outbound message. The size

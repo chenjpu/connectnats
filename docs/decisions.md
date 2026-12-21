@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-093） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-094） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -2963,3 +2963,52 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **在 `NewTransport` 也打印该提示**：两个上限只对 `Mount` 生效，客户端提示会产生误导。
 
 **后果与复查条件**：无 API、协议、默认值变化；启用 `WithLogger` 且两个上界均关闭的 `Mount` 会多一条 WARN。标准用法 note 是异常终止场景的权威说明；若未来协议 v2 引入一元保活、或强制默认上界被证明安全（有业务时长分布证据），另立 ADR 修订。`docs/code-review-tracker.md` X-3 的 Mount WARN 项标记为已落地，`Transport.Close` residue 项保持未做。
+
+---
+
+## ADR-094 每消息解 reader 复用、帧流编码缓冲复用与栈上解析帧（supersede ADR-069 事实 3 与决策 4）
+
+**背景**：1.0 冻结了线协议、Go API 与选项默认值；ADR-073 的真实 100 并发压测显示库内 CPU 只占 9–14%、GC 不在前列，因此这一轮只做不改协议/API/默认值的局部小清理，不做协议 v2、自研 NATS 解析器或大对象池。候选从 `BenchmarkServerStreamWindow/window=16` 的 `alloc_objects` 与常规基准选出：`bytes.NewReader`、帧流每消息新建的 `encodeMessage` 缓冲、每收帧新建的 `*frame`，以及两个被实测否决的候选（自定义 `sliceReader`、预分配出站 header map）。同时重新核对默认窗口 16 的取舍与部署调优文档。
+
+**事实**（2026-12-21，WSL2 linux/amd64，Go 1.27.5，nats.go v1.56.0，`taskset -c 0-3`，进程内 NATS）：
+
+1. `Codec.UnmarshalRead` 的契约写明 `dst` 与 `src` 只在调用期间有效，codec 返回后不得保留或继续使用；因此把传给它的 `*bytes.Reader` 放回 `sync.Pool` 是契约允许的。原先每解一条消息调用一次 `bytes.NewReader`（48 B/次）。
+2. 帧流的 `Send` 并不是异步排队：客户端 `clientStream.Send` 在 `sendLocked` 里同步等待 ready/credit 后立即 `publishLocked`，首条消息随 `open` 同步发布；服务端 `serverStream.Send` 同样等 credit 后同步 `publishLocked`。nats.go `PublishMsg`/`publish` 在返回前已把 header 与 payload 拷进写缓冲（ADR-069 事实 1）。客户端的 `outbox`/`outboundFrame.payload` 只在 `flushOutboxLocked` 被读，两处 append 都只写 `outboundFrame{frame: frame}`，没有任何写入 payload 的生产路径；outbox 实际只排 `close-send`/`credit` 控制帧。因此 `Send` 返回即可归还 `encodeBufferPool` 的 `*bytes.Buffer`，打开帧、压缩与非压缩、发布失败路径都成立。
+3. `parseFrame` 每个收到的帧都 `new(frame)`（48 B/次）；生产调用点可以把 `frame` 放在栈上，由 `parseFrameInto(f *frame, …)` 填充。
+4. **自定义 `sliceReader` 不做**：`&sliceReader{…}` 传入 `io.Reader` 接口仍逃逸到堆（`go build -gcflags=-m` 显示 `moved to heap`），只可能把 48 B 降到 24 B，分配次数不变，还多一个新类型。
+5. **预分配 header map 不做**：微基准对比 map literal 与 `make(map[string][]string, 8)`：2 键 79.55 vs 79.30 ns、均 79 B/6 allocs；4 键 55.71 vs 55.84 ns、均 64 B/4 allocs，零收益。真正开销在 `setHeader` 的每键 `[]string` 与 `setHeaderInt` 的 `FormatInt`；每流复用 header map 仍按 ADR-063 否决。
+6. **默认 `WithWindow(16)` 不改**：实测窗口 1 为 20.5–21.2k msgs/s、16 为 192–201k、64 为 320–333k、不限为 615–632k（每次调用 1000 条）；16 已避开窗口 1 的约 10 倍悬崖，同时保持 `window × 有效接收上限` 的默认最坏上界（NATS 默认 1 MiB 时每流 16 MiB，改 64 则 64 MiB，1024 并发上界从 16 GiB 变 64 GiB）并钉住 `TestByteEnvelopeSentinel`。窗口属于接收侧配置，按方向生效；批量响应用户可在消费侧显式调 `WithWindow(64)` 并按公式重算预算，调优步骤写入 `production-deployment.md` §5.1，应用层合批仍由业务用 `repeated`/批量一元显式表达，库不做透明合并。
+
+**决策**：
+
+1. **解 reader 复用**：`message.go` 新增 `unmarshalReaderPool`、`acquireUnmarshalReader`、`releaseUnmarshalReader`（归还前 `Reset(nil)`）。`clientStream.unmarshalMessage`、`serverStream.unmarshalMessage`、`unaryCall.decodeResponse`、`serverUnaryCall.Receive` 四处 `UnmarshalRead` 调用改用池化 reader；`TestReleaseUnmarshalReaderResets` 钉住归还清空。
+2. **帧流编码缓冲复用**：`clientStream.Send` 与 `serverStream.Send` 从 `encodeBufferPool` 取缓冲并 `defer releaseEncodeBuffer`，`clientStream.encode`/`serverStream.marshalMessage` 改走 `encodeMessageInto`；`encodeMessage` 保留原签名供测试/现有调用。`message.go` 的池注释同步说明一元与帧流都同步发布。
+3. **栈上解析帧**：`wire.go` 新增 `parseFrameInto`，生产入站路径（`client_stream.go`、`server_stream.go`、`server_dispatch.go`）改用栈上 `var frame frame`；`parseFrame` 保留为包装，供测试/基准使用并保留 `BenchmarkParseFrame` 的 1 alloc/48 B 预算。
+4. **只改这三项**：`sliceReader`、预分配 header map、header map 复用不做；不做 `sync.Pool` 复用 `frame`；不改默认窗口、不新增自动调优选项、不加透明合批 API；线协议、Go API、`WithWindow(16)` 及其他默认值不变。
+
+**证据**（同机 `-count=3`，基线与本树对比；耗时为区间，分配数为确定值）：
+
+| 基准 | 基线 allocs / B | 本树 allocs / B | 耗时 |
+|---|---|---|---|
+| `BenchmarkUnary`（默认 GOMAXPROCS） | 52 / 4,960–4,963 | **50 / 4,869–4,876** | 约 -4%（约 120 µs → 105–120 µs/op，受噪声影响） |
+| `BenchmarkBidiPingPong`（默认 GOMAXPROCS） | 42 / 2,548–2,550 | **34 / 2,137** | 约 -3% |
+| `BenchmarkBidiPingPong`（`taskset -c 0-3`） | 41–42 / 2,531–2,535 | **33–34 / 2,117–2,120** | 约 66–69 µs → 30–65 µs/op（噪声大） |
+| `BenchmarkBidiOpen`（`taskset -c 0-3`） | 140 / 13,411–13,416 | **130 / 12,898–12,912** | 约 -3% |
+| `ServerStreamWindow/window=16`（`taskset -c 0-3`） | 18,409–18,413 / 约 1.56 MB | **14,278–14,284 / 约 1.35 MB**（-22% 对象、-14% 字节） | 约 5.02–5.18 ms → 4.85–5.00 ms（-3%） |
+
+- `BenchmarkBidiPingPong` 的 33/34 差异来自 `GOMAXPROCS`：基线上同样有 41（单 P）与 42（多 P）的差别，预算按上限取 34。
+- `BenchmarkParseFrame` 保持 1 alloc/48 B（包装本身）。
+- 基准预算收紧：`bench_budget_test.go` 的 `BenchmarkUnary` 52/5000 → **50/4920**，`BenchmarkBidiPingPong` 42/2570 → **34/2170**；`BenchmarkParseFrame` 1/48 不变。
+- 原型先通过 `go test -short` 与 `go test -race -short`，移植后通过 `go test -short`、全量 `-race` 与文档一致性测试；详见 `code-review-tracker.md` §24。
+
+**被 supersede 的旧记录**（旧文不改，仅在此标注作废范围）：
+
+- ADR-069 事实 3「帧流不能照搬：`outboundFrame.payload` 要等到窗口 credit 才发布，回收点跨 goroutine、不可判定」——与当前代码不符，`outboundFrame.payload` 没有写入点，outbox 只含控制帧；帧流 `Send` 同步发布，作废。
+- ADR-069 决策 4「只改一元：`clientStream.encode` 与 `serverStream.marshalMessage` 继续每消息新建」——作废，帧流两处已改走 `encodeMessageInto` 与池。
+- ADR-069「已否决」第一条中「给帧流也池化（回收点不可判定）」——编码缓冲部分作废；header map 复用与压缩缓冲池化的否决不受影响（ADR-063 与 ADR-069 其余部分仍有效）。
+- ADR-069 supersede 清单里「ADR-060 决策 1/3 与 ADR-067 末尾『编码缓冲仍是每次新建』对一元作废、对帧流仍成立」——对帧流也改为作废；ADR-060 决策 2（不池化解压缓冲）不受影响。
+- ADR-060 决策 1「不池化 `encodeMessage` 的 `bytes.Buffer`」与 ADR-067 末尾的「编码缓冲每次新建」——经本条对帧流也作废。
+
+**已否决**：自定义 `sliceReader`（接口传参仍逃逸，不减 alloc，增类型）；预分配出站 header map（零收益）；`sync.Pool` 复用 `*frame`（`parseFrameInto` 栈帧已消除分配，池反而给每条消息加一次 Get/Put 与生命周期约束）；把 `unmarshalReaderPool` 的记录切片与 reader 一起放回（reader 的 `Reset(nil)` 已断开引用）；改默认窗口或增加自动窗口/透明合批（改动默认预算与消息边界语义，见事实 6）。
+
+**后果与复查条件**：无 API、线协议、选项默认值变化；`BenchmarkUnary`/`BenchmarkBidiPingPong` 预算下调，分配数增加会被 `TestBenchmarkBudgets` 拦住。若将来 `Send` 改成异步队列、或换用不保证 `PublishMsg` 同步拷贝的客户端，必须先撤销本条；若 `Codec` 契约改为允许保留 `src`，reader 复用同样必须先撤销。部署调优文档见 `docs/production-deployment.md` §5.1；上游 nats.go header 解析优化（`readMIMEHeader`/`DecodeHeadersMsg` 占 profile 大头）不在本仓库范围，需单独向上游提交。

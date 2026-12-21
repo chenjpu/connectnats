@@ -74,6 +74,7 @@
 | — | 每调用常量 header 值、procedure 缓存与请求体内嵌（**已落地，ADR-067**） | `BenchmarkUnary` 的 alloc profile：`setHeader` 5.0/op、服务端 `&streamMessage{}` 1.0/op | `BenchmarkUnary` 66 → 60 `allocs/op`、5317 → 5293–5302 B；`BidiPingPong` 43 → 42；共享切片只读，协议与 API 不变 |
 | — | 每调用路由表的 `sync.Map` 开销（**已落地，ADR-068**） | `BenchmarkUnary` 的 alloc profile：`attach` 与 `registerUnary` 各 1 个 entry 节点 + 1 次键装箱，合计 4.0/op | `BenchmarkUnary` 60 → 56 `allocs/op`、5302 → 5159–5167 B；`BidiPingPong` 不变，全量 `-race` 通过 |
 | — | 一元编码缓冲复用（**已落地，ADR-069**） | `BenchmarkUnary` 的 alloc profile：两端各 1 个逃逸的 `bytes.Buffer` + 1 次 `grow`，合计 4.0/op | `BenchmarkUnary` 56 → 52 `allocs/op`、5166 → 4941–4950 B；帧流仍每消息新建（ADR-060 对帧流的结论不变） |
+| — | 每消息解 reader、帧流编码缓冲与栈上解析帧（**已落地，ADR-094**） | `ServerStreamWindow/window=16` 的 alloc profile：`bytes.NewReader`、帧流 `encodeMessage`、`parseFrame` 各 1 alloc/消息；复核实测 `outboundFrame.payload` 无写入点，帧流 `Send` 同步发布 | `BenchmarkUnary` 52 → 50、`BidiPingPong` 42 → 33–34（预算按 GOMAXPROCS 上限取 34）、`ServerStreamWindow/window=16` 18,409–18,413 → 14,278–14,284 allocs/op（-22% 对象、-14% 字节）；`sliceReader` 与预分配 header map 实测无收益不做；默认窗口 16 不变 |
 | — | #8 `callMetrics` | 随 `C8#6`（ADR-045）一起 | 不单独排期 |
 
 `#7` 不做，除非先有构造期并发终止的新用例；它的收益是负的（删的是正确代码）。

@@ -218,8 +218,8 @@ func BenchmarkUnaryWindow(b *testing.B) {
 }
 
 // BenchmarkServerStreamWindow is M6-T11: a 1000-message server stream at window
-// 1, the default, 64, and unlimited. Small windows trade credit round trips for
-// bounded memory; unlimited is fastest but pushes the buffering into the
+// 1, the default (16), 64, and unlimited. Small windows trade credit round trips
+// for bounded memory; unlimited is fastest but pushes the buffering into the
 // subscription channel.
 func BenchmarkServerStreamWindow(b *testing.B) {
 	for _, window := range []int{1, defaultWindow, 64, 0} {

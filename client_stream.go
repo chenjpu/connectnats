@@ -286,7 +286,9 @@ func (s *clientStream) Send(msg any) error {
 	}
 	s.mu.Unlock()
 
-	payload, stats, err := s.encode(msg)
+	buffer := acquireEncodeBuffer()
+	defer releaseEncodeBuffer(buffer)
+	payload, stats, err := s.encode(buffer, msg)
 	if err != nil {
 		return err
 	}
@@ -763,8 +765,8 @@ func (s *clientStream) handleInbound(msg *nats.Msg) bool {
 			return false
 		}
 	}
-	frame, err := parseFrame(msg.Header, msg.Data)
-	if err != nil {
+	var frame frame
+	if err := parseFrameInto(&frame, msg.Header, msg.Data); err != nil {
 		s.abort(err)
 		return false
 	}
@@ -775,7 +777,7 @@ func (s *clientStream) handleInbound(msg *nats.Msg) bool {
 	// Connect-Consumed may ride on any frame, not only on credit (protocol.md
 	// §8.3), so merge it before dispatching by kind. A credit above the number
 	// of messages this side published is a peer violation, not a duplicate.
-	if consumed, ok, err := consumedOf(frame); err != nil {
+	if consumed, ok, err := consumedOf(&frame); err != nil {
 		s.abort(err)
 		return false
 	} else if ok {
@@ -786,19 +788,19 @@ func (s *clientStream) handleInbound(msg *nats.Msg) bool {
 	}
 	switch frame.kind {
 	case frameReady:
-		return s.handleReady(frame)
+		return s.handleReady(&frame)
 	case frameHeaders:
-		return s.handleHeaders(frame)
+		return s.handleHeaders(&frame)
 	case frameMsg:
-		return s.handleMsg(frame)
+		return s.handleMsg(&frame)
 	case frameCredit:
-		return s.handleCredit(frame)
+		return s.handleCredit(&frame)
 	case framePing:
 		// Receiving any frame proves the server is alive. The deadline that
 		// acts on this observation lives in keepalive.go, shared per Transport.
 		return true
 	case frameEnd:
-		return s.handleEnd(frame)
+		return s.handleEnd(&frame)
 	default:
 		s.abort(errorf(connect.CodeInternal, "unexpected %s frame on the response inbox", frame.kind))
 		return false
@@ -1384,10 +1386,11 @@ func (s *clientStream) recordSendLocked(stats connect.MessageStats) {
 }
 
 // encode marshals and optionally compresses one request message.
-func (s *clientStream) encode(msg any) ([]byte, connect.MessageStats, error) {
+func (s *clientStream) encode(buffer *bytes.Buffer, msg any) ([]byte, connect.MessageStats, error) {
 	defer recoverClientPanic(s)
-	return encodeMessage(
+	return encodeMessageInto(
 		s.ctx,
+		buffer,
 		s.codec,
 		s.compressor,
 		s.opts.compressMinBytes,
@@ -1409,7 +1412,9 @@ func (s *clientStream) decodeMessage(message streamMessage) (streamMessage, erro
 // arrived.
 func (s *clientStream) unmarshalMessage(message streamMessage, msg any) error {
 	defer recoverClientPanic(s)
-	if err := s.codec.UnmarshalRead(s.callerCtx, bytes.NewReader(message.data), msg); err != nil {
+	reader := acquireUnmarshalReader(message.data)
+	defer releaseUnmarshalReader(reader)
+	if err := s.codec.UnmarshalRead(s.callerCtx, reader, msg); err != nil {
 		return errorf(connect.CodeInvalidArgument, "unmarshal message: %v", err).WithCause(err)
 	}
 	if s.info != nil {

@@ -15,7 +15,6 @@
 package connectnats
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -434,7 +433,9 @@ func (c *serverUnaryCall) Receive(msg any) error {
 		return err
 	}
 	if len(decoded.data) > 0 {
-		if err := c.codec.UnmarshalRead(c.ctx, bytes.NewReader(decoded.data), msg); err != nil {
+		reader := acquireUnmarshalReader(decoded.data)
+		defer releaseUnmarshalReader(reader)
+		if err := c.codec.UnmarshalRead(c.ctx, reader, msg); err != nil {
 			return errorf(connect.CodeInvalidArgument, "unmarshal message: %v", err).WithCause(err)
 		}
 	}

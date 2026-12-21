@@ -617,7 +617,9 @@ func (c *unaryCall) decodeResponse(raw *nats.Msg, msg any) error {
 	if err != nil {
 		return err
 	}
-	if err := c.codec.UnmarshalRead(c.ctx, bytes.NewReader(decoded.data), msg); err != nil {
+	reader := acquireUnmarshalReader(decoded.data)
+	defer releaseUnmarshalReader(reader)
+	if err := c.codec.UnmarshalRead(c.ctx, reader, msg); err != nil {
 		return errorf(connect.CodeInvalidArgument, "unmarshal message: %v", err).WithCause(err)
 	}
 	if c.info != nil {

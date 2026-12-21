@@ -976,3 +976,26 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 文档 | `client_stream.go` 注释、`.github/workflows/ci.yml` 注释与步骤、`size_test.go`、`transport_close_test.go`、`unary_publish_test.go`、`CHANGELOG.md` `[Unreleased]`、ADR-090、本 §23；`v1.0.3` 的 tag/Release/历史证据与历史文档文本不改 |
 | 验证 | go1.27.5 下 `gofmt -l .`、`go vet ./...`、`golangci-lint run ./...`、`go test -race -count=1 ./...`、`TestDocumentationConsistency`、`TestBenchmarkBudgets`（预算断言未放宽）；`CGO_ENABLED=0 GOARCH=386 go vet .`（Windows 与 WSL）；默认/夜间 `trustlab` 证据仍待版本冻结提交生成 |
 | 剩余/未验证 | CI 新 run 待推送后复核；`Shutdown` 的「ctx 与 drain 同时完成」等价竞态分支未单测；已知限制不变（`Shutdown` 不排空、C6、P1-01、无调用方身份、资源上界默认关闭）；`tools/v1.0.0` 不动，暂不打新 tag |
+
+## 24. 每消息分配小清理与窗口调优文档：解 reader、帧流编码缓冲、栈上解析帧（2026-12-21）
+
+来源：对 2/3 优化方向的评估复核——不改协议、不改 API、不改默认窗口的前提下的配置/文档优化与三项内部小优化。裁决见 ADR-094；不改 Go API、线协议、选项默认值与 `WithWindow(16)`，ADR-069 旧文不改（由 ADR-094 标注 supersede 范围）。
+
+| 项 | 内容 |
+|---|---|
+| 解 reader 复用（已改） | `message.go` 新增 `unmarshalReaderPool` 与 `acquireUnmarshalReader`/`releaseUnmarshalReader`（归还前 `Reset(nil)`）；`clientStream.unmarshalMessage`、`serverStream.unmarshalMessage`、`unaryCall.decodeResponse`、`serverUnaryCall.Receive` 四处 `Codec.UnmarshalRead` 改用池化 `*bytes.Reader`。依据 `connect.Codec` 契约：`src` 仅在调用期间有效，codec 返回后不得保留或使用。每消息省 1 alloc/48 B |
+| 帧流编码缓冲复用（已改） | `clientStream.Send` 与 `serverStream.Send` 取 `encodeBufferPool` 并 `defer releaseEncodeBuffer`，`encode`/`marshalMessage` 改走 `encodeMessageInto`；`message.go` 池注释更新。依据：两端 `Send` 同步等待 ready/credit 后立即 `PublishMsg`，nats.go `publish` 返回前已把 header/payload 拷进写缓冲；客户端 outbox 两处 append 均不带 payload，`outboundFrame.payload` 无写入点。每消息省 1 alloc/112 B |
+| 栈上解析帧（已改） | `wire.go` 新增 `parseFrameInto`，`client_stream.go`/`server_stream.go`/`server_dispatch.go` 生产入站路径改用栈上 `var frame frame`；`parseFrame` 保留为包装供测试/基准使用 |
+| 不做项 | 自定义 `sliceReader`：传进 `io.Reader` 接口仍逃逸（`-gcflags=-m` `moved to heap`），仅 48→24 B 不减 alloc，且多一类型；预分配出站 header map：微基准 2 键 79.55 vs 79.30 ns（均 79 B/6 allocs）、4 键 55.71 vs 55.84 ns（均 64 B/4 allocs），零收益；每流复用 header map 维持 ADR-063 否决；`sync.Pool` 复用 `*frame` 不做（栈帧已消除分配）；默认窗口不改、无自动窗口；库不做透明合批（每个 `Send` 是消息边界，涉及序号/credit/压缩/`MessageStats`/逐消息错误语义） |
+| 窗口评估（文档已改） | 默认 `defaultWindow=16` 冻结：实测 1 约 20.5–21.2k msgs/s、16 约 192–201k、64 约 320–333k、0 约 615–632k（1000 条/调用）；16 避开窗口 1 的约 10 倍悬崖且保持默认每流上界（NATS 默认 1 MiB 时 16 MiB，改 64 为 64 MiB）。`docs/production-deployment.md` 新增 §5.1：接收侧按方向配置、64 的重算预算公式、`WithWindow(0)` 仅可信内网且必须配 `WithStreamMaxBytes`、慢消费者 `DataLoss`、应用层 repeated/批量一元合批优先；`docs/design.md` §8.5 增加交叉引用；`transport_bench_test.go` 修正「window 1 是默认」的过期注释 |
+| 基准（WSL2 linux/amd64，Go 1.27.5，nats.go v1.56.0，`taskset -c 0-3`，进程内 NATS，`-count=3`） | `BenchmarkUnary` 52 / 4,960–4,963 B → **50 / 4,869–4,876 B**（约 -4%）；`BenchmarkBidiPingPong` 42 / 2,548–2,550 B → **34 / 2,136–2,137 B**（`taskset` 下 41–42/2,531–2,535 → 33–34/2,117–2,120，约 -3%；33/34 随 GOMAXPROCS 变化，预算按上限取 34）；`BenchmarkBidiOpen` 140 / 13,411–13,416 B → **130 / 12,898–12,912 B**（约 -3%）；`BenchmarkServerStreamWindow/window=16` 18,409–18,413 / 约 1.56 MB → **14,278–14,284 / 约 1.35 MB**（-22% 对象、-14% 字节；约 5.02–5.18ms → 4.85–5.00ms，-3%）；`BenchmarkParseFrame` 保持 1 alloc/48 B（包装本身）；`ns/op` 受噪声影响只作记录，分配数为确定值 |
+| 预算（已收紧） | `bench_budget_test.go`：`BenchmarkUnary` 52/5000 → **50/4920**，`BenchmarkBidiPingPong` 42/2570 → **34/2170**；`BenchmarkParseFrame` 1/48 不变 |
+| 测试（新增/复用） | 新增 `TestReleaseUnmarshalReaderResets`（`message_pool_test.go`，钉住归还后清空）；复用既有流式/一元/压缩/竞态用例；临时原型通过 `go test -short` 与 `go test -race -short`，本树全量 `go test -count=1 ./...`、`go test -race -count=1 ./...`、`TestDocumentationConsistency`、`TestBenchmarkBudgets` 均通过（见验证行） |
+| 文档 | `message.go` 注释、`wire.go`、`docs/production-deployment.md` §5.1、`docs/design.md` §8.5、`docs/optimization-plan.md` §3.2、`docs/decisions.md` ADR-094 与状态范围、`CHANGELOG.md` `[Unreleased]`、本 §24；ADR-060/063/067/069 历史文本不改 |
+| 验证 | 见下方「验证结果」；默认/夜间 `trustlab` 证据仍待版本冻结提交生成；上游 nats.go `readMIMEHeader`/`DecodeHeadersMsg` 不在本仓库范围，需单独向上游提交 |
+| 剩余/未验证 | `v1.0.3` tag/Release/历史证据与 `tools/v1.0.0` 不动，暂不打新 tag；CI 新 run 待推送后复核；不触 `drpc-nats` 等相邻目录 |
+
+### 验证结果
+
+- WSL2 Go 1.27.5：`go test -mod=readonly -count=1 ./...` 通过；`go test -mod=readonly -race -count=1 ./...` 通过；`go vet -mod=readonly ./...` 与 `CGO_ENABLED=0 GOARCH=386 go vet .` 通过；`TestDocumentationConsistency` 通过；改动文件按 LF 规范化后 `gofmt -l` 无输出（仓库原有 CRLF 文件不计）。
+- `TestBenchmarkBudgets`：`BenchmarkParseFrame` 1 allocs/op、48 B/op；`BenchmarkUnary` 50 allocs/op、4,870–4,875 B/op；`BenchmarkBidiPingPong` 34 allocs/op、2,136–2,137 B/op（连续 3 次），均在新预算 1/48、50/4920、34/2170 内。
