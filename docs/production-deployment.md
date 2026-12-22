@@ -66,7 +66,7 @@
 
 `<prefix>.<service>.>` 同时覆盖方法 subject 与 `_cancel.>` 子树。若 `inboxPrefix` 自身含 `.`，或允许自研客户端生成更深的 subject，必须退回 2.1 的宽松规则，否则合法帧会被 ACL 拒绝。
 
-`acl_test.go` 的 `TestACLNarrowPermissionsCarryEveryStreamType` 用这份收窄矩阵跑通四种流型；`TestACLPermissionGaps` 钉住两类失败模式。
+`acl_test.go` 的 `TestACLNarrowPermissionsCarryEveryStreamType` 用这份收窄矩阵跑通四种流型；`TestACLPermissionGaps` 钉住两类失败模式。`leaf_test.go` 的 `TestLeafNodeCarriesACLPermissions` 在同一收窄矩阵上叠加真实 hub/leaf 链路，四流型与取消跨 leaf 完成且两端连接零权限告警。
 
 ### 2.3 `allow_responses`
 
@@ -168,7 +168,7 @@
 
 - 库**不关闭**传入的 `*nats.Conn`；连接所有权归调用方。`Transport.Close`/`Shutdown` 只退订并结束在飞调用。
 - **没有调用方身份**：`Connect-Req-*` 等身份 header 是普通 header，能发布到方法 subject 的客户端都能伪造；不要在 handler 里用它做授权。可信边界是 NATS 账号/ACL 与连接属性。取消同样不绑定调用者身份（§2.5）。
-- **容量按连接共享**：一个 `Transport` 只有一条 `*nats.Conn`、一条响应池订阅和一个 demux 协程。某条流的消费端不读、池队列被 `Dropped` 吃掉时，同一连接上的其他流会一起看到 `DataLoss`；需要隔离时按业务拆分连接与 `Transport`。单连接吞吐也受 nats.go 的读协程限制，不能靠增加并发突破。
+- **容量按连接共享**：一个 `Transport` 只有一条 `*nats.Conn`、一条响应池订阅和一个 demux 协程。某条流的消费端不读只会让该流队列溢出并以 `DataLoss` 结束（`TestTransportPoolOverflowIsIsolated`）；但共享响应池自身被 nats.go 丢弃消息（`Dropped` 增长）时，同一 `Transport` 上的全部在飞帧流与一元调用会一起以 `DataLoss` 结束（`TestTransportPoolDropEndsEveryInflightCall`），池保持打开，新调用仍可服务。需要隔离池级丢弃影响时按业务拆分连接与 `Transport`（`TestTransportPoolDropIsIsolatedToTransport`）。服务端请求池只承载帧流，丢弃时只结束该 `Service` 的在飞帧流，不经请求池的一元调用与独立 `Service`/连接不受影响（`TestServicePoolDropEndsEveryInflightFrameStream`、`TestServicePoolDropIsIsolatedToService`）。单连接吞吐也受 nats.go 的读协程限制，不能靠增加并发突破。
 - **按进程共享一个 `Transport`**：`Transport` 是并发安全的（见 `transport.go` 的包注释），一个进程通常只需要一个实例承载全部客户端调用，不要每个 worker 或每次请求新建。2026-12-14 用 `example/loadgen -conns` 在同一服务端上对比 100 并发压 1 / 10 / 100 条连接：6 509 / 5 079 / 6 666 rps，Ping p50 5.19 / 6.75 / 6.73 ms——三档差异落在到远端集群的路径波动范围内，**共享连接不会让 rps 变高**；它的收益是少 N−1 套 nats.go 收发协程与调度开销（profile 里客户端 86% 的 CPU 花在 runtime 调度上），以及少 N−1 条 broker 连接，并且一条连接实测能承载 100 条并发流、0 错误。代价就是上一条的隔离性——需要按业务隔离丢包与背压时再拆连接，不要默认按并发拆。数据与口径见 [decisions.md](decisions.md) ADR-073。
 - **`Transport.Close()` 可能无限等待**：它等待全部在飞流释放，没有超时；对端或 handler 不结束时调用会一直阻塞。进程退出、滚动升级等有预算的场景用 `Transport.Shutdown(ctx)`。
 - **指标回调同步执行**：回调由处理该流的 goroutine 直接调用，`StreamEnded` 还在清理路径上；慢回调会拖住该流收尾。不要在回调里做阻塞 I/O。
@@ -228,6 +228,7 @@
 ## 10. 日志与敏感信息
 
 - `WithLogger` 默认关闭。开启后记录协议违规、handler panic 与 `Shutdown` 超时残留：协议记录含 `stream`、`procedure`、`subject`（open subject）、`code`、`error`；panic 记录含 panic 值与堆栈；超时记录（`msgShutdownResidue`）含 `streams`、`unary_calls`、`cancel_routes` 三个计数，是超时瞬间的近似快照，可能跨越一次并发释放。
+- 自定义 `slog.Handler` 的 panic 在日志边界由 `logWarn`/`logError` 恢复并丢弃该条记录（ADR-095）：日志写入失败不会终止进程，也不会跳过调用清理；此时对端仍收到固定的 `Internal` 错误。慢 handler 的阻塞仍属于日志实现自身责任，库不另起异步队列。
 - 预期结果（取消、deadline、对端断开）不记录，避免正常流量刷日志。
 - `ClientInfo.ServerURL` 使用 `ConnectedUrlRedacted()`，密码已脱敏；`PeerAddr` 留空是有意为之，NATS 不暴露发布者地址。
 - 库不会记录连接凭据、JWT、NKey seed，也不会把 inbox 内的实例 token 当作身份。但**不要**把凭据、完整 creds 文件内容或带密码的连接 URI 打进自己的日志。
@@ -249,7 +250,7 @@
 
 以下不是配置项，而是当前测试覆盖不到的环境；不要把本文当作这些场景的承诺：
 
-- route / leaf 拓扑与跨集群 subject 传播；
+- 跨机器 route / leaf 拓扑、真实部署下的 ACL 与集群/leaf 组合，以及 NATS 间网络分区（同机三节点 route 集群由 `cluster_pool_test.go` 在 `CONNECTNATS_CLUSTER_URL` 下覆盖并已在本机 WSL2 实跑；同机 hub/leaf 与收窄 ACL 的组合由 `leaf_test.go` 的 `TestLeafNodeCarriesACLPermissions` 覆盖）；
 - 网络分区、跨机器 RTT、网关对 `_cancel.>` 的限流；
 - 真实 24 小时流量与跨机器长稳（本仓库只有本机 loopback 基准与可选的夜间 soak）；
 - 不同版本客户端与服务端混跑（v1 明确不承诺跨版本互通）；

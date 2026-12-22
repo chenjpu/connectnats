@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-094） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-095） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -3012,3 +3012,25 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **已否决**：自定义 `sliceReader`（接口传参仍逃逸，不减 alloc，增类型）；预分配出站 header map（零收益）；`sync.Pool` 复用 `*frame`（`parseFrameInto` 栈帧已消除分配，池反而给每条消息加一次 Get/Put 与生命周期约束）；把 `unmarshalReaderPool` 的记录切片与 reader 一起放回（reader 的 `Reset(nil)` 已断开引用）；改默认窗口或增加自动窗口/透明合批（改动默认预算与消息边界语义，见事实 6）。
 
 **后果与复查条件**：无 API、线协议、选项默认值变化；`BenchmarkUnary`/`BenchmarkBidiPingPong` 预算下调，分配数增加会被 `TestBenchmarkBudgets` 拦住。若将来 `Send` 改成异步队列、或换用不保证 `PublishMsg` 同步拷贝的客户端，必须先撤销本条；若 `Codec` 契约改为允许保留 `src`，reader 复用同样必须先撤销。部署调优文档见 `docs/production-deployment.md` §5.1；上游 nats.go header 解析优化（`readMIMEHeader`/`DecodeHeadersMsg` 占 profile 大头）不在本仓库范围，需单独向上游提交。
+
+---
+
+## ADR-095 服务端流无条件清理与日志 Handler panic 边界隔离
+
+**背景**：对“服务端 Streaming Logger Panic 清理缺口”的复核确认：`serverStream.run()` 原先只有 `defer s.service.finish(s)`，清理只在正常路径由 `finalize` 的 `finishOnce.Do` 末尾调用 `cleanup()`。若自定义 `slog.Handler` 在 `callServer()` 的 panic 恢复路径（`logPanic`）再次 panic，该 panic 会逃出 `callServer`/`run`，跳过 `finalize()` 与 `cleanup()` 且无人 recover，直接终止进程；即使只绕过 `cleanup`，也会残留 `poolRoutes` 路由、keepalive 条目与调用 ctx。其他日志调用点（协议错误、控制帧发布失败、元数据丢弃、指标回调 panic、构造期告警、拒绝路径等）同样运行在 NATS 回调或流 goroutine 上，handler panic 会以相同方式逃逸。一元 `run()` 已有 `defer c.cleanup()`，但其 `callServer()` 的 `logPanic` 仍有同一进程级逃逸。
+
+**决策**：
+
+1. **`serverStream.run()` 无条件清理**：在 `defer s.service.finish(s)` 之后增加 `defer s.cleanup()`（LIFO 下 cleanup 先于 finish，`cleanupOnce` 幂等；正常路径仍由 `finalize` 调用 cleanup）。任何异常退出都会先删除池路由、注销 keepalive、取消调用 ctx，再由 `finish` 移除活跃流与释放并发名额。
+2. **日志边界集中 recover**：`log.go` 增加 `options.logWarn` / `options.logError`，在调用 `logger.Warn` / `logger.Error` 时用 `defer recover()` 隔离 `slog.Handler` panic，丢弃该条记录（不能用已经 panic 的 logger 再报告失败）。库内所有 logger 调用统一改走这两个 helper：`log.go` 的 8 个日志 helper、`connectnats.go` 的 4 处构造期 WARN、`server_dispatch.go` 的 `reject` 与 `unary_server.go` 的 `rejectUnary` 丢弃 WARN，不再直接调用 `logger.Warn/Error`。
+3. **对外语义不变**：handler panic 仍使调用以固定 `Internal` / `"panic in server"` 结束（一元为同一错误状态），panic 值与 stack 不上线；正常日志照常输出。指标回调 panic 的既有隔离与测试不变。不改线协议、Go API、选项默认值或指标。
+
+**已否决**：
+
+- **只在 `run()` 套顶层 `recover` 吞掉所有 panic**：会掩盖库自身 bug 并让半注册状态继续运行；需要保证的是清理与日志边界，不是把任意 panic 变成正常返回。
+- **异步日志队列/独立 goroutine 或自定义 slog 包装器**：引入额外 goroutine、缓冲与关停语义，超过日志边界隔离的问题面。
+- **依赖调用方保证 `slog.Handler` 不 panic**：库在 NATS 回调与流 goroutine 中调用用户 handler，必须在库边界隔离。
+
+**证据**：新增 `server_panic_test.go`：`TestServerHandlerPanicCleansUpAllStreamTypes` 覆盖 Unary/Client/Server/Bidi 四类 handler panic，断言调用方得到 `Internal`/`panic in server`，且 `streams`/`unaryLive`/`cancelRoutes`/`poolRoutes`/keepalive/并发名额/`SubscriptionCount` 均释放；`TestLoggerHandlerPanicDoesNotSkipServerCleanup` 用每次 `Handle` 都 panic 的 `slog.Handler` 覆盖四类流；`TestLogHelpersContainHandlerPanic` 覆盖 Warn/Error 两级。验证见 `docs/code-review-tracker.md` §25。
+
+**后果与复查条件**：正常路径不增加日志或分配；不改变线协议、Go API、选项默认值与指标。若将来引入异步日志或更换日志抽象，仍须满足两条：每条流退出前无条件幂等清理；任何用户实现的日志 sink panic 不得逃逸到 NATS 回调或流 goroutine。

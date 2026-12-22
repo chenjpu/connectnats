@@ -54,6 +54,7 @@
 - **安静的池不轮询**：两端只在池里还有消息到达时读取 `subscription.Dropped()`。丢弃之后如果再无消息，调用会等到自己的 deadline，而不是立即 `DataLoss`（`docs/observability.md` §8）。
 - **keepalive 过期**：服务端认为对端已死时不发 end frame（对端大概率收不到），handler 由 `keepaliveExpired` 释放。客户端此时看到的是自己的 ctx 或连接状态，不是服务端的 code。该路径不在本矩阵内。**配置必须双侧对称**：一侧 `WithKeepalive(0,0)` 时，静默期间另一侧会按 timeout 判死健康流；协议没有保活能力位，运行期无法检测。
 - **handler 不返回（无库内根治方案）**：所有通知路径只 `cancel()` 上下文，删除由 handler 返回触发。忽略 ctx 的 handler 会永久占 1 个并发名额与 1 条路由，累计到 `maxConcurrent` 后服务不可用；`Shutdown` 到期返回 ctx 错误，并记录 `msgShutdownResidue`（残留的 `streams`、`unary_calls`、`cancel_routes` 数）。Go 无法终止 goroutine，强删路由又会串话并让 goroutine 数失去上界，因此只能靠上界、观测与部署契约（`pool-registry-audit.md` §4.7）。
+- **服务端 handler panic 与日志 Handler panic（清理已兜底）**：`serverStream.run()` 无条件 `defer s.cleanup()`（先于 `finish` 执行），`finalize` 正常路径仍通过 `cleanupOnce` 清理；`callServer()` 的 panic 恢复走 `logPanic`，而所有库内日志调用经 `logWarn`/`logError` 在 `slog.Handler` 边界 `recover`。自定义 Handler panic 时该条记录被丢弃，调用仍以固定 `Internal` / `"panic in server"` 结束，路由、keepalive、调用 ctx 与并发名额照常释放，不逃逸到 NATS 回调或流 goroutine（ADR-095）。
 - **指标回调 panic（运行期已加固）**：运行期回调（`StreamStarted` / `StreamReady` / `StreamEnded` / `CreditBlocked`）的 panic 在回调边界由 `recoverCallback` 恢复，记录回调名、panic 值与栈并计数，调用继续（`metrics.go`、`panic.go`）。唯一例外是客户端构造期的 `StreamStarted`：`attach` 之后、`arm` 之前用户 hook panic 时，构造函数释放条目与名额、补一次 `StreamEnded`，再把 panic 原样抛给调用方，`Close()` 不会因此阻塞（`pool-registry-audit.md` 任务 I，证据 C12）。
 - **客户端 codec/compressor panic（hook 边界清理后重抛）**：帧式调用在无锁的 `encode` / `decodeMessage` / `unmarshalMessage` 边界、一元调用在 `encode` / `decodeResponse` 边界用 `recoverClientPanic`（`panic.go`）兜住用户 hook 的 panic。库先把调用置为 `Internal` 终态、唤醒等待者、按需发布 cancel 并执行 `cleanup`，再把原 panic 值原样重抛，不吞掉调用方的 bug；这不是协议违规，不计入 `ProtocolErrors`，也不从 panic 路径写日志。调用方 recover 后无需再靠 `Close` 释放资源。边界只覆盖库自己调用用户 hook 的栈帧；调用方业务代码或 client interceptor 自身的 panic 仍由调用方的 `defer Close` / `defer cancel` 负责。若流已 clean end、`readLoop` 已提前 `cleanup` 后才在 `Receive` 解码排队消息时 panic，资源已经释放，`StreamEnded` 保持 clean end 的上报，panic 仍原样抛出。客户端流（`StreamTypeClient`）上，这种解码 panic 同时记入粘性 `singleErr`，后续 `Receive` 返回同一个 `Internal` 错误而不是因 `cardinalityDone` 退化成 `io.EOF`（ADR-025）。
 - **一元调用放弃后的 ctx 清理（ADR-091）**：一元客户端构造成功后对带 `Done()` 的调用方 ctx 注册 `context.AfterFunc`，仍不派生 context、等待期间无 goroutine。ctx 结束时若响应尚未交付（`received == false`），回调置终态、唤醒等待中的 `Receive`、在已发送时发布 `_cancel.<streamID>` 并执行 `cleanup`，路由与并发名额自动释放；若响应已经交付，`received` 优先，回调不清理，仍由 `Receive`/`Close` 收尾。`ctx.Done()==nil` 的 `Background`/`TODO` 不注册，调用方既不 `Receive` 也不 `Close` 时仍占到 `Transport.Close`。`Send` 在途的取消由发布后的重查补发（ADR-074），不会先于请求上线。
@@ -66,12 +67,16 @@
 | 规则 | 用例 |
 |---|---|
 | 20 格终止矩阵、双端 `StreamStarted/Ended` 各一次、注册表归零 | `TestTerminationMatrix`（`termination_matrix_test.go`） |
+| 多原因并发终止（cancel、Shutdown、Transport.Close、连接关闭、deadline 对撞） | `TestConcurrentTerminationCausesStress`（`termination_stress_test.go`） |
+| 大量短一元调用的资源回收、并发流的窗口上界与 goroutine/堆上界 | `TestShortUnaryBurstRetiresResources`（`unary_goroutine_test.go`）、`TestConcurrentStreamsBoundWindowGoroutinesAndRetire`（`stream_scale_test.go`） |
 | 帧接受表、迟到帧不可见 | `state_matrix_test.go`、`TestClientLateFrameAfterEndInvisible`、`TestServerFramesAfterCancelInvisible` |
 | 取消的负向边界与跨服务作用域 | `cancel_negative_test.go` |
 | 连接关闭 / 池关闭 / `Transport.Close` 的在飞调用 | `client_test.go`、`pool_test.go`、`transport_close_test.go` |
+| 共享池丢弃的多调用/多流爆炸半径、新调用继续服务与跨 Transport/Service 隔离 | `TestTransportPoolDropEndsEveryInflightCall`、`TestTransportPoolDropIsIsolatedToTransport`、`TestServicePoolDropEndsEveryInflightFrameStream`、`TestServicePoolDropIsIsolatedToService`、`TestServiceRunPoolAbortsCallsOnNewDrop`（`runPool` 读取 `Dropped` 的接线） |
 | 服务端一元随连接关闭取消、与 `Shutdown` 竞态、忽略 ctx 的残留 | `unary_server_disconnect_test.go`（ADR-092） |
 | 服务端 `Shutdown` 的等待与并发调用者 | `shutdown_test.go` |
 | deadline 的 end frame 与 handler 取消 | `deadline_test.go` |
 | broker 重启时单侧消失 / 双侧重连的在飞流 | `TestStreamFailsAfterNATSRestart`、`TestCallsResumeAfterNATSRestart`、`TestInflightStreamSurvivesBothSidesReconnect` |
 | 慢消费者与另一条流互不影响 | `TestSlowStreamDoesNotBlockAnotherStream` |
 | 指标只结束一次、终止 code 正确 | `metrics_test.go`、`metrics_failure_test.go` |
+| 服务端 handler panic、日志 Handler panic 与清理兜底 | `TestServerPanicIsInternal`（`server_test.go`）、`server_panic_test.go`（ADR-095） |

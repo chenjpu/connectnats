@@ -206,7 +206,7 @@ func (s *Service) rejectOpen(msg *nats.Msg, err error) {
 func (s *Service) reject(streamID, procedure, reply string, err error) {
 	if invalid := validateInbox(s.opts.inboxPrefix, reply, serverToClient); invalid != nil {
 		if s.opts.logger != nil {
-			s.opts.logger.Warn(
+			s.opts.logWarn(
 				msgDroppedEnd,
 				"subject", truncateLogValue(reply, logProtocolFieldMaxBytes),
 				"error", truncateLogValue(invalid.Error(), errorFieldMaxBytes),

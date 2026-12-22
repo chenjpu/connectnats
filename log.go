@@ -93,6 +93,28 @@ func truncateLogValue[T ~string | ~[]byte](value T, limit int) string {
 	return string(value[:cut]) + logTruncationMark
 }
 
+// logWarn writes one warning record through the configured logger. A custom
+// slog.Handler runs user code on library goroutines (NATS callbacks, stream
+// readers, and cleanup paths), so a panic from Handle must not escape and skip
+// the call's cleanup. The record is dropped when the handler panics: the
+// logger that would report the failure is the one that just failed.
+func (o *options) logWarn(msg string, args ...any) {
+	if o == nil || o.logger == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	o.logger.Warn(msg, args...)
+}
+
+// logError is the Error-level twin of logWarn.
+func (o *options) logError(msg string, args ...any) {
+	if o == nil || o.logger == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	o.logger.Error(msg, args...)
+}
+
 // logProtocolError records a frame-level protocol violation. The record always
 // carries stream, procedure, and subject, plus the connect code and message.
 // streamID is empty when the frame was rejected before its headers could be
@@ -103,7 +125,7 @@ func (o *options) logProtocolError(streamID, procedure, subject string, err erro
 	if o == nil || o.logger == nil {
 		return
 	}
-	o.logger.Warn(
+	o.logWarn(
 		msgProtocolError,
 		"stream", truncateLogValue(streamID, logProtocolFieldMaxBytes),
 		"procedure", truncateLogValue(procedure, logProtocolFieldMaxBytes),
@@ -122,7 +144,7 @@ func (o *options) logPanic(streamID, procedure, subject string, recovered any, s
 	if o == nil || o.logger == nil {
 		return
 	}
-	o.logger.Error(
+	o.logError(
 		msgHandlerPanic,
 		"stream", truncateLogValue(streamID, logProtocolFieldMaxBytes),
 		"procedure", truncateLogValue(procedure, logProtocolFieldMaxBytes),
@@ -140,7 +162,7 @@ func (o *options) logCallbackPanic(where string, recovered any, stack []byte) {
 	if o == nil || o.logger == nil {
 		return
 	}
-	o.logger.Error(
+	o.logError(
 		msgCallbackPanic,
 		"callback", where,
 		"panic", truncateLogValue(fmt.Sprint(recovered), errorFieldMaxBytes),
@@ -157,7 +179,7 @@ func (o *options) logMicroError(subject string, err error) {
 	if o == nil || o.logger == nil {
 		return
 	}
-	o.logger.Warn(
+	o.logWarn(
 		msgMicroError,
 		"subject", truncateLogValue(subject, logProtocolFieldMaxBytes),
 		"error", truncateLogValue(err.Error(), errorFieldMaxBytes),
@@ -172,7 +194,7 @@ func (o *options) logControlPublishFailure(streamID, procedure, kind string, err
 	if o == nil || o.logger == nil {
 		return
 	}
-	o.logger.Warn(
+	o.logWarn(
 		msgPublishFailure,
 		"stream", truncateLogValue(streamID, logProtocolFieldMaxBytes),
 		"procedure", truncateLogValue(procedure, logProtocolFieldMaxBytes),
@@ -191,7 +213,7 @@ func (o *options) logPoolRejectionAmbiguous(what string, err error) {
 	if o == nil || o.logger == nil {
 		return
 	}
-	o.logger.Warn(
+	o.logWarn(
 		msgPoolRejectionAmbiguous,
 		"pool", what,
 		"error", truncateLogValue(err.Error(), errorFieldMaxBytes),
@@ -207,7 +229,7 @@ func (o *options) logDroppedMetadata(streamID, procedure, kind, name, reason str
 	if o == nil || o.logger == nil {
 		return
 	}
-	o.logger.Warn(
+	o.logWarn(
 		msgDroppedMetadata,
 		"stream", truncateLogValue(streamID, logProtocolFieldMaxBytes),
 		"procedure", truncateLogValue(procedure, logProtocolFieldMaxBytes),
@@ -226,7 +248,7 @@ func (o *options) logShutdownResidue(streams, unaryCalls, cancelRoutes int) {
 	if o == nil || o.logger == nil {
 		return
 	}
-	o.logger.Error(
+	o.logError(
 		msgShutdownResidue,
 		"streams", streams,
 		"unary_calls", unaryCalls,

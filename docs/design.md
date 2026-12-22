@@ -546,7 +546,9 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 4. 发布 `end`（payload 里带 `error` 与 `metadata`）；
 5. 从实例池路由表移除该调用、停止 keepalive、取消 ctx、释放并发名额。
 
-**panic**：dispatch goroutine 内 `recover`，映射为 `CodeInternal`，本地日志保留堆栈。NATS 回调没有 net/http 那样的兜底，不 recover 会直接崩进程。
+**panic**：dispatch goroutine 内 `recover`，映射为 `CodeInternal`，本地日志保留堆栈。NATS 回调没有 net/http 那样的兜底，不 recover 会直接崩进程。日志经由 `logPanic` 写往 `WithLogger` 的 `slog.Handler`，该调用在日志边界隔离自定义 `Handler` 的 panic（丢弃该条记录），使 handler panic 路径仍能走到 `finalize` 并返回固定 `Internal` / `"panic in server"`。
+
+**清理兜底**：`cleanup`（删除池路由、注销 keepalive、取消调用 ctx）由 `cleanupOnce` 保证幂等；`serverStream.run()` 除正常路径由 `finalize` 调用外，还无条件 `defer s.cleanup()`，且其先于 `defer s.service.finish(s)` 执行。异常退出或日志 Handler panic 不会残留路由、keepalive 条目或调用 ctx，`finish` 随后移除活跃流并释放并发名额。
 
 **scrub**：复制 `connecthttp/error.go:109` 的 `scrubHandlerError` 逻辑（约 20 行），后续可考虑向 core 提一个导出 helper：
 
@@ -893,7 +895,7 @@ func ServerInfoForContext(ctx context.Context) (*ServerInfo, bool)
 - 对端地址与身份不可得：NATS 不暴露发布者地址，`CallInfo.PeerAddr` 留空，`ServerURL` 是打开时的连接 URL（密码已脱敏，重连后可能不再是当前服务器），跨端关联靠 `StreamID`；
 - 两个查找函数在非本侧上下文返回 `(nil, false)`，不会 panic。
 
-日志是显式开关：默认 `logger` 为 `nil`，库不输出任何日志；`WithLogger(*slog.Logger)` 打开后只记录**协议异常**、**handler panic** 与**流建立失败**（如订阅失败），不记录正常路径，也不记录取消、deadline、连接关闭这类预期结果（滚动重启时 `Unavailable` 不会刷屏）。字段固定为 `stream`（`Connect-Stream`，帧不可信时为空）、`procedure`、`subject`（`open` subject）以及 `code`+`error`；panic 记录改为 `panic`+`stack`。panic 仍然只向对端返回 `Internal`，panic 值不会上线。
+日志是显式开关：默认 `logger` 为 `nil`，库不输出任何日志；`WithLogger(*slog.Logger)` 打开后只记录**协议异常**、**handler panic** 与**流建立失败**（如订阅失败），不记录正常路径，也不记录取消、deadline、连接关闭这类预期结果（滚动重启时 `Unavailable` 不会刷屏）。字段固定为 `stream`（`Connect-Stream`，帧不可信时为空）、`procedure`、`subject`（`open` subject）以及 `code`+`error`；panic 记录改为 `panic`+`stack`。panic 仍然只向对端返回 `Internal`，panic 值不会上线。库内日志统一经 `options.logWarn`/`options.logError` 调用 `slog.Logger`，在边界 `recover` 自定义 `slog.Handler` 的 panic（该条记录被丢弃），因此慢/崩溃的 handler 不会逃逸到 NATS 回调、流 goroutine 或清理路径，调用仍以固定 `Internal` 结束。
 - 传输层不主动注入 trace header，交给 `otelconnect` 拦截器；
 - 建议在流式 `open` 上记录 `Connect-Stream`，一元则记录请求 header 里的 `Connect-Stream`；所有服务端日志带上它。
 

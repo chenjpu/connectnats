@@ -999,3 +999,48 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 
 - WSL2 Go 1.27.5：`go test -mod=readonly -count=1 ./...` 通过；`go test -mod=readonly -race -count=1 ./...` 通过；`go vet -mod=readonly ./...` 与 `CGO_ENABLED=0 GOARCH=386 go vet .` 通过；`TestDocumentationConsistency` 通过；改动文件按 LF 规范化后 `gofmt -l` 无输出（仓库原有 CRLF 文件不计）。
 - `TestBenchmarkBudgets`：`BenchmarkParseFrame` 1 allocs/op、48 B/op；`BenchmarkUnary` 50 allocs/op、4,870–4,875 B/op；`BenchmarkBidiPingPong` 34 allocs/op、2,136–2,137 B/op（连续 3 次），均在新预算 1/48、50/4920、34/2170 内。
+
+## 25. 服务端流清理兜底与日志 Handler panic 边界隔离（2026-12-22）
+
+来源：核实“服务端 Streaming Logger Panic 清理缺口”审查结论。原 `serverStream.run()` 只有 `defer s.service.finish(s)`，`cleanup()` 仅由正常路径的 `finalize` 调用；自定义 `slog.Handler` 在 `callServer()` 的 `logPanic` 路径再次 panic 时会逃出 `run()`，跳过 `finalize`/`cleanup` 并终止进程。裁决见 ADR-095；不改线协议、Go API、选项默认值或指标。
+
+| 项 | 内容 |
+|---|---|
+| 清理兜底（已改） | `serverStream.run()` 在 `defer s.service.finish(s)` 后增加无条件 `defer s.cleanup()`；LIFO 下先清理后 finish，`cleanupOnce` 幂等，正常路径仍由 `finalize` 清理。删除 `poolRoutes` 路由、注销 keepalive、取消调用 ctx；`finish` 移除活跃流并释放并发名额 |
+| 日志边界（已改） | `log.go` 新增 `options.logWarn`/`options.logError`，在 `logger.Warn/Error` 调用处 `defer recover()` 自定义 `slog.Handler` 的 panic 并丢弃该条记录；`log.go` 8 个日志 helper、`connectnats.go` 4 处构造期 WARN、`server_dispatch.go` `reject` 与 `unary_server.go` `rejectUnary` 丢弃 WARN 全部改走 helper，库内不再直接调用 `logger.Warn/Error` |
+| 行为 | handler panic 仍返回固定 `Internal` / `"panic in server"`，panic 值不上线；四类 StreamType 在日志 Handler panic 时仍完成清理且进程不崩；正常日志记录不变；指标回调 panic 隔离与既有测试不变 |
+| 测试（新增） | `server_panic_test.go`：`TestServerHandlerPanicCleansUpAllStreamTypes`（四类 StreamType、正常 logger，断言客户端 `Internal`/`panic in server` 及 `streams`/`unaryLive`/`cancelRoutes`/`poolRoutes`/keepalive/`sem`/`SubscriptionCount` 释放）、`TestLoggerHandlerPanicDoesNotSkipServerCleanup`（四类 StreamType + 每次 `Handle` 都 panic 的 handler）、`TestLogHelpersContainHandlerPanic`（Warn/Error 两级） |
+| 文档 | `CHANGELOG.md` `[Unreleased]` 修复与证据、ADR-095 与状态范围、`docs/design.md` §6.4/日志段、`docs/stream-lifecycle.md` §4/§5、`docs/production-deployment.md` §10、本 §25；ADR-001~094 历史文本不改 |
+| 验证（WSL2 linux/amd64，Go 1.27.5，`GOPROXY=off`） | 改动 Go 文件转 LF 后 `gofmt -l` 无输出；`go vet -mod=readonly ./...`、`CGO_ENABLED=0 GOARCH=386 go vet .` 通过；`TestDocumentationConsistency`、`TestBenchmarkBudgets` 与新增 panic/log 用例通过；`go test -mod=readonly -count=1 .` 通过；`go test -mod=readonly -race -count=1 .` 通过 |
+| 剩余/未验证 | 不 commit/push；CI 新 run 待推送后复核；默认/夜间 `trustlab` 证据待版本冻结提交生成 |
+
+## 26. 1.1.0 收口与验证：共享池丢弃的爆炸半径与隔离回归（2026-12-22）
+
+来源：按 ChatGPT 架构评审的 1.1.0「收口与验证」优先级，先补共享池 `Dropped`/`abortStreams` 在断连/慢消费者/消息丢失边界上的回归。仅新增测试与同步文档，不改生产代码、Go API、线协议或选项默认值；不新增 ADR（ADR-001 ~ ADR-095 不变）。
+
+| 项 | 内容 |
+|---|---|
+| 客户端爆炸半径（新增） | `pool_test.go` 的 `TestTransportPoolDropEndsEveryInflightCall`：同一 `Transport` 上 3 条在飞 bidi 流 + 1 个在飞单消息一元调用，调用 `transport.abortStreams(DataLoss)` 后全部以 `DataLoss` 结束、全部 handler 观察到取消、`transport.streams` 与 `Service` 的 `streams`/`cancelRoutes`/`poolRoutes` 清理归零，`poolClosed` 仍为 false，之后新调用仍返回成功 |
+| 客户端隔离（新增） | `TestTransportPoolDropIsIsolatedToTransport`：独立 NATS 连接上的第二个 `Transport` 在第一个 `Transport` 被丢弃后，其已建立的在飞流仍按正常 end 以 `io.EOF` 完成 |
+| 服务端爆炸半径（新增） | `server_pool_test.go` 的 `TestServicePoolDropEndsEveryInflightFrameStream`：同一 `Service` 上在飞 bidi、服务端流、客户端流各一条，`service.abortStreams(DataLoss)` 后全部以 `DataLoss` 结束并取消 handler，帧流注册表清空；不经请求池的一元调用不受影响，放开后成功返回；`poolClosed` 仍为 false，之后新调用成功 |
+| 服务端隔离（新增） | `TestServicePoolDropIsIsolatedToService`：独立连接/独立 `Service` 上的在飞流不受第一个 `Service` 请求池丢弃影响，放开后正常以 `io.EOF` 完成 |
+| 测试边界说明 | 两处丢弃入口直接调用 `runPool` 使用 `abortStreams` 的分支（沿用既有测试理由：nats.go 无法确定性地强制池 channel 溢出）；`nextPoolDrop` 去重由 `TestNextPoolDrop` 覆盖，客户端 `runPool` 接线与只中止一次由 `TestTransportRunPoolAbortsCallsOnNewDropOnce` 覆盖，单流继续接受新调用由 `TestTransportPoolDropKeepsAcceptingCalls`/`TestServicePoolDropKeepsAcceptingCalls` 覆盖，真实每流队列溢出由 `TestTransportPoolOverflowIsIsolated` 覆盖。服务端 `runPool` 直接读 `Dropped` 并调用 `abortStreams` 的接线尚无独立 fake 用例，保留为后续验证项 |
+| 文档 | `CHANGELOG.md` `[Unreleased]` 证据、`docs/observability.md` §8、`docs/stream-lifecycle.md` §5 测试地图、`docs/production-deployment.md` §7 容量按连接共享、本 §26；既有 §1–§25 与 ADR-001~095 历史文本不改 |
+| 验证（WSL2 linux/amd64，Go 1.27.5，`GOPROXY=off`） | 改动文件保持 LF 且 `gofmt -l .` 无输出；`go vet -mod=readonly ./...` 与 `CGO_ENABLED=0 GOARCH=386 go vet -mod=readonly .` 通过；新增 4 个用例 `-race -count=10` 通过；`TestDocumentationConsistency`、`TestBenchmarkBudgets` 通过；`go test -mod=readonly -count=1 .`（14.689s）与 `go test -mod=readonly -race -count=1 .`（13.559s）通过 |
+| 剩余/未验证 | 不 commit/push；CI 新 run 待推送后复核；本轮未改动 ACL/Leaf/集群真实接线、并发终止矩阵扩展或慢消费者尾延迟验证，仍为后续 1.1.0 收口候选；默认/夜间 `trustlab` 证据待版本冻结提交生成 |
+
+## 27. 1.1.0 收口与验证（续）：规模化资源、并发终止、服务端池接线与 ACL/Leaf/集群实测（2026-12-22）
+
+来源：继续按 1.1.0「收口与验证」清单补齐 §26 留下的验证缺口。仅新增测试与同步文档，不改生产代码、Go API、线协议或选项默认值；不新增 ADR（ADR-001 ~ ADR-095 与 `docs/decisions.md` 不变）。
+
+| 验收项 | 内容 |
+|---|---|
+| #2 并发、取消、Deadline、Shutdown | 新增 `termination_stress_test.go` 的 `TestConcurrentTerminationCausesStress`：四流型各 3 轮，在调用建立后并发触发调用方取消、`Service.Shutdown`、`Transport.Close` 与客户端连接关闭，最后一轮使用 150ms 本地 timeout 并与 `Shutdown` 对撞。断言调用方终止码落在该组允许集合（取消/不可用/Deadline）、帧流第二次 `Receive` 返回相同 code、双端 `StreamStarted`/`StreamEnded` 各恰好一次且 code 与调用方一致、handler 停止、随后再次 `Shutdown`/`Close` 幂等且注册表与订阅清空 |
+| #3 大量短 Unary | `unary_goroutine_test.go` 新增 `TestShortUnaryBurstRetiresResources`：32 worker × 100 次带可取消/超时 ctx 的短一元调用（每条都走 AfterFunc 路径），全部成功后服务端 `streams`/`cancelRoutes`/`unaryLive` 与客户端 `routes`/`streams` 归零，goroutine 数回落到基线 +4 内，存活堆增量 ≤8 MiB；既有 `BenchmarkUnary` 预算 50 allocs/4920 B 不变，实测 50 allocs/4869 B |
+| #4 并发 Streaming | 新增 `stream_scale_test.go` 的 `TestConcurrentStreamsBoundWindowGoroutinesAndRetire`：64 条并发 bidi 流、`WithWindow(4)`，handler 尝试每流发 8 条而客户端不读，断言服务端总共只能完成 `64×4` 条发送（其余阻塞等 credit，静止 50ms 后不再增长）；在飞 goroutine 增量上限 `5N+N/4`，存活堆增长上限 `N×128 KiB`；全部关闭后注册表归零、goroutine 回落基线 +4 内、堆增量 ≤8 MiB |
+| #5 断连、慢消费者、消息丢失 | `server_pool_test.go` 新增 `TestServiceRunPoolAbortsCallsOnNewDrop`：构造仅含 `streams`/`poolFrames`/`poolGone` 等字段的探针 `Service` 并注入真实服务上的在飞流，用 fake `Dropped` 计数递增驱动真实 `runPool` 分支，验证 `abortStreams` 被接线调用、流以 `DataLoss` 结束、handler 收到取消、真实 `Service` 注册表清理、真实与探针 `poolClosed` 均保持 false，且之后新一元调用成功；补上 §26「服务端 `runPool` 读取 `Dropped` 的接线无独立 fake 用例」的缺口。慢消费者尾延迟仍只有本机合成证据 |
+| #6 ACL、Leaf、集群 | `leaf_test.go` 新增 `TestLeafNodeCarriesACLPermissions`：真实 hub 与 leaf 进程内连接，hub 上按 `APP` 账号配置收窄的 service/client 用户与 leaf 用户，客户端仅通过 leaf 连接；四流型与取消全部成功，两端 `ErrorHandler` 零权限告警。另在本机 WSL2 用三节点 `nats-server` v2.15.3（route 全互连、`max_subscriptions: 64`）设置 `CONNECTNATS_CLUSTER_URL`/`CONNECTNATS_REQUIRE_CLUSTER=1` 实跑 `TestClusterEndpoints`、`TestClusterPoolCrossNodeUnary`、`TestClusterPoolLowSubscriptionLimit`、`TestClusterPoolFootprintAcrossNodes` 全部通过 |
+| #1 生命周期与 Panic 清理 | 维持既有 ADR-091~095 与 `server_panic_test.go`/`client_panic_test.go`/`metrics_panic_test.go`/`shutdown_residue_test.go` 覆盖；C6 仍作为 1.0 后候选，不主动重构 |
+| 文档 | `CHANGELOG.md` `[Unreleased]` 证据、`docs/stream-lifecycle.md` §5 测试地图、`docs/observability.md` §8、`docs/production-deployment.md` §2/§12、本 §27；§26 历史文本保留，仅在此标注其服务端接线缺口已关闭 |
+| 验证（WSL2 linux/amd64，Go 1.27.5，`GOPROXY=off`） | 改动文件 LF 且 `gofmt -l .` 无输出；`go vet -mod=readonly ./...` 与 `CGO_ENABLED=0 GOARCH=386 go vet -mod=readonly .` 通过；新增 5 个用例 `-race -count=3` 通过；`TestDocumentationConsistency` 与 `TestBenchmarkBudgets`（ParseFrame 1/48 B、Unary 50/4869 B、Bidi 34/2136 B）通过；`go test -mod=readonly -count=1 .`（15.938s）与 `go test -mod=readonly -race -count=1 .`（13.830s）通过；本地三节点集群 4 个 `TestCluster*` 通过（1.423s） |
+| 剩余/未验证 | 不 commit/push；CI/nightly 新 run 待推送后复核；本地三节点集群为同机单 host，跨机器 route/leaf、真实部署的 ACL+集群组合、NATS 间网络分区、跨机器慢消费者尾延迟仍未验证；默认/夜间 `trustlab` 证据待版本冻结提交生成 |

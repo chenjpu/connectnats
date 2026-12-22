@@ -16,6 +16,8 @@ package connectnats
 
 import (
 	"context"
+	"errors"
+	"io"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -591,5 +593,232 @@ func TestFrameQueueCountsEveryDiscardedFrame(t *testing.T) {
 	}
 	if got := len(queue.frames); got != 1 {
 		t.Fatalf("queued frames = %d, want 1", got)
+	}
+}
+
+const (
+	poolDropHoldUnaryProcedure = "/acme.ping.v1.PingService/HoldUnary"
+	poolDropIsolatedProcedure  = "/acme.pool.v1.PoolIsolation/Hold"
+)
+
+func poolDropHoldUnarySpec() connect.Spec {
+	return connect.Spec{Procedure: poolDropHoldUnaryProcedure, StreamType: connect.StreamTypeUnary}
+}
+
+func poolDropIsolatedSpec() connect.Spec {
+	return connect.Spec{Procedure: poolDropIsolatedProcedure, StreamType: connect.StreamTypeBidi}
+}
+
+// poolDropHoldBidiMethod echoes the opening request so the client knows ready
+// arrived, then keeps the handler alive until the call context ends.
+func poolDropHoldBidiMethod(started chan<- int32, done chan<- error) connect.Method {
+	return connect.Method{
+		Spec: bidiSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.Int32Value
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			if err := stream.Send(&wrapperspb.Int32Value{Value: req.Value}); err != nil {
+				return err
+			}
+			started <- req.Value
+			<-ctx.Done()
+			done <- ctx.Err()
+			return ctx.Err()
+		},
+	}
+}
+
+// TestTransportPoolDropEndsEveryInflightCall pins the client-wide blast
+// radius of one response-pool drop: every frame stream and every single-message
+// unary call sharing the transport ends with DataLoss, the handlers are told to
+// stop, and the pool keeps serving later calls.
+func TestTransportPoolDropEndsEveryInflightCall(t *testing.T) {
+	t.Parallel()
+	started := make(chan int32, 3)
+	done := make(chan error, 3)
+	unaryStarted := make(chan struct{}, 1)
+	unaryCanceled := make(chan error, 1)
+	rpc := connect.NewServer()
+	rpc.Register(poolDropHoldBidiMethod(started, done))
+	rpc.Register(blockingUnary(poolDropHoldUnaryProcedure, unaryStarted, unaryCanceled))
+	rpc.Register(echoMethod(testPingProcedure, "pong:"))
+	service, transport, _, _ := startServicePoolPair(t, rpc)
+
+	const calls = 3
+	streams := make([]connect.ClientStream, 0, calls)
+	for i := int32(1); i <= calls; i++ {
+		stream, err := transport.NewClientStream(context.Background(), bidiSpec())
+		if err != nil {
+			t.Fatalf("NewClientStream %d: %v", i, err)
+		}
+		t.Cleanup(func() { _ = stream.Close() })
+		if err := stream.Send(&wrapperspb.Int32Value{Value: i}); err != nil {
+			t.Fatalf("Send %d: %v", i, err)
+		}
+		var echo wrapperspb.Int32Value
+		if err := stream.Receive(&echo); err != nil {
+			t.Fatalf("Receive echo %d: %v", i, err)
+		}
+		if echo.Value != i {
+			t.Fatalf("echo %d = %d, want %d", i, echo.Value, i)
+		}
+		streams = append(streams, stream)
+	}
+	seen := make(map[int32]bool, calls)
+	for len(seen) < calls {
+		select {
+		case value := <-started:
+			seen[value] = true
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d of %d stream handlers started", len(seen), calls)
+		}
+	}
+	unaryDone := make(chan error, 1)
+	go func() {
+		var out wrapperspb.StringValue
+		unaryDone <- connect.NewClient(transport).CallUnary(
+			context.Background(), poolDropHoldUnarySpec(),
+			&wrapperspb.StringValue{Value: "hold"}, &out,
+		)
+	}()
+	select {
+	case <-unaryStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the unary handler did not start")
+	}
+
+	// This is the branch runPool takes when Dropped reports a new loss. Calling
+	// it directly keeps the test deterministic: nats.go offers no way to force
+	// its channel to overflow.
+	transport.abortStreams(errorf(connect.CodeDataLoss, "response inbox pool dropped 3 messages"))
+
+	for i, stream := range streams {
+		var res wrapperspb.Int32Value
+		if err := stream.Receive(&res); connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Fatalf("stream %d Receive after pool drop = %v, want data loss", i, err)
+		}
+	}
+	select {
+	case err := <-unaryDone:
+		if connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Fatalf("unary call after pool drop = %v, want data loss", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the unary call did not end after the pool drop")
+	}
+	for i := 0; i < calls; i++ {
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("stream handler %d ended with %v, want context.Canceled", i, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a stream handler did not observe the cancellation")
+		}
+	}
+	select {
+	case err := <-unaryCanceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("unary handler ended with %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the unary handler did not observe the cancellation")
+	}
+	eventually(t, 5*time.Second, "aborted calls to detach from the transport", func() bool {
+		return transportLiveStreams(transport) == 0
+	})
+	eventually(t, 5*time.Second, "aborted calls to leave the service registries", func() bool {
+		return len(service.snapshotStreams()) == 0 &&
+			service.cancelRouteCount() == 0 &&
+			syncMapLen(&service.poolRoutes) == 0
+	})
+	transport.mu.Lock()
+	poolClosed := transport.poolClosed
+	transport.mu.Unlock()
+	if poolClosed {
+		t.Fatal("a transient pool drop closed the transport to new calls")
+	}
+	var out wrapperspb.StringValue
+	if err := connect.NewClient(transport).CallUnary(context.Background(), testSpec(),
+		&wrapperspb.StringValue{Value: "after"}, &out); err != nil {
+		t.Fatalf("CallUnary after pool drop: %v", err)
+	}
+	if out.Value != "pong:after" {
+		t.Fatalf("response after pool drop = %q, want %q", out.Value, "pong:after")
+	}
+}
+
+// TestTransportPoolDropIsIsolatedToTransport checks that a drop on one
+// transport does not disturb a call that is already in flight on another
+// transport and connection.
+func TestTransportPoolDropIsIsolatedToTransport(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{}, 1)
+	done := make(chan struct{}, 1)
+	release := make(chan struct{})
+	rpc := connect.NewServer()
+	rpc.Register(blockingBidiMethod(started, done))
+	rpc.Register(connect.Method{
+		Spec: poolDropIsolatedSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.Int32Value
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			if err := stream.Send(&wrapperspb.Int32Value{Value: req.Value}); err != nil {
+				return err
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	})
+	_, transport, _, clientConn := startServicePoolPair(t, rpc)
+
+	secondConn, err := nats.Connect(clientConn.ConnectedUrl(), nats.NoReconnect())
+	if err != nil {
+		t.Fatalf("second client connect: %v", err)
+	}
+	t.Cleanup(secondConn.Close)
+	secondTransport, err := NewTransport(secondConn)
+	if err != nil {
+		t.Fatalf("NewTransport on second connection: %v", err)
+	}
+	t.Cleanup(func() { _ = secondTransport.Close() })
+
+	first := openBlockingBidi(t, transport)
+	awaitClosed(t, started, "the first transport handler to start")
+
+	isolated, err := secondTransport.NewClientStream(context.Background(), poolDropIsolatedSpec())
+	if err != nil {
+		t.Fatalf("NewClientStream on second transport: %v", err)
+	}
+	t.Cleanup(func() { _ = isolated.Close() })
+	if err := isolated.Send(&wrapperspb.Int32Value{Value: 9}); err != nil {
+		t.Fatalf("Send on second transport: %v", err)
+	}
+	var echo wrapperspb.Int32Value
+	if err := isolated.Receive(&echo); err != nil {
+		t.Fatalf("Receive echo on second transport: %v", err)
+	}
+	if echo.Value != 9 {
+		t.Fatalf("echo on second transport = %d, want 9", echo.Value)
+	}
+
+	transport.abortStreams(errorf(connect.CodeDataLoss, "response inbox pool dropped 1 messages"))
+	var res wrapperspb.Int32Value
+	if err := first.Receive(&res); connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("Receive on the dropped transport = %v, want data loss", err)
+	}
+	awaitClosed(t, done, "the first transport handler to observe cancellation")
+
+	close(release)
+	if err := isolated.Receive(&res); !errors.Is(err, io.EOF) {
+		t.Fatalf("in-flight stream on the other transport = %v, want io.EOF", err)
 	}
 }

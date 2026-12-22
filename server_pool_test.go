@@ -17,9 +17,11 @@ package connectnats
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -424,4 +426,338 @@ func TestServicePoolDropKeepsAcceptingCalls(t *testing.T) {
 	if out.Value != "pong:hi" {
 		t.Fatalf("response = %q, want %q", out.Value, "pong:hi")
 	}
+}
+
+const (
+	servicePoolHoldUnaryProcedure = "/acme.ping.v1.PingService/HoldUnary"
+	servicePoolIsolatedProcedure  = "/acme.servicepool.v1.PoolIsolation/Hold"
+)
+
+func servicePoolHoldUnarySpec() connect.Spec {
+	return connect.Spec{Procedure: servicePoolHoldUnaryProcedure, StreamType: connect.StreamTypeUnary}
+}
+
+func servicePoolIsolatedSpec() connect.Spec {
+	return connect.Spec{Procedure: servicePoolIsolatedProcedure, StreamType: connect.StreamTypeBidi}
+}
+
+// servicePoolHoldFrameMethod consumes the opening request and then keeps the
+// handler alive until the call context ends.
+func servicePoolHoldFrameMethod(spec connect.Spec, started chan<- int32, done chan<- error) connect.Method {
+	return connect.Method{
+		Spec: spec,
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.Int32Value
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			started <- req.Value
+			<-ctx.Done()
+			done <- ctx.Err()
+			return ctx.Err()
+		},
+	}
+}
+
+// servicePoolHoldUnaryMethod answers its single-message call only once the
+// test releases it, so the test can check whether a request-pool drop touches
+// a unary call that never used the request pool.
+func servicePoolHoldUnaryMethod(started chan<- struct{}, release <-chan struct{}) connect.Method {
+	return connect.Method{
+		Spec: servicePoolHoldUnarySpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.StringValue
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			started <- struct{}{}
+			select {
+			case <-release:
+				return stream.Send(&wrapperspb.StringValue{Value: "pong:" + req.Value})
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	}
+}
+
+// TestServicePoolDropEndsEveryInflightFrameStream pins the server-side blast
+// radius of one request-pool drop: every frame stream registered on the
+// service ends with DataLoss and its handler is canceled, the unary call that
+// does not use the request pool stays intact, and the pool keeps serving new
+// calls.
+func TestServicePoolDropEndsEveryInflightFrameStream(t *testing.T) {
+	t.Parallel()
+	started := make(chan int32, 3)
+	done := make(chan error, 3)
+	unaryStarted := make(chan struct{}, 1)
+	releaseUnary := make(chan struct{})
+	rpc := connect.NewServer()
+	rpc.Register(servicePoolHoldFrameMethod(bidiSpec(), started, done))
+	rpc.Register(servicePoolHoldFrameMethod(serverStreamSpec(), started, done))
+	rpc.Register(servicePoolHoldFrameMethod(clientStreamSpec(), started, done))
+	rpc.Register(servicePoolHoldUnaryMethod(unaryStarted, releaseUnary))
+	rpc.Register(echoMethod(testPingProcedure, "pong:"))
+	service, transport, _, _ := startServicePoolPair(t, rpc)
+
+	specs := []connect.Spec{bidiSpec(), serverStreamSpec(), clientStreamSpec()}
+	streams := make([]connect.ClientStream, 0, len(specs))
+	for i, spec := range specs {
+		stream, err := transport.NewClientStream(context.Background(), spec)
+		if err != nil {
+			t.Fatalf("NewClientStream %d: %v", i, err)
+		}
+		t.Cleanup(func() { _ = stream.Close() })
+		if err := stream.Send(&wrapperspb.Int32Value{Value: int32(i + 1)}); err != nil {
+			t.Fatalf("Send %d: %v", i, err)
+		}
+		streams = append(streams, stream)
+	}
+	seen := make(map[int32]bool, len(specs))
+	for len(seen) < len(specs) {
+		select {
+		case value := <-started:
+			seen[value] = true
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d of %d frame handlers started", len(seen), len(specs))
+		}
+	}
+	unaryDone := make(chan error, 1)
+	var unaryOut wrapperspb.StringValue
+	go func() {
+		unaryDone <- connect.NewClient(transport).CallUnary(
+			context.Background(), servicePoolHoldUnarySpec(),
+			&wrapperspb.StringValue{Value: "stay"}, &unaryOut,
+		)
+	}()
+	select {
+	case <-unaryStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the unary handler did not start")
+	}
+
+	// This is the branch runPool takes when Dropped reports a new loss. Calling
+	// it directly keeps the test deterministic: nats.go offers no way to force
+	// its channel to overflow.
+	service.abortStreams(errorf(connect.CodeDataLoss, "request inbox pool dropped 1 messages"))
+
+	for i, stream := range streams {
+		var res wrapperspb.Int32Value
+		if err := stream.Receive(&res); connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Fatalf("stream %d Receive after pool drop = %v, want data loss", i, err)
+		}
+	}
+	for i := range specs {
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("stream handler %d ended with %v, want context.Canceled", i, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a frame handler did not observe the cancellation")
+		}
+	}
+	eventually(t, 5*time.Second, "aborted frame streams to leave the registries", func() bool {
+		return len(service.snapshotStreams()) == 0 && syncMapLen(&service.poolRoutes) == 0
+	})
+	if got := service.cancelRouteCount(); got != 1 {
+		t.Fatalf("unary routes after the frame-stream drop = %d, want the one in-flight unary call", got)
+	}
+
+	close(releaseUnary)
+	select {
+	case err := <-unaryDone:
+		if err != nil {
+			t.Fatalf("unary call after the frame-stream drop = %v, want success", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the unary call did not finish")
+	}
+	if unaryOut.Value != "pong:stay" {
+		t.Fatalf("unary response after the frame-stream drop = %q, want %q", unaryOut.Value, "pong:stay")
+	}
+	eventually(t, 5*time.Second, "the unary call to leave the service registries", func() bool {
+		return service.cancelRouteCount() == 0
+	})
+	service.mu.Lock()
+	poolClosed := service.poolClosed
+	service.mu.Unlock()
+	if poolClosed {
+		t.Fatal("a transient pool drop closed the service to new calls")
+	}
+	client := connect.NewClient(transport)
+	var out wrapperspb.StringValue
+	if err := client.CallUnary(context.Background(), testSpec(),
+		&wrapperspb.StringValue{Value: "after"}, &out); err != nil {
+		t.Fatalf("CallUnary after pool drop: %v", err)
+	}
+	if out.Value != "pong:after" {
+		t.Fatalf("response after pool drop = %q, want %q", out.Value, "pong:after")
+	}
+}
+
+// TestServicePoolDropIsIsolatedToService checks that a drop on one service's
+// request pool leaves an in-flight call on an independent service and
+// connection untouched.
+func TestServicePoolDropIsIsolatedToService(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{}, 1)
+	done := make(chan struct{}, 1)
+	release := make(chan struct{})
+	rpc := connect.NewServer()
+	rpc.Register(blockingBidiMethod(started, done))
+	service, transport, _, clientConn := startServicePoolPair(t, rpc)
+	url := clientConn.ConnectedUrl()
+
+	isolatedRPC := connect.NewServer()
+	isolatedRPC.Register(connect.Method{
+		Spec: servicePoolIsolatedSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			var req wrapperspb.Int32Value
+			if err := stream.Receive(&req); err != nil {
+				return err
+			}
+			if err := stream.Send(&wrapperspb.Int32Value{Value: req.Value}); err != nil {
+				return err
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	})
+	isolatedServerConn, err := nats.Connect(url, nats.NoReconnect())
+	if err != nil {
+		t.Fatalf("second server connect: %v", err)
+	}
+	t.Cleanup(isolatedServerConn.Close)
+	isolatedService, err := Mount(isolatedServerConn, isolatedRPC)
+	if err != nil {
+		t.Fatalf("Mount on second server connection: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := isolatedService.Shutdown(context.Background()); err != nil {
+			t.Errorf("isolated Shutdown: %v", err)
+		}
+	})
+	isolatedClientConn, err := nats.Connect(url, nats.NoReconnect())
+	if err != nil {
+		t.Fatalf("second client connect: %v", err)
+	}
+	t.Cleanup(isolatedClientConn.Close)
+	isolatedTransport, err := NewTransport(isolatedClientConn)
+	if err != nil {
+		t.Fatalf("NewTransport on second client connection: %v", err)
+	}
+	t.Cleanup(func() { _ = isolatedTransport.Close() })
+
+	first := openBlockingBidi(t, transport)
+	awaitClosed(t, started, "the first service handler to start")
+
+	isolated, err := isolatedTransport.NewClientStream(context.Background(), servicePoolIsolatedSpec())
+	if err != nil {
+		t.Fatalf("NewClientStream on the second service: %v", err)
+	}
+	t.Cleanup(func() { _ = isolated.Close() })
+	if err := isolated.Send(&wrapperspb.Int32Value{Value: 9}); err != nil {
+		t.Fatalf("Send on the second service: %v", err)
+	}
+	var echo wrapperspb.Int32Value
+	if err := isolated.Receive(&echo); err != nil {
+		t.Fatalf("Receive echo on the second service: %v", err)
+	}
+	if echo.Value != 9 {
+		t.Fatalf("echo on the second service = %d, want 9", echo.Value)
+	}
+
+	service.abortStreams(errorf(connect.CodeDataLoss, "request inbox pool dropped 1 messages"))
+	var res wrapperspb.Int32Value
+	if err := first.Receive(&res); connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("Receive on the dropped service = %v, want data loss", err)
+	}
+	awaitClosed(t, done, "the first service handler to observe cancellation")
+
+	close(release)
+	if err := isolated.Receive(&res); !errors.Is(err, io.EOF) {
+		t.Fatalf("in-flight stream on the other service = %v, want io.EOF", err)
+	}
+	eventually(t, 5*time.Second, "the isolated service stream to leave its registry", func() bool {
+		return len(isolatedService.snapshotStreams()) == 0
+	})
+}
+
+// TestServiceRunPoolAbortsCallsOnNewDrop drives the service pool's demux with
+// a fake drop counter and a frame carrying no route, so the only observable
+// effect is the wiring from runPool to abortStreams. This is the server half
+// of TestTransportRunPoolAbortsCallsOnNewDropOnce; a rising reading must end
+// the live frame stream with DataLoss while leaving the real service open.
+func TestServiceRunPoolAbortsCallsOnNewDrop(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	done := make(chan struct{})
+	rpc := connect.NewServer()
+	rpc.Register(blockingBidiMethod(started, done))
+	rpc.Register(echoMethod(testPingProcedure, "pong:"))
+	service, transport, _, _ := startServicePoolPair(t, rpc)
+
+	stream := openBlockingBidi(t, transport)
+	awaitClosed(t, started, "the handler to receive its request")
+	live := service.snapshotStreams()
+	if len(live) != 1 {
+		t.Fatalf("live service streams = %d, want 1", len(live))
+	}
+
+	probe := &Service{
+		streams:      map[*serverStream]struct{}{live[0]: {}},
+		poolFrames:   make(chan *nats.Msg, 2),
+		poolGone:     make(chan struct{}),
+		poolDone:     make(chan struct{}),
+		poolPrefix:   service.poolPrefix,
+		cancelRoutes: make(map[string]*serverUnaryCall),
+		poolRoutes:   sync.Map{},
+	}
+	var readings atomic.Int32
+	dropped := func() (int, error) {
+		readings.Add(1)
+		return 1, nil // one lost message, forever
+	}
+	go probe.runPool(dropped)
+
+	probe.poolFrames <- &nats.Msg{Subject: probe.poolPrefix + "unknown." + inboxRequestSuffix}
+	var res wrapperspb.Int32Value
+	if err := stream.Receive(&res); connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("Receive after the pool drop = %v, want data loss", err)
+	}
+	awaitClosed(t, done, "the handler to observe cancellation")
+
+	probe.poolFrames <- &nats.Msg{Subject: probe.poolPrefix + "unknown." + inboxRequestSuffix}
+	eventually(t, 5*time.Second, "the second pool message to reach runPool", func() bool {
+		return readings.Load() >= 2
+	})
+	eventually(t, 5*time.Second, "the aborted stream to leave the service registry", func() bool {
+		return len(service.snapshotStreams()) == 0
+	})
+	service.mu.Lock()
+	poolClosed := service.poolClosed
+	service.mu.Unlock()
+	probe.mu.Lock()
+	probeClosed := probe.poolClosed
+	probe.mu.Unlock()
+	if poolClosed || probeClosed {
+		t.Fatalf("a transient drop closed the pool: service=%v probe=%v", poolClosed, probeClosed)
+	}
+	client := connect.NewClient(transport)
+	var out wrapperspb.StringValue
+	if err := client.CallUnary(context.Background(), testSpec(),
+		&wrapperspb.StringValue{Value: "hi"}, &out); err != nil {
+		t.Fatalf("CallUnary after the probe drop: %v", err)
+	}
+	if out.Value != "pong:hi" {
+		t.Fatalf("response = %q, want %q", out.Value, "pong:hi")
+	}
+
+	close(probe.poolGone)
+	<-probe.poolDone
 }

@@ -877,7 +877,7 @@ func (s *Service) dispatchUnary(service string, msg *nats.Msg) {
 func (s *Service) rejectUnary(reply, streamID, procedure string, err error) {
 	if invalid := validateInbox(s.opts.inboxPrefix, reply, serverToClient); invalid != nil {
 		if s.opts.logger != nil {
-			s.opts.logger.Warn(
+			s.opts.logWarn(
 				msgDroppedStatus,
 				"subject", truncateLogValue(reply, logProtocolFieldMaxBytes),
 				"error", truncateLogValue(invalid.Error(), errorFieldMaxBytes),

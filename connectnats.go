@@ -356,7 +356,7 @@ func warnReadLimitAboveMaxPayload(conn *nats.Conn, opts *options) {
 	if maxPayload <= 0 || int64(opts.readMaxBytes) <= maxPayload {
 		return
 	}
-	opts.logger.Warn(
+	opts.logWarn(
 		"connectnats: WithReadMaxBytes exceeds the server max_payload, so max_payload is the effective receive limit",
 		"readMaxBytes", opts.readMaxBytes,
 		"maxPayload", maxPayload,
@@ -402,7 +402,7 @@ func warnLargeMemoryBudget(conn *nats.Conn, opts *options) {
 	}
 	perStream := perStreamBudget(opts, effective)
 	if opts.maxConcurrent <= 0 {
-		opts.logger.Warn(
+		opts.logWarn(
 			msgMemoryBudgetUnbounded,
 			"perStreamBytes", perStream,
 			"effectiveReadMaxBytes", effective,
@@ -417,7 +417,7 @@ func warnLargeMemoryBudget(conn *nats.Conn, opts *options) {
 	if upper < memoryBudgetWarnBytes {
 		return
 	}
-	opts.logger.Warn(
+	opts.logWarn(
 		msgMemoryBudget,
 		"maxConcurrentCalls", opts.maxConcurrent,
 		"window", opts.window,
@@ -436,7 +436,7 @@ func warnCallDurationUnbounded(opts *options) {
 	if opts.logger == nil || opts.maxCallDuration > 0 || opts.streamIdleTimeout > 0 {
 		return
 	}
-	opts.logger.Warn(
+	opts.logWarn(
 		msgCallDurationUnbounded,
 		"maxCallDuration", opts.maxCallDuration,
 		"streamIdleTimeout", opts.streamIdleTimeout,

@@ -226,6 +226,10 @@ func serverQueueCapacity(opts *options) int {
 // goroutine starts, so a client that publishes after ready always finds it.
 func (s *serverStream) run() {
 	defer s.service.finish(s)
+	// cleanup is idempotent: finalize normally calls it, and this unconditional
+	// defer keeps an unexpected exit or panic from leaking the route, keepalive
+	// entry, and call context before finish removes the stream.
+	defer s.cleanup()
 
 	if err := s.sendReady(); err != nil {
 		s.cleanup()
