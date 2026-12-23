@@ -16,6 +16,8 @@ package connectnats
 
 import (
 	"context"
+	"errors"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
@@ -26,6 +28,8 @@ import (
 	"github.com/chenjpu/connectnats/internal/natstest"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 // TestLateFrameAfterEndIsDropped is E-6: once the end frame is published or
@@ -316,6 +320,63 @@ func TestRejectPublishFailureIsLogged(t *testing.T) {
 // TestIdleEndPublishFailureIsLoggedAndCounted covers the idle-timeout path: its
 // end frame is a terminal control frame too, so a failed publish must be logged
 // and counted exactly like the finalize path's (ADR-038 rule 6).
+// TestServerStreamReceiveSingleRequestEdges covers the remaining cardinality
+// branches of the single-request mode: an already-checked direction reports
+// io.EOF, an ended request with zero messages reports Unimplemented, and a
+// second read that fails for a reason other than EOF surfaces that error
+// instead of being misread as a normal single-message end.
+func TestServerStreamReceiveSingleRequestEdges(t *testing.T) {
+	t.Parallel()
+	newStream := func(t *testing.T, payload []byte) *serverStream {
+		t.Helper()
+		opts, err := newOptions(nil)
+		if err != nil {
+			t.Fatalf("newOptions: %v", err)
+		}
+		conn, _ := natstest.RunServer(t)
+		service := &Service{conn: conn, opts: opts}
+		req := &openRequest{
+			streamID:   "single-request",
+			codec:      opts.sendCodec,
+			window:     opts.window,
+			hasMessage: payload != nil,
+			payload:    payload,
+		}
+		return newServerStream(service, req, serverStreamSpec(), true,
+			encodingIdentity, encodingIdentity, testServerStreamProcedure, "resp", "route", "req")
+	}
+
+	t.Run("zero messages then checked", func(t *testing.T) {
+		stream := newStream(t, nil)
+		// The client ended the request without a message.
+		stream.rxEOF = true
+		var res wrapperspb.StringValue
+		if err := stream.Receive(&res); connect.CodeOf(err) != connect.CodeUnimplemented {
+			t.Fatalf("zero-message Receive = %v, want unimplemented", err)
+		}
+		if err := stream.Receive(&res); !errors.Is(err, io.EOF) {
+			t.Fatalf("repeated Receive = %v, want io.EOF", err)
+		}
+	})
+
+	t.Run("second read error", func(t *testing.T) {
+		payload, err := proto.Marshal(&wrapperspb.StringValue{Value: "hi"})
+		if err != nil {
+			t.Fatalf("proto.Marshal: %v", err)
+		}
+		stream := newStream(t, payload)
+		// A single-request open marks the direction ended after its embedded
+		// message. Clear that and cancel the call so the second receiveOne
+		// wakes on the context instead of returning EOF.
+		stream.rxEOF = false
+		stream.cancel()
+		var res wrapperspb.StringValue
+		if err := stream.Receive(&res); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Receive = %v, want context.Canceled", err)
+		}
+	})
+}
+
 func TestIdleEndPublishFailureIsLoggedAndCounted(t *testing.T) {
 	t.Parallel()
 	conn, _ := natstest.RunServer(t)

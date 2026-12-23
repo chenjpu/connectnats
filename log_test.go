@@ -386,6 +386,19 @@ func TestProtocolErrorLogIsBounded(t *testing.T) {
 // TestTruncateLogValueBudget pins the helper's own contract: a truncated field
 // never exceeds its limit, including a limit too small to hold the mark, and the
 // byte-slice form behaves like the string form without a full copy.
+// TestLogHelpersIgnoreNilOptionsAndLogger pins the guard in both helpers: a
+// nil options value or an options without a logger is a silent no-op, never a
+// nil dereference on a cleanup path.
+func TestLogHelpersIgnoreNilOptionsAndLogger(t *testing.T) {
+	t.Parallel()
+	var nilOptions *options
+	nilOptions.logWarn("ignored")
+	nilOptions.logError("ignored")
+	withoutLogger := &options{}
+	withoutLogger.logWarn("ignored")
+	withoutLogger.logError("ignored")
+}
+
 func TestTruncateLogValueBudget(t *testing.T) {
 	t.Parallel()
 	for _, limit := range []int{0, 1, 2, 3, 4, 8} {

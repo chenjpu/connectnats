@@ -53,6 +53,40 @@ func newUnaryCallForTest(t *testing.T, respInbox string, logs *syncBuffer) *serv
 // TestEndPublishFailureIsLoggedAndCounted: a status the peer never received must
 // be logged and counted, and StreamEnded must not report the call as a clean
 // completion.
+// TestUnaryFinishSendPublishesPendingAbort drives the failed-Send path where a
+// concurrent abortWith deferred its status. finishSend must claim the abort,
+// publish the pending status, count and log the failed publish, and still
+// return Send's original error.
+func TestUnaryFinishSendPublishesPendingAbort(t *testing.T) {
+	t.Parallel()
+	logs := &syncBuffer{}
+	call := newUnaryCallForTest(t, "", logs)
+	pending := connect.NewError(connect.CodeUnavailable, "shutting down")
+	cause := errors.New("publish failed")
+	call.mu.Lock()
+	call.sending = true
+	call.abortPending = pending
+	call.mu.Unlock()
+
+	if got := call.finishSend(cause); !errors.Is(got, cause) {
+		t.Fatalf("finishSend = %v, want the original publish error", got)
+	}
+	if outcome := call.outcome(); outcome != pending {
+		t.Fatalf("outcome = %v, want the pending status %v", outcome, pending)
+	}
+	if got := call.publishFailures.Load(); got != 1 {
+		t.Fatalf("publishFailures = %d, want 1", got)
+	}
+	requireLogged(t, logs.String(),
+		"level=WARN",
+		`msg="`+msgPublishFailure+`"`,
+		"stream=unary-status",
+		"procedure="+testPingProcedure,
+		"frame=status",
+		"error=",
+	)
+}
+
 func TestUnaryStatusPublishFailureIsLoggedAndCounted(t *testing.T) {
 	t.Parallel()
 	logs := &syncBuffer{}

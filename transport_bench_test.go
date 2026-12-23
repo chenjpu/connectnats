@@ -144,6 +144,27 @@ func BenchmarkUnary(b *testing.B) {
 	}
 }
 
+// BenchmarkUnaryDeadline is BenchmarkUnary with a per-call deadline context,
+// the shape most callers use. The context and its cancel function are created
+// inside the loop so the budget includes the context machinery and the
+// context watcher a cancellable call registers (ADR-091), not only the RPC.
+func BenchmarkUnaryDeadline(b *testing.B) {
+	client := benchEcho(b)
+	spec := testSpec()
+	req := &wrapperspb.StringValue{Value: "ping"}
+	var res wrapperspb.StringValue
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		err := client.CallUnary(ctx, spec, req, &res)
+		cancel()
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // BenchmarkUnaryParallel runs unary RPCs concurrently. Each call publishes one
 // request, so the shared connection carries no per-call subscription churn.
 func BenchmarkUnaryParallel(b *testing.B) {

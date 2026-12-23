@@ -1044,3 +1044,18 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 文档 | `CHANGELOG.md` `[Unreleased]` 证据、`docs/stream-lifecycle.md` §5 测试地图、`docs/observability.md` §8、`docs/production-deployment.md` §2/§12、本 §27；§26 历史文本保留，仅在此标注其服务端接线缺口已关闭 |
 | 验证（WSL2 linux/amd64，Go 1.27.5，`GOPROXY=off`） | 改动文件 LF 且 `gofmt -l .` 无输出；`go vet -mod=readonly ./...` 与 `CGO_ENABLED=0 GOARCH=386 go vet -mod=readonly .` 通过；新增 5 个用例 `-race -count=3` 通过；`TestDocumentationConsistency` 与 `TestBenchmarkBudgets`（ParseFrame 1/48 B、Unary 50/4869 B、Bidi 34/2136 B）通过；`go test -mod=readonly -count=1 .`（15.938s）与 `go test -mod=readonly -race -count=1 .`（13.830s）通过；本地三节点集群 4 个 `TestCluster*` 通过（1.423s） |
 | 剩余/未验证 | 不 commit/push；CI/nightly 新 run 待推送后复核；本地三节点集群为同机单 host，跨机器 route/leaf、真实部署的 ACL+集群组合、NATS 间网络分区、跨机器慢消费者尾延迟仍未验证；默认/夜间 `trustlab` 证据待版本冻结提交生成 |
+
+## 28. 评审遗留收口：带 deadline 的分配预算、outbox 字段清理与低覆盖分支（2026-12-23）
+
+来源：最新评审「四、遗留与建议」。仅新增测试/基准与同步文档，不改生产行为、Go API、线协议或选项默认值；不新增 ADR（ADR-001 ~ ADR-095 与 `docs/decisions.md` 不变）。
+
+| 项 | 内容 |
+|---|---|
+| 带 deadline 的分配预算（已补） | `transport_bench_test.go` 新增 `BenchmarkUnaryDeadline`：每次循环 `context.WithTimeout(..., time.Minute)` 后发起一元调用并 `cancel()`，覆盖可取消调用注册的 context watcher（ADR-091）。`bench_budget_test.go` 将其纳入 `TestBenchmarkBudgets`，预算 **65 allocs / 5,976 B**；本机 linux/amd64 实测 65 allocs/op、5,937–5,939 B/op（`-count=3`），预算字节留约 37 B 余量 |
+| `outboundFrame.payload` 死字段（已删） | 提交 `bd5c694`：删除 `outboundFrame.payload`，`flushOutboxLocked` 固定以 `nil` 调用 `publishLocked`；类型注释明确 outbox 只排控制帧、不得存放池化编码缓冲。三处入站解析的 `var frame frame` 改名 `inbound`，消除与类型同名。`CHANGELOG.md` 与 §24 记录同步（ADR-069/094 历史文本不改） |
+| 低覆盖分支（新增针对用例） | `server_boundary_test.go` 新增 `TestServerStreamReceiveSingleRequestEdges`（已检查返回 `io.EOF`、零消息返回 `Unimplemented`、第二次读取的 ctx 错误原样返回）；`unary_publish_test.go` 新增 `TestUnaryFinishSendPublishesPendingAbort`（`finishSend` 接管并发 `abortWith` 留下的 `abortPending`、发布失败计数与 WARN）；`log_test.go` 新增 `TestLogHelpersIgnoreNilOptionsAndLogger`；`metrics_test.go` 新增 `TestSaturateIntClamps`（64 位仅走直通，钳位分支在 32 位二进制可达） |
+| 覆盖结果（amd64，`go test -coverprofile`） | `finishSend` 64.3% → **100%**；`logWarn`/`logError` 80% → **100%**；`serverStream.Receive` 57.1% → **85.7%**；总计 91.5% → **92.0%**。`saturateInt` 保持 60%（64 位钳位分支不可达）；`acquireEncodeBuffer` 保持 75%（类型断言失败分支文档标明不可达）；客户端 `keepaliveIdle`/`keepaliveIdleExpired` 保持 0%（设计上不会被调用，注释已说明） |
+| 仍维持文档的限制 | `Shutdown` 立即中止而非排空、关停/清理路径的既有锁内发布等待与日志边界、无调用方身份、`WithMaxConcurrentCalls`/`WithStreamMaxBytes` 等资源上界默认关闭——均为既有已文档设计选择，本轮不改生产代码 |
+| 文档 | `CHANGELOG.md` `[Unreleased]` 性能与内部段、证据列表；本 §28 与 §24 滚动记录；ADR-001~095 历史文本不改 |
+| 验证（WSL2 linux/amd64，Go 1.27.5，`GOPROXY=off`） | 改动文件保持 LF 且 `gofmt -l .` 无输出；`go vet -mod=readonly ./...` 与 `CGO_ENABLED=0 GOARCH=386 go vet -mod=readonly .` 通过；新增 4 个用例与 `TestBenchmarkBudgets -count=3`（ParseFrame 1/48 B、Unary 50/~4,870 B、UnaryDeadline 65/5,937–5,939 B、Bidi 34/~2,137 B）通过；`go test -mod=readonly -count=1 .`（17.374s，含 `TestDocumentationConsistency`）与 `go test -mod=readonly -race -count=1 .`（14.288s）通过 |
+| 剩余/未验证 | 不新增 ADR；`drpc-nats` 既有提交未推送；`connectnats-go` 两项提交（`bd5c694` 与本轮收口）仍在本地 `origin/main` 之前，待网络恢复后推送；CI/nightly 新 run 与默认 `trustlab` 证据仍待推送/版本冻结提交生成 |

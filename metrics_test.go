@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -621,5 +622,22 @@ func TestMetricsServerCreditBlocked(t *testing.T) {
 	var end wrapperspb.StringValue
 	if err := stream.Receive(&end); !errors.Is(err, io.EOF) {
 		t.Fatalf("Receive after the responses = %v, want io.EOF", err)
+	}
+}
+
+// TestSaturateIntClamps pins the narrowing helper at the int64 extremes. On
+// 64-bit platforms the int64 range equals int, so the clamp branches are
+// unreachable there and this only exercises the passthrough; a 32-bit test
+// binary takes the clamp branches.
+func TestSaturateIntClamps(t *testing.T) {
+	t.Parallel()
+	if got := saturateInt(math.MaxInt64); got != math.MaxInt {
+		t.Fatalf("saturateInt(MaxInt64) = %d, want %d", got, math.MaxInt)
+	}
+	if got := saturateInt(math.MinInt64); got != math.MinInt {
+		t.Fatalf("saturateInt(MinInt64) = %d, want %d", got, math.MinInt)
+	}
+	if got := saturateInt(-7); got != -7 {
+		t.Fatalf("saturateInt(-7) = %d, want -7", got)
 	}
 }

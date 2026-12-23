@@ -44,6 +44,8 @@ func TestBenchmarkBudgets(t *testing.T) {
 		{name: "BenchmarkParseFrame", fn: BenchmarkParseFrame, allocs: 1, bytes: 48},
 		// A full unary call: two NATS messages, both ends in this process.
 		{name: "BenchmarkUnary", fn: BenchmarkUnary, allocs: 50, bytes: 4920},
+		// The same call with a caller-side deadline context and its watcher.
+		{name: "BenchmarkUnaryDeadline", fn: BenchmarkUnaryDeadline, allocs: 65, bytes: 5976},
 		// One bidi round trip on an already-open stream.
 		{name: "BenchmarkBidiPingPong", fn: BenchmarkBidiPingPong, allocs: 34, bytes: 2170},
 	}
