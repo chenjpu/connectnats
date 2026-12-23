@@ -1058,4 +1058,4 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 仍维持文档的限制 | `Shutdown` 立即中止而非排空、关停/清理路径的既有锁内发布等待与日志边界、无调用方身份、`WithMaxConcurrentCalls`/`WithStreamMaxBytes` 等资源上界默认关闭——均为既有已文档设计选择，本轮不改生产代码 |
 | 文档 | `CHANGELOG.md` `[Unreleased]` 性能与内部段、证据列表；本 §28 与 §24 滚动记录；ADR-001~095 历史文本不改 |
 | 验证（WSL2 linux/amd64，Go 1.27.5，`GOPROXY=off`） | 改动文件保持 LF 且 `gofmt -l .` 无输出；`go vet -mod=readonly ./...` 与 `CGO_ENABLED=0 GOARCH=386 go vet -mod=readonly .` 通过；新增 4 个用例与 `TestBenchmarkBudgets -count=3`（ParseFrame 1/48 B、Unary 50/~4,870 B、UnaryDeadline 65/5,937–5,939 B、Bidi 34/~2,137 B）通过；`go test -mod=readonly -count=1 .`（17.374s，含 `TestDocumentationConsistency`）与 `go test -mod=readonly -race -count=1 .`（14.288s）通过 |
-| 剩余/未验证 | 不新增 ADR；`drpc-nats` 既有提交未推送；`connectnats-go` 两项提交（`bd5c694` 与本轮收口）仍在本地 `origin/main` 之前，待网络恢复后推送；CI/nightly 新 run 与默认 `trustlab` 证据仍待推送/版本冻结提交生成 |
+| 剩余/未验证 | 不新增 ADR；`drpc-nats` 既有提交 `2e3d71e` 仍未推送；`connectnats-go` 两笔提交 `bd5c694`、`a1f030f` 已推送到 `origin/main`；CI/nightly 新 run 与默认 `trustlab` 证据仍待推送后复核/版本冻结提交生成 |
