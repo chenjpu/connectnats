@@ -40,9 +40,13 @@ const (
 
 // outboundFrame is a frame waiting for the server's ready frame before it may
 // be published. Only open may precede ready, so everything else queues.
+//
+// The outbox holds control frames only and deliberately has no payload field:
+// stream Send publishes synchronously and returns its pooled encode buffer, so
+// queuing a data frame (or any slice into that buffer) here would let the
+// buffer be recycled while still referenced. Keep it that way.
 type outboundFrame struct {
-	frame   *frame
-	payload []byte
+	frame *frame
 }
 
 // clientStream is the client side of one RPC. It implements
@@ -765,19 +769,19 @@ func (s *clientStream) handleInbound(msg *nats.Msg) bool {
 			return false
 		}
 	}
-	var frame frame
-	if err := parseFrameInto(&frame, msg.Header, msg.Data); err != nil {
+	var inbound frame
+	if err := parseFrameInto(&inbound, msg.Header, msg.Data); err != nil {
 		s.abort(err)
 		return false
 	}
-	if err := checkHeaderBytes(frame.header, s.opts.headerMaxBytes); err != nil {
+	if err := checkHeaderBytes(inbound.header, s.opts.headerMaxBytes); err != nil {
 		s.abort(err)
 		return false
 	}
 	// Connect-Consumed may ride on any frame, not only on credit (protocol.md
 	// §8.3), so merge it before dispatching by kind. A credit above the number
 	// of messages this side published is a peer violation, not a duplicate.
-	if consumed, ok, err := consumedOf(&frame); err != nil {
+	if consumed, ok, err := consumedOf(&inbound); err != nil {
 		s.abort(err)
 		return false
 	} else if ok {
@@ -786,23 +790,23 @@ func (s *clientStream) handleInbound(msg *nats.Msg) bool {
 			return false
 		}
 	}
-	switch frame.kind {
+	switch inbound.kind {
 	case frameReady:
-		return s.handleReady(&frame)
+		return s.handleReady(&inbound)
 	case frameHeaders:
-		return s.handleHeaders(&frame)
+		return s.handleHeaders(&inbound)
 	case frameMsg:
-		return s.handleMsg(&frame)
+		return s.handleMsg(&inbound)
 	case frameCredit:
-		return s.handleCredit(&frame)
+		return s.handleCredit(&inbound)
 	case framePing:
 		// Receiving any frame proves the server is alive. The deadline that
 		// acts on this observation lives in keepalive.go, shared per Transport.
 		return true
 	case frameEnd:
-		return s.handleEnd(&frame)
+		return s.handleEnd(&inbound)
 	default:
-		s.abort(errorf(connect.CodeInternal, "unexpected %s frame on the response inbox", frame.kind))
+		s.abort(errorf(connect.CodeInternal, "unexpected %s frame on the response inbox", inbound.kind))
 		return false
 	}
 }
@@ -914,7 +918,7 @@ func (s *clientStream) flushOutboxLocked() error {
 	outbox := s.outbox
 	s.outbox = nil
 	for _, outbound := range outbox {
-		if err := s.publishLocked(outbound.frame, outbound.payload); err != nil {
+		if err := s.publishLocked(outbound.frame, nil); err != nil {
 			return err
 		}
 	}

@@ -333,19 +333,19 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 		s.lateFrames.Add(1)
 		return false
 	}
-	var frame frame
-	if err := parseFrameInto(&frame, msg.Header, msg.Data); err != nil {
+	var inbound frame
+	if err := parseFrameInto(&inbound, msg.Header, msg.Data); err != nil {
 		s.terminate(err)
 		return false
 	}
-	if err := checkHeaderBytes(frame.header, s.opts.headerMaxBytes); err != nil {
+	if err := checkHeaderBytes(inbound.header, s.opts.headerMaxBytes); err != nil {
 		s.terminate(err)
 		return false
 	}
 	// Connect-Consumed may ride on any frame, not only on credit (protocol.md
 	// §8.3), so merge it before dispatching by kind.
 	advanced := false
-	if consumed, ok, err := consumedOf(&frame); err != nil {
+	if consumed, ok, err := consumedOf(&inbound); err != nil {
 		s.terminate(err)
 		return false
 	} else if ok {
@@ -355,11 +355,11 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 			return false
 		}
 	}
-	switch frame.kind {
+	switch inbound.kind {
 	case frameMsg:
 		// A data frame is the primary sign of progress.
 		s.progress.markSeen()
-		return s.handleInboundMsg(&frame)
+		return s.handleInboundMsg(&inbound)
 	case frameCloseSend:
 		s.mu.Lock()
 		if s.terminating == nil {
@@ -374,7 +374,7 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 	case frameCredit:
 		// The value was merged above; a credit frame without the header is a
 		// protocol error.
-		if _, ok, _ := consumedOf(&frame); !ok {
+		if _, ok, _ := consumedOf(&inbound); !ok {
 			s.terminate(errorf(connect.CodeInternal, "frame credit: missing %s header", headerConsumed))
 			return false
 		}
@@ -393,7 +393,7 @@ func (s *serverStream) handleInbound(msg *nats.Msg) bool {
 		// WithStreamIdleTimeout.
 		return true
 	default:
-		s.terminate(errorf(connect.CodeInternal, "unexpected %s frame on the request inbox", frame.kind))
+		s.terminate(errorf(connect.CodeInternal, "unexpected %s frame on the request inbox", inbound.kind))
 		return false
 	}
 }

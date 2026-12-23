@@ -43,19 +43,19 @@ func (s *Service) dispatch(service string, msg *nats.Msg) {
 		s.dispatchUnary(service, msg)
 		return
 	}
-	var frame frame
-	if err := parseFrameInto(&frame, msg.Header, msg.Data); err != nil {
+	var inbound frame
+	if err := parseFrameInto(&inbound, msg.Header, msg.Data); err != nil {
 		s.rejectOpen(msg, err)
 		return
 	}
-	if err := checkHeaderBytes(frame.header, s.opts.headerMaxBytes); err != nil {
+	if err := checkHeaderBytes(inbound.header, s.opts.headerMaxBytes); err != nil {
 		s.rejectOpen(msg, err)
 		return
 	}
 	// service is the subscription's service, not one derived from the subject:
 	// a service name may itself contain dots, so the subject alone cannot tell
 	// "a.b" from "a" with method "b.c".
-	req, err := s.opts.openPolicy().validateOpen(&frame, service, msg.Subject, msg.Reply)
+	req, err := s.opts.openPolicy().validateOpen(&inbound, service, msg.Subject, msg.Reply)
 	if err != nil {
 		if errors.Is(err, errServiceMismatch) {
 			// Two mounted services may have overlapping subjects. Only the
