@@ -100,7 +100,7 @@
 
 明确不做：把 `duplicateResponses` 与 `lateFrames` 暴露到 `Metrics`。前者是防御性计数，不是契约；后者属于池级、无法归属到单流，暴露后会被当成承诺。
 
-2026-12-15（ADR-085）：`StreamMetrics.PublishFailures` 已落地到服务端 `StreamEnded`（客户端与 `StreamStarted` 为零；帧流统计 `headers`/`end`，一元统计 `status`，含单次 `ErrMaxPayload` 重试后的失败）。因为新增公开字段，下一次发布按 SemVer 应为兼容次版本；版本号与发布日期待定，暂不打 tag。`duplicateResponses` 与 `lateFrames` 的「不做」结论不变。
+2026-12-15（ADR-085）：`StreamMetrics.PublishFailures` 已落地到服务端 `StreamEnded`（客户端与 `StreamStarted` 为零；帧流统计 `headers`/`end`，一元统计 `status`，含单次 `ErrMaxPayload` 重试后的失败）。因为新增公开字段，下一次发布按 SemVer 应为兼容次版本；已定为 `v1.1.0`（2026-12-25），见 `CHANGELOG.md` 的 `[1.1.0]` 与发布清单 §10。`duplicateResponses` 与 `lateFrames` 的「不做」结论不变。
 
 2026-12-16（ADR-086）：明确 `PublishFailures` 计的是失败的终态发布尝试次数而非失败的帧：一次尝试（含单次 `ErrMaxPayload` 降级重试）失败计 1；同一 `end` 帧在 `abortWith`/`timeout`/`keepaliveIdleExpired` 失败后由 `finalize` 重试仍失败会计 2，因此帧流单次调用最多 3（`headers` 1 + `end` 2），一元最多 1；`TestMetricsPublishFailuresCountsFailedAttempts` 钉住该口径。
 

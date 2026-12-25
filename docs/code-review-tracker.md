@@ -906,7 +906,7 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | N11 响应元数据每条消息二次遍历（已修，更新 §10/§11 裁决） | `canonicalizeHeadersWithResponseMetadata` 在 `parseFrame` 既有规范化遍历中统计 `Connect-Res-*` 存在性与 key+value 字节数（规范化后的键、不可解析但前缀匹配的键均计入），缓存到 `frame.responseMetaPresent`/`responseMetaBytes`；`mergeResponseMetadataLocked(*frame)` 不再调用 `responseMetadataUsage`。保留首帧后封口、`WithHeaderMaxBytes` 累计预算、方向校验与晚到拒绝。用例 `TestCanonicalizeHeadersWithResponseMetadata` 与既有响应元数据用例；`responseMetadataUsage` 已删除 |
 | 文档 | `docs/protocol.md` §12.4、`docs/design.md` §11、`docs/optimization-plan.md` §3.3、`CHANGELOG.md` `[Unreleased]`、ADR-085；`v1.0.3` 的 `CHANGELOG.md`、README 发布声明与已有证据不改 |
 | 验证 | 提交前四道本地门禁（`gofmt`、`go vet`、`golangci-lint`、`go test -race`）、`TestBenchmarkBudgets`（linux/amd64 上限不变：52 allocs/op、5000 B）、`TestDocumentationConsistency`；默认/夜间 `trustlab` 证据与 `ci`/`nightly` 待版本冻结提交生成 |
-| 剩余/未验证 | 本次不改变已知限制：C6（无锁外发布）、P1-01、`Shutdown` 不排空、无调用方身份、资源上界默认关闭；route/leaf 跨主机、WAN 与网络分区仍未验证；新版本 tag/Release 待确认 |
+| 剩余/未验证 | 本次不改变已知限制：C6（无锁外发布）、P1-01、`Shutdown` 不排空、无调用方身份、资源上界默认关闭；route/leaf 跨主机、WAN 与网络分区仍未验证；版本已定为 `v1.1.0`（2026-12-25），tag/Release 待冻结提交证据全绿后执行（§29） |
 
 ## 19. 1.0.3 后复核补记：N14 一元 cleanup 等待取舍与 N15 PublishFailures 按尝试计数（2026-12-16）
 
@@ -1058,4 +1058,19 @@ ADR-045 里有三项的触发条件本身就是「profile 证明」。这一节�
 | 仍维持文档的限制 | `Shutdown` 立即中止而非排空、关停/清理路径的既有锁内发布等待与日志边界、无调用方身份、`WithMaxConcurrentCalls`/`WithStreamMaxBytes` 等资源上界默认关闭——均为既有已文档设计选择，本轮不改生产代码 |
 | 文档 | `CHANGELOG.md` `[Unreleased]` 性能与内部段、证据列表；本 §28 与 §24 滚动记录；ADR-001~095 历史文本不改 |
 | 验证（WSL2 linux/amd64，Go 1.27.5，`GOPROXY=off`） | 改动文件保持 LF 且 `gofmt -l .` 无输出；`go vet -mod=readonly ./...` 与 `CGO_ENABLED=0 GOARCH=386 go vet -mod=readonly .` 通过；新增 4 个用例与 `TestBenchmarkBudgets -count=3`（ParseFrame 1/48 B、Unary 50/~4,870 B、UnaryDeadline 65/5,937–5,939 B、Bidi 34/~2,137 B）通过；`go test -mod=readonly -count=1 .`（17.374s，含 `TestDocumentationConsistency`）与 `go test -mod=readonly -race -count=1 .`（14.288s）通过 |
-| 剩余/未验证 | 不新增 ADR；`drpc-nats` 既有提交 `2e3d71e` 仍未推送；`connectnats-go` 两笔提交 `bd5c694`、`a1f030f` 已推送到 `origin/main`；CI/nightly 新 run 与默认 `trustlab` 证据仍待推送后复核/版本冻结提交生成 |
+| 剩余/未验证 | 不新增 ADR；`drpc-nats` 既有提交 `2e3d71e` 仍未推送；`connectnats-go` 两笔提交 `bd5c694`、`a1f030f` 已推送到 `origin/main`；CI/nightly 新 run 与默认 `trustlab` 证据仍待推送后复核/版本冻结提交生成（后续见 §29） |
+
+## 29. 1.1.0 发布前准备：版本号、日期、发布说明与流程关口（2026-12-25）
+
+来源：评审结论「可以发 1.1.0，没有发现技术上的阻断项」，按作者发布流程（`docs/v1.0-release-checklist.md` §3.1 与 ADR-049）先定版本号/日期、更新发布说明与安全策略、做冻结提交并重跑证据；**本提交只做发布前文档与流程准备，不在本轮打 tag**。不修改 `docs/decisions.md`（不新增 ADR，ADR-001 ~ ADR-095 历史文本不动）、不改线协议 v1、Go API、选项默认值或 CI 门禁，不改 `v1.0.3`、`tools/v1.0.0` 的既有记录。合并 PR #10 后的 `bc45624` 是本次准备的基线；工作区 `.github/workflows/ci.yml` 的差异经 `git diff --ignore-cr-at-eol` 确认只是 CRLF 行尾噪声，已还原为 LF（不提交任何内容变化）。
+
+| 项 | 内容 |
+|---|---|
+| 版本与日期 | `v1.1.0`（2026-12-25）：唯一公开 API 变化为新增 `StreamMetrics.PublishFailures`，按 SemVer 为兼容次版本；不是补丁版，也不需要 `2.0.0`；`tools/v1.0.0` 保持不动、不新增 tools tag |
+| `CHANGELOG.md` | `[Unreleased]` 改为 `[1.1.0] - 2026-12-25`；把「兼容性说明」前置并先列两处使用方可观察的变化与 Go 安全建议：**ADR-091** 一元调用随调用方 ctx 结束自动清理（`BenchmarkUnaryDeadline` 预算 65 allocs / 5,976 B 对比 `BenchmarkUnary` 50 allocs / 4,920 B；ADR-091 单独量到的 watcher 成本约 +3 allocs / +142 B）；**ADR-092** 连接永久关闭时服务端取消仍在运行的一元 handler ctx；`go 1.27.0–1.27.4` 带 GO-2026-7037/7038/7039/7049/7051/7052，强烈建议下游 1.27.5+；证据行改为「在 `v1.1.0` 冻结提交上重跑，锚点见发布清单 §10」 |
+| `README.md` | 状态块更新为 `1.1.0（已发布，2026-12-25）`，标明兼容次版本、唯一新增字段、ADR-091/092 行为变化与 Go 1.27.5+ 建议；快速开始改为 `go get github.com/chenjpu/connectnats@v1.1.0`；文档表更新发布清单说明 |
+| `SECURITY.md` | 支持范围明确当前最新 minor 线为 **1.1.x**（`v1.1.0` 2026-12-25；1.0.x 以 `v1.0.3` 收尾），旧分支不承诺回补；供应链段补「下游可用 1.27.0–1.27.4 编译但带上述 6 个标准库漏洞，强烈建议 1.27.5+」 |
+| 发布清单与配套文档 | `docs/v1.0-release-checklist.md` 新增 §10（1.1.0 兼容次版本：变更、兼容性、证据/tag/发布后验证/回滚的待办占位与执行记录占位），§2 标注 1.0.0 旧锚点、当前 1.1.0 锚点见 §10；`docs/README.md` 顶部补 `v1.1.0`；`docs/optimization-plan.md` §3.3 版本号由「待定」改为 `v1.1.0`；`docs/dev-environment.md` 分配预算说明补第四条 `UnaryDeadline` 与 ADR-094 后的 `Unary` 50/4920 B、`BidiPingPong` 34/2170 B |
+| 台账同步 | §18 的「新版本 tag/Release 待确认」与 §28 的后续状态指向本节；§26/§27 等历史文本不改 |
+| 验证（WSL2 linux/amd64，Go 1.27.5，`GOPROXY=off`） | 改动文件保持 LF 且 `gofmt -l .` 无输出；`go build -mod=readonly ./...`、`go vet -mod=readonly ./...`、`CGO_ENABLED=0 GOARCH=386 go vet -mod=readonly .` 通过；`CGO_ENABLED=0 GOARCH=386 go test -mod=readonly -count=1 .`（11.745s）通过；`golangci-lint run ./...` 0 issues；`tools/` 与 `example/` 的 gofmt/build/vet/test/lint 全部通过；加入本节后在最终文档树重跑 `go test -mod=readonly -count=1 .`（17.888s，含 `TestDocumentationConsistency` 与 `TestBenchmarkBudgets`）与 `go test -mod=readonly -race -count=1 .`（14.511s）均通过 |
+| 仍待外部/后续完成 | 冻结提交上的 `trustlab check`、默认与夜间 `run`、两份 `verify`、`score -max-rate 0`，以及冻结提交上的 `ci` 与 `nightly`（`workflow_dispatch`）run；全绿后打签名 tag `v1.1.0`、创建 Release，并在干净 `GOMODCACHE` 下用 Go 1.27.0–1.27.5 做消费与 `govulncheck` 验证。本环境未验证真实 Go 1.27.0、`govulncheck` 漏洞库访问、PGP 签名、跨机器/分区拓扑与 1h 以上 soak；评审方报告的 453 tests/1.27.1/1.27.5 等结果仅作外部输入，不替代冻结提交证据 |
