@@ -462,12 +462,10 @@ func (c *serverUnaryCall) Receive(msg any) error {
 	if err != nil {
 		return err
 	}
-	if len(decoded.data) > 0 {
-		reader := acquireUnmarshalReader(decoded.data)
-		defer releaseUnmarshalReader(reader)
-		if err := c.codec.UnmarshalRead(c.ctx, reader, msg); err != nil {
-			return errorf(connect.CodeInvalidArgument, "unmarshal message: %v", err).WithCause(err)
-		}
+	reader := acquireUnmarshalReader(decoded.data)
+	defer releaseUnmarshalReader(reader)
+	if err := c.codec.UnmarshalRead(c.ctx, reader, msg); err != nil {
+		return errorf(connect.CodeInvalidArgument, "unmarshal message: %v", err).WithCause(err)
 	}
 	c.info.ReceiveStats = connect.MessageStats{Size: decoded.size, CompressedSize: decoded.compressedSize}
 	return nil

@@ -1055,12 +1055,10 @@ func (s *serverStream) decodeMessage(message streamMessage) (streamMessage, erro
 
 // unmarshalMessage decodes one request message and records its size.
 func (s *serverStream) unmarshalMessage(message streamMessage, msg any) error {
-	if len(message.data) > 0 {
-		reader := acquireUnmarshalReader(message.data)
-		defer releaseUnmarshalReader(reader)
-		if err := s.codec.UnmarshalRead(s.ctx, reader, msg); err != nil {
-			return errorf(connect.CodeInvalidArgument, "unmarshal message: %v", err).WithCause(err)
-		}
+	reader := acquireUnmarshalReader(message.data)
+	defer releaseUnmarshalReader(reader)
+	if err := s.codec.UnmarshalRead(s.ctx, reader, msg); err != nil {
+		return errorf(connect.CodeInvalidArgument, "unmarshal message: %v", err).WithCause(err)
 	}
 	s.info.ReceiveStats = connect.MessageStats{
 		Size:           message.size,
