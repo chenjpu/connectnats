@@ -301,76 +301,44 @@ func TestOpeningCloseWithBlockedReceiveKeepsRouteUntilGraceExpires(t *testing.T)
 }
 
 // TestOpeningAbortReleasesRouteImmediately pins that abort is not the opening
-// cancellation path of protocol.md §10.5: transport shutdown and other aborts
-// release the route at once, even if a local cancel already started a grace
-// period. Transport.Close must not wait out that grace.
+// cancellation path of protocol.md §10.5: connection or pool failures release
+// the route at once instead of keeping a grace period. Explicit Transport
+// Close/Shutdown use closeByTransport and preserve the grace instead
+// (transport_opening_grace_test.go).
 func TestOpeningAbortReleasesRouteImmediately(t *testing.T) {
-	cases := []struct {
-		name          string
-		closeBefore   bool
-		wantReceive   bool
-		wantRouteHeld bool
-	}{
-		{name: "transport_close_while_opening"},
-		{
-			name:          "transport_close_after_local_cancel",
-			closeBefore:   true,
-			wantReceive:   true,
-			wantRouteHeld: true,
-		},
+	conn, _ := natstest.RunServer(t)
+	swallowProcedureOpen(t, conn, bidiSpec())
+	transport, err := NewTransport(conn, WithMaxConcurrentCalls(1))
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
 	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			conn, _ := natstest.RunServer(t)
-			swallowProcedureOpen(t, conn, bidiSpec())
-			transport, err := NewTransport(conn, WithMaxConcurrentCalls(1))
-			if err != nil {
-				t.Fatalf("NewTransport: %v", err)
-			}
-			t.Cleanup(func() { _ = transport.Close() })
+	t.Cleanup(func() { _ = transport.Close() })
 
-			stream, err := transport.NewClientStream(context.Background(), bidiSpec())
-			if err != nil {
-				t.Fatalf("NewClientStream: %v", err)
-			}
-			t.Cleanup(func() { _ = stream.Close() })
-			if err := stream.SendHeaders(); err != nil {
-				t.Fatalf("SendHeaders: %v", err)
-			}
-			if testCase.closeBefore {
-				if err := stream.Close(); err != nil {
-					t.Fatalf("Close: %v", err)
-				}
-				if testCase.wantReceive {
-					var msg wrapperspb.StringValue
-					natstest.RequireCode(t, stream.Receive(&msg), connect.CodeCanceled)
-				}
-				if testCase.wantRouteHeld {
-					if got := transport.routeCount(); got != 1 {
-						t.Fatalf("routeCount before Transport.Close = %d, want the grace route", got)
-					}
-				}
-			}
-
-			closed := make(chan error, 1)
-			go func() { closed <- transport.Close() }()
-			select {
-			case err := <-closed:
-				if err != nil {
-					t.Fatalf("Transport.Close: %v", err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("Transport.Close waited for the opening grace period")
-			}
-			if got := transport.routeCount(); got != 0 {
-				t.Fatalf("routeCount after Transport.Close = %d, want 0", got)
-			}
-			if got := transportLiveStreams(transport); got != 0 {
-				t.Fatalf("live streams after Transport.Close = %d, want 0", got)
-			}
-			if got := transport.SubscriptionCount(); got != 0 {
-				t.Fatalf("SubscriptionCount after Transport.Close = %d, want 0", got)
-			}
-		})
+	raw, err := transport.NewClientStream(context.Background(), bidiSpec())
+	if err != nil {
+		t.Fatalf("NewClientStream: %v", err)
 	}
+	stream, ok := raw.(*clientStream)
+	if !ok {
+		t.Fatalf("stream type = %T, want *clientStream", raw)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+	if err := stream.SendHeaders(); err != nil {
+		t.Fatalf("SendHeaders: %v", err)
+	}
+	if got := transport.routeCount(); got != 1 {
+		t.Fatalf("routeCount before abort = %d, want 1", got)
+	}
+	stream.abort(errorf(connect.CodeUnavailable, "pool dropped"))
+	if got := transport.routeCount(); got != 0 {
+		t.Fatalf("routeCount after abort = %d, want 0", got)
+	}
+	if got := transportLiveStreams(transport); got != 0 {
+		t.Fatalf("live streams after abort = %d, want 0", got)
+	}
+	if got := transport.SubscriptionCount(); got != 1 {
+		t.Fatalf("SubscriptionCount after abort = %d, want the open pool", got)
+	}
+	var msg wrapperspb.StringValue
+	natstest.RequireCode(t, stream.Receive(&msg), connect.CodeUnavailable)
 }

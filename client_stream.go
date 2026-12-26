@@ -863,13 +863,17 @@ func (s *clientStream) handleReady(frame *frame) bool {
 		s.abort(errorf(connect.CodeInternal, "duplicate ready frame"))
 		return false
 	}
+	canceled := s.terminal
 	s.ready = true
 	s.openLatency = time.Since(s.startedAt)
 	s.reqInbox = ready.requestInbox
 	s.responseCoding = ready.contentCoding
 	s.decompressor = s.opts.compressor(ready.contentCoding)
 	s.send.setLimitLocked(ready.window)
-	if s.info != nil {
+	// A locally terminated call may still accept ready during the opening
+	// grace period to publish cancel, but it must not mutate CallInfo fields
+	// the caller may already be reading after Receive or Close returned.
+	if s.info != nil && !canceled {
 		s.info.Codec = ready.codec
 		s.info.ResponseEncoding = ready.contentCoding
 		if clientInfo, ok := s.info.TransportInfo.(*ClientInfo); ok && clientInfo != nil {
@@ -898,7 +902,6 @@ func (s *clientStream) handleReady(frame *frame) bool {
 			s.info.ResponseHeader().SetValues(key, append([]string(nil), values...))
 		}
 	}
-	canceled := s.terminal
 	var flushErr error
 	if !canceled {
 		flushErr = s.flushOutboxLocked()
@@ -974,6 +977,10 @@ func (s *clientStream) mergeResponseMetadataLocked(frame *frame) error {
 // ResponseHeader, so a late merge would race that read.
 func (s *clientStream) handleHeaders(frame *frame) bool {
 	s.mu.Lock()
+	if s.terminal {
+		s.mu.Unlock()
+		return false
+	}
 	if !s.ready {
 		s.mu.Unlock()
 		s.abort(errorf(connect.CodeInternal, "frame headers before ready"))
@@ -1100,32 +1107,60 @@ func (s *clientStream) handleEnd(frame *frame) bool {
 	return false
 }
 
+// closeByTransport ends the stream because its Transport is closing. The pool
+// subscription stays alive until every stream releases its route, so an
+// opening call can still receive an in-flight ready and cancel the server
+// within the protocol.md §10.5 grace period. Calls already past the opening
+// handshake publish cancel and release immediately.
+func (s *clientStream) closeByTransport(err error) {
+	s.stopStream(err, true)
+}
+
 // abort stops the stream because of a local failure and discards messages that
-// have not been delivered yet. It is reserved for transport shutdown, pool or
-// queue failures, keepalive expiry, and protocol violations, not caller
-// cancellation; abort therefore releases local resources immediately and does
-// not enter the opening grace period of protocol.md §10.5.
+// have not been delivered yet. It is reserved for connection or pool/queue
+// failures, keepalive expiry, and protocol violations, not caller cancellation
+// or an explicit Transport stop; abort therefore releases local resources
+// immediately and does not enter the opening grace period of protocol.md
+// §10.5.
 func (s *clientStream) abort(err error) {
+	s.stopStream(err, false)
+}
+
+// stopStream is the shared termination path for abort and closeByTransport.
+// openingGrace lets a locally canceled opening stream keep its route and
+// cleanup ownership with stopInOpening. The caller must not hold mu.
+func (s *clientStream) stopStream(err error, openingGrace bool) {
 	final := contextError(err)
 	s.mu.Lock()
 	if !s.terminateLocked(final) {
+		opened, ready, peerEnded := s.opened, s.ready, s.peerEnded
 		s.mu.Unlock()
+		if openingGrace && opened && !ready && !peerEnded {
+			// The stream is already terminal, possibly inside an earlier
+			// opening grace period. Keep that window alive for a late ready
+			// instead of releasing the route early.
+			s.stopInOpening()
+			return
+		}
 		// A stream can already be terminal while it is still releasing, for
 		// example a cancel during the opening grace window. Release it now so
-		// Close and Shutdown do not wait out the grace period; an abort
-		// intentionally ends that grace.
+		// abort callers such as Shutdown do not wait out the grace period; an
+		// abort intentionally ends that grace.
 		s.cleanup()
 		return
 	}
 	if isProtocolViolation(final) {
 		s.protocolErrors++
 	}
-	ready := s.ready
-	opened := s.opened
+	opened, ready, peerEnded := s.opened, s.ready, s.peerEnded
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	if isProtocolFailure(final) {
 		s.opts.logProtocolError(s.streamID, s.spec.Procedure, s.subject, final)
+	}
+	if openingGrace && opened && !ready && !peerEnded {
+		s.stopInOpening()
+		return
 	}
 	if opened && ready {
 		s.publishCancel()

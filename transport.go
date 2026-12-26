@@ -52,7 +52,10 @@ const maxSubjectCache = 4096
 //
 // A Transport does own its streams. Close ends every in-flight call and
 // releases the pool subscription; Shutdown does the same and waits for the
-// calls to unwind, bounded by its context. Calls ended this way report
+// calls to unwind, bounded by its context. An opening call keeps the pool route
+// for the protocol.md §10.5 grace period so an in-flight ready can still be
+// canceled; Close and the successful Shutdown path therefore keep the pool
+// subscription until those streams release. Calls ended this way report
 // CodeCanceled, which connect's retry policy does not retry. After Close or
 // Shutdown, NewClientStream fails with CodeCanceled until the Transport is
 // rebuilt.
@@ -70,9 +73,10 @@ type Transport struct {
 	poolFrames chan *nats.Msg
 	// poolGone closes when the pool subscription disappears: the connection
 	// closed, Close ran, or the subscription was rejected at runtime.
-	poolGone     chan struct{}
-	poolGoneOnce sync.Once
-	poolStopOnce sync.Once
+	poolGone          chan struct{}
+	poolGoneOnce      sync.Once
+	poolStopOnce      sync.Once
+	poolStopWatchOnce sync.Once
 	// poolDone closes when the demux goroutine has exited.
 	poolDone chan struct{}
 	// routesMu guards routes. The delivery path takes it for reading, while
@@ -124,6 +128,13 @@ type clientCall interface {
 	deliver(*nats.Msg)
 	abort(error)
 	id() string
+}
+
+// clientCallCloser is implemented by frame streams that keep the opening
+// grace route when Transport.Close or Shutdown ends them. Calls without it
+// (unary) take the immediate abort path.
+type clientCallCloser interface {
+	closeByTransport(error)
 }
 
 // NewTransport returns a Transport that publishes calls over conn. The options
@@ -572,17 +583,20 @@ func (t *Transport) Shutdown(ctx context.Context) error {
 	select {
 	case <-t.drained:
 		<-t.poolDone
+		t.flushShutdown(ctx)
 		return nil
 	default:
 	}
 	select {
 	case <-t.drained:
 		<-t.poolDone
+		t.flushShutdown(ctx)
 		return nil
 	case <-ctx.Done():
 		select {
 		case <-t.drained:
 			<-t.poolDone
+			t.flushShutdown(ctx)
 			return nil
 		default:
 			return ctx.Err()
@@ -590,9 +604,12 @@ func (t *Transport) Shutdown(ctx context.Context) error {
 	}
 }
 
-// beginClose marks the transport closed, aborts the attached streams, and
-// releases the pool subscription. Streams still being set up observe closed in
-// attach, so no call can slip past Close.
+// beginClose marks the transport closed, ends the attached streams, and
+// arranges for the pool subscription to be released once every stream has
+// released its route. Opening streams keep the pool alive for their §10.5
+// grace period so a late ready can still be canceled; streams that are already
+// open abort immediately and release their routes synchronously. Streams still
+// being set up observe closed in attach, so no call can slip past Close.
 func (t *Transport) beginClose() {
 	t.mu.Lock()
 	t.closed = true
@@ -602,9 +619,31 @@ func (t *Transport) beginClose() {
 
 	closedErr := errTransportClosed()
 	for _, stream := range streams {
+		if closer, ok := stream.(clientCallCloser); ok {
+			closer.closeByTransport(closedErr)
+			continue
+		}
 		stream.abort(closedErr)
 	}
-	t.stopPool()
+	t.stopPoolAfterDrain()
+}
+
+// stopPoolAfterDrain releases the pool subscription once the transport has no
+// pending or attached calls left. The watcher runs at most once; when the pool
+// is already drained, stopPool runs inline.
+func (t *Transport) stopPoolAfterDrain() {
+	t.poolStopWatchOnce.Do(func() {
+		select {
+		case <-t.drained:
+			t.stopPool()
+			return
+		default:
+		}
+		go func() {
+			<-t.drained
+			t.stopPool()
+		}()
+	})
 }
 
 // stopPool releases the pool subscription and wakes the demux goroutine.
