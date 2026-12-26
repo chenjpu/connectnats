@@ -6,6 +6,7 @@
 
 ### 修复
 
+- **一元错误响应也解码 `Connect-Res-*` 到 `CallInfo.ResponseHeader`（ADR-103）**：服务端错误状态的唯一响应消息原本已携带 handler 的 `Connect-Res-*`，客户端 `decodeResponse` 的错误分支却只解码 `Connect-Trailer-*`，调用方在 handler 返回错误时读到空的 `ResponseHeader`。错误分支现在与成功路径一样调用 `decodeMetadata`，`ResponseHeader` 与 `ResponseTrailer` 都完整交付；不改线协议、Go API、选项默认值或指标。新增 `TestUnaryErrorResponseMetadata`。
 - **一元 `WithMaxCallDuration` 到期后拒绝迟到响应并主动发布 `deadline_exceeded`（ADR-102）**：`serverUnaryCall.run` 在启用 `WithMaxCallDuration` 时用 `context.AfterFunc` 监听服务端 deadline，到期经既有 `abortWith` 发布 `CodeDeadlineExceeded` 并取消 handler；`Send` 在发布前检查 `ctx.Err()` 的 deadline 并拒绝迟到成功响应；handler 在 ctx 过期后返回 nil 不再被误报为 `Unimplemented`。默认 `WithMaxCallDuration(0)` 热路径不新增分配，不改线协议、Go API、选项默认值或指标。
 - **自定义 codec 名称与压缩器保留名 `identity` 的构造期校验（ADR-101）**：`WithCodecs` 的名称必须是非空 HTTP token，空串/空格/逗号/CR/LF 在 `newOptions` 阶段拒绝，避免 `nats.go` 清洗 header 后服务端看到不同名称导致每次调用 `Unimplemented`；`WithCompressors` 拒绝名为 `identity` 的压缩器，避免默认 identity 编码被自定义压缩器劫持、帧式调用因 `Connect-Compressed: 1` + identity 被 `Internal` 拒绝而一元路径静默工作。错误信息指出具体 codec/compressor 序号与名称；不改线协议、Go API 签名、选项默认值或指标。
 - **已结束 context 的帧式调用不再发布 `open`（ADR-100）**：`clientStream.publishOpenLocked` 在发布前检查 `s.ctx.Err()`，使已取消或已过期的 `Send`/`SendHeaders`/`CloseSend`/`Receive` 直接返回 `Canceled`/`DeadlineExceeded`，不再因 `watchContext` 异步竞态把 `open` 发到 NATS、启动服务端 handler 或产生远程副作用。一元路径原有的 `sendBlockerLocked` 检查不变；不改线协议、Go API、选项默认值或指标。

@@ -154,3 +154,4 @@
 | ADR-100 | 已结束的调用 context 不得发布帧式 `open` |
 | ADR-101 | 自定义 codec 名称必须是 token，压缩器不得占用保留名 `identity` |
 | ADR-102 | 一元服务在 `WithMaxCallDuration` 到期后拒绝迟到响应并主动发布 `deadline_exceeded` |
+| ADR-103 | 一元错误响应也解码 `Connect-Res-*` 到 `CallInfo.ResponseHeader` |

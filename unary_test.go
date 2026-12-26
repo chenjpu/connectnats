@@ -116,6 +116,38 @@ func TestUnaryMetadataAndTrailer(t *testing.T) {
 	}
 }
 
+func TestUnaryErrorResponseMetadata(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	server.Register(connect.Method{
+		Spec: testSpec(),
+		Handler: func(ctx context.Context, _ connect.Spec, _ connect.ServerStream) error {
+			info, _ := connect.CallInfoForServerContext(ctx)
+			info.ResponseHeader().Set("x-response", "error-header")
+			info.ResponseHeader().Set("x-echo", info.RequestHeader().Get("x-request"))
+			info.ResponseTrailer().Set("x-trailer", "error-trailer")
+			return connect.NewError(connect.CodeResourceExhausted, "slow down")
+		},
+	})
+	transport := startService(t, server)
+	client := connect.NewClient(transport)
+
+	ctx, info := connect.NewClientContext(context.Background())
+	info.RequestHeader().Set("x-request", "client")
+	var res wrapperspb.StringValue
+	err := client.CallUnary(ctx, testSpec(), &wrapperspb.StringValue{Value: "hi"}, &res)
+	natstest.RequireCode(t, err, connect.CodeResourceExhausted)
+	if got := info.ResponseHeader().Get("x-response"); got != "error-header" {
+		t.Errorf("response header = %q, want %q", got, "error-header")
+	}
+	if got := info.ResponseHeader().Get("x-echo"); got != "client" {
+		t.Errorf("echoed header = %q, want %q", got, "client")
+	}
+	if got := info.ResponseTrailer().Get("x-trailer"); got != "error-trailer" {
+		t.Errorf("response trailer = %q, want %q", got, "error-trailer")
+	}
+}
+
 func TestUnaryCompressed(t *testing.T) {
 	t.Parallel()
 	server := connect.NewServer()

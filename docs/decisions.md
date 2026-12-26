@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-102） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-103） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -3215,3 +3215,30 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **在 `abortWith` 之外新增一元专用的终止状态机**：现有 `abortWith` 已处理发送中、已完成、对端取消、Shutdown 与 `statusPublishDone` 等待，复用它可保持单次状态发布与 `StreamEnded` 配对。
 
 **后果与复查条件**：启用 `WithMaxCallDuration` 的一元调用在到达上限时会立即以 `DeadlineExceeded` 结束（即使 handler 仍阻塞），迟到 `Send` 不再成功，handler 忽略 ctx 时仍占 goroutine/名额直到返回（既有 handler 契约不变）。若未来为一元增加句柄级取消/强制回收语义，或改变 `StreamMetrics`/`PublishFailures` 计数口径，需重新评估 watcher 与 `abortWith` 的仲裁；若 benchmark 预算变化，需同步 `BenchmarkUnaryDeadline` 的分配上界。
+
+---
+
+## ADR-103 一元错误响应也解码 `Connect-Res-*` 到 `CallInfo.ResponseHeader`
+
+**背景**：一元服务端的唯一响应消息同时承载成功响应与错误状态。`serverUnaryCall.writeTrailers` 在两条路径上都会写入 handler 的 `Connect-Res-*` 响应头与 `Connect-Trailer-*` trailer；客户端 `unaryCall.decodeResponse` 的成功分支先 `decodeMetadata` 再 `applyTrailers`，错误分支却只调用 `applyTrailers`，跳过了响应头解码。结果：一元 handler 设置 `CallInfo.ResponseHeader()` 后返回错误时，服务端已经把 `Connect-Res-*` 发到线上，调用方读到的 `ResponseHeader` 却是空的，而同一响应的 `ResponseTrailer` 正常。帧式路径在错误 `end` 前仍会发 `headers` 帧，connecthttp 的错误响应也会交付响应头，只有一元错误路径漏了这一步；`docs/protocol.md` §13.1 也声明一元响应的 `Connect-Res-*` 来自唯一响应消息。
+
+`chaoslab` 探针最小复现（默认配置，一元 handler 设置 `X-RateLimit`、回显请求头并设置 trailer 后返回 `resource_exhausted`）修复前实际输出：
+
+```text
+call err=resource_exhausted: slow down (code=resource_exhausted) header="" echo="" trailer="done"
+ResponseHeader X-RateLimit = "", want "7"
+```
+
+**决策**：
+
+1. **错误分支解码响应元数据**：`unaryCall.decodeResponse` 在 `hasCode` 分支构造 remote 错误后、`applyTrailers` 之前，当 `c.info != nil` 时调用 `decodeMetadata(header, headerResponsePrefix, headerRequestPrefix, c.info.ResponseHeader())`。成功路径、帧式路径与一元错误路径由此对 `Connect-Res-*` 采用同一规则：合法条目写入 `CallInfo.ResponseHeader()`，值含 CR/LF/NUL 或出现错方向的 `Connect-Req-*` 时返回解码错误（与成功路径一致）。
+2. **预算与兼容性**：一元响应只有一条消息，`checkHeaderBytes` 已在解码前约束整条消息的 header 总量，因此不需要额外的累计预算；不改线协议、Go API 签名、选项默认值与指标字段，trailer 处理不变。
+
+**证据**：`connectnats-go/unary_test.go` 新增 `TestUnaryErrorResponseMetadata`（默认配置的 handler 在返回 `ResourceExhausted` 前设置 `ResponseHeader` 回显与 `ResponseTrailer`，断言错误码、两个响应头与 trailer 都到达调用方）；`chaoslab/repro/unaryerrormeta` 的 `TestUnaryErrorResponseHeaderReachesClient` 修复前输出如上、修复后 `header="7" echo="hello" trailer="done"`。
+
+**已否决**：
+
+- **把响应头塞进 end-stream JSON 的 metadata**：那是 trailer 语义，会改变线协议与 `ResponseHeader`/`ResponseTrailer` 的边界。
+- **只在服务端错误路径去掉 `Connect-Res-*`**：会让 handler 设置的响应头在错误时静默消失，与 connecthttp 及其他传输不一致，也违背协议对唯一响应消息的描述。
+
+**后果与复查条件**：handler 在错误响应上设置的 `ResponseHeader` 对调用方可见；依赖响应头做限流、追踪或错误上下文的拦截器在失败调用上不再丢数据。若未来一元引入多条响应或累计响应元数据预算，需同步本决策与 `docs/protocol.md` §13.1。
