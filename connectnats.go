@@ -256,6 +256,13 @@ func (o *options) validateEncoding() error {
 		if codec == nil {
 			return fmt.Errorf("connectnats: codec %d is nil", i)
 		}
+		// Connect-Codec is a header token on every open/ready/request. A name
+		// outside that grammar cannot round-trip: nats.go sanitizes CR/LF to
+		// spaces, so the peer sees a different name than this side registered
+		// (ADR-101).
+		if name := codec.Name(); !validListElement(name) {
+			return fmt.Errorf("connectnats: codec %d name %q is not a token", i, name)
+		}
 	}
 	for i, compressor := range o.compressors {
 		if compressor == nil {
@@ -264,8 +271,16 @@ func (o *options) validateEncoding() error {
 		// A compressor name is written as a Connect-Accept-Encoding list
 		// element, so a name that is not a token would make every open frame
 		// advertise a list the peer rejects. Refuse it at construction.
-		if name := compressor.Name(); !validListElement(name) {
+		name := compressor.Name()
+		if !validListElement(name) {
 			return fmt.Errorf("connectnats: compressor %d name %q is not a token", i, name)
+		}
+		// identity is the always-available "do not compress" coding with no
+		// compressor. Registering one under that name makes the default request
+		// coding compress data while still labelled identity, which the framed
+		// path rejects as a protocol error (ADR-101).
+		if name == encodingIdentity {
+			return fmt.Errorf("connectnats: compressor %d name %q is reserved for no compression", i, name)
 		}
 	}
 	// WithCodecs documents the first codec as the one used when the caller does
@@ -553,7 +568,9 @@ func WithQueueGroup(group string) Option {
 
 // WithCodecs replaces the supported codecs. The first is preferred when a
 // client does not express a choice, and it is also the send codec unless
-// WithSendCodec names another. Defaults to protobuf binary and JSON.
+// WithSendCodec names another. Defaults to protobuf binary and JSON. Every
+// codec name must be a non-empty HTTP token, because it travels in the
+// Connect-Codec header.
 func WithCodecs(codecs ...connect.Codec) Option {
 	return optionFunc(func(settings *options) {
 		settings.codecs = append([]connect.Codec(nil), codecs...)
@@ -561,7 +578,9 @@ func WithCodecs(codecs ...connect.Codec) Option {
 }
 
 // WithCompressors replaces the supported compression algorithms. Compression
-// is disabled when called with no arguments. Default gzip.
+// is disabled when called with no arguments. Default gzip. Compressor names
+// must be non-empty HTTP tokens; "identity" is reserved for "do not compress"
+// and cannot name a compressor.
 func WithCompressors(compressors ...connect.Compressor) Option {
 	return optionFunc(func(settings *options) {
 		settings.compressors = append([]connect.Compressor(nil), compressors...)

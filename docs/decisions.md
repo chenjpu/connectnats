@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-100） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-101） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -3167,3 +3167,25 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **在 `publishOpenLocked` 内直接调用 `onContextDone`/`cleanup`**：调用方已持有 `s.mu`，重入会把局部清理与终止发布复杂化；返回 context 错误后既有的 watcher/Close 路径会完成同样的终止与清理。
 
 **后果与复查条件**：已取消或已过期的帧式调用不会再让远端 handler 启动，也不消耗服务端并发槽；代价是每次首次 `open` 增加一次 `ctx.Err()` 检查。若未来新增绕过 `publishOpenLocked` 的首帧出口，或把 context watcher 改为同步语义，需重新评估本条并同步 `docs/design.md` §5.4 与 `precancel_test.go`。
+
+---
+
+## ADR-101 自定义 codec 名称必须是 token，压缩器不得占用保留名 `identity`
+
+**背景**：`chaoslab` 的 #18 选项矩阵探针发现两类构造期校验缺口。① `validateEncoding` 校验了压缩器名称必须是 HTTP token，却没有校验 `WithCodecs` 的 codec 名称：`connect.Codec.Name()` 返回空串、空格、逗号或 CR/LF 都被接受。协议 §5.4 规定 `Connect-Codec` 是 token；`nats.go` 发送 header 时会把 CR/LF 清洗为空格，于是注册名 `bad\r\nname` 上线变成 `bad  name`，服务端按未知 codec 返回 `Unimplemented`，每次调用必失败。② `WithCompressors` 允许压缩器占用保留名 `identity`。`identity` 的语义是「不压缩且没有压缩器」，但默认 `WithSendCompression("identity")` 会按名称查到该自定义压缩器并对帧载荷压缩、仍写 `Connect-Content-Encoding: identity`；帧式路径因此按协议以 `Internal`（`frame open sets Connect-Compressed but the content coding is identity`）拒绝，而一元路径缺少同等的 identity+compressed 交叉校验，反而静默走自定义压缩器，造成路径不一致。
+
+**决策**：
+
+1. **codec 名称按 token 校验**：`options.validateEncoding` 对每个 `WithCodecs` 条目调用 `validListElement(codec.Name())`，不合法时返回 `connectnats: codec %d name %q is not a token`；空串、空格、逗号与 CR/LF 均在 `newOptions` 构造期拒绝（`Mount` 与 `NewTransport` 同源）。
+2. **压缩器名称除 token 外拒绝保留名 `identity`**：合法 token 名为 `identity` 时返回 `connectnats: compressor %d name %q is reserved for no compression`。其余 token 压缩器名称语义不变；`WithCompressors()` 仍表示禁用压缩，`WithSendCompression` 与协商逻辑不变。
+3. **文档与兼容性**：`WithCodecs`/`WithCompressors` 的 Godoc 写明名称约束；不改线协议、Go API 签名、选项默认值或指标。此前这些非法名称能通过构造，但会在首次调用以 `Unimplemented`/`Internal` 失败或违反对称编码语义；收紧后属于构造期 fail-fast，与 1.0.3 的非法 compressor 名称校验保持同一口径。
+
+**证据**：新增 `encoding_validation_test.go` 的 `TestEncodingOptionNamesAreValidated`，表驱动覆盖 codec 名含空格/逗号/CRLF/空串以及压缩器名 `identity`，分别断言 `newOptions`、`Mount`、`NewTransport` 均拒绝且错误包含预期片段。修复前五个子用例在 `newOptions` 均返回 nil 而失败；修复后通过。独立探针还确认修复前 `WithCompressors(identity-name)` 的帧式调用收到 `Internal`、一元调用却成功，`WithCodecs("bad\r\nname")` 首次调用收到 `Unimplemented`；修复后均在构造期被拒绝。
+
+**已否决**：
+
+- **只校验 `WithSendCodec` 引用的名称**：问题在注册列表本身；任意 codec/compressor 名称都会进入 `Connect-Codec`/`Connect-Accept-Encoding`，必须逐项校验。
+- **在 `WithCompressors` 中静默丢弃名为 `identity` 的压缩器或改名**：会改变调用方设置的压缩器列表与名称解析，隐式行为比构造期错误更难诊断。
+- **只给一元路径补上 identity+compressed 校验**：仍会保留自定义 `identity` 压缩器能通过构造、帧式路径必失败的不可用配置；正确修复点是拒绝保留名。
+
+**后果与复查条件**：非法 codec/压缩器名称的失败点从首次调用提前到 `Mount`/`NewTransport` 构造期；合法 token 名称（如 `json-v1`）与默认 gzip/proto/json 不受影响。若未来协议允许非 token 的 codec 名称或引入新的保留编码名，需同步 `header.go` 的 token 规则、`docs/protocol.md` §5.4 与本条。

@@ -6,6 +6,7 @@
 
 ### 修复
 
+- **自定义 codec 名称与压缩器保留名 `identity` 的构造期校验（ADR-101）**：`WithCodecs` 的名称必须是非空 HTTP token，空串/空格/逗号/CR/LF 在 `newOptions` 阶段拒绝，避免 `nats.go` 清洗 header 后服务端看到不同名称导致每次调用 `Unimplemented`；`WithCompressors` 拒绝名为 `identity` 的压缩器，避免默认 identity 编码被自定义压缩器劫持、帧式调用因 `Connect-Compressed: 1` + identity 被 `Internal` 拒绝而一元路径静默工作。错误信息指出具体 codec/compressor 序号与名称；不改线协议、Go API 签名、选项默认值或指标。
 - **已结束 context 的帧式调用不再发布 `open`（ADR-100）**：`clientStream.publishOpenLocked` 在发布前检查 `s.ctx.Err()`，使已取消或已过期的 `Send`/`SendHeaders`/`CloseSend`/`Receive` 直接返回 `Canceled`/`DeadlineExceeded`，不再因 `watchContext` 异步竞态把 `open` 发到 NATS、启动服务端 handler 或产生远程副作用。一元路径原有的 `sendBlockerLocked` 检查不变；不改线协议、Go API、选项默认值或指标。
 - **`opening` 阶段取消时阻塞 `Receive` 保留宽限期路由（ADR-096）**：`receiveOne` 看到本地终止态时不再无条件 `cleanup`；`opened && !ready && !peerEnded` 时委托 `stopInOpening` 保留响应池路由至 `min(keepaliveInterval, 5s)` 宽限期结束，同时立即释放并发槽并让 `Receive` 返回本地终止错误。延迟到达的 `ready` 会正常处理：上报 `StreamReady`、向 `reqInbox` 发布 `cancel` 并结束服务端 handler，不再等默认 90s keepalive 超时占用并发名额；`peerEnded`、`ready` 之后、`abort`/`abortPanic`（传输关闭、池/队列失败、协议违规、codec panic）仍立即清理，`Transport.Close` 不等待宽限期。不改线协议、Go API、选项默认值或指标。
 - **终态后迟到帧不再改写 `CallInfo` 响应元数据（ADR-097）**：`handleReady` 在锁内先记录 `canceled := s.terminal`，已取消调用仍完成握手、发布 `cancel` 与清理，但不再写 `ResponseHeader`/`Codec`/`ResponseEncoding`/`ClientInfo.RequestSubject`；`handleHeaders` 在持锁后先检查 `s.terminal`，终态后的 `headers` 帧直接丢弃，不再合并元数据或 `abort`。修复 `go run -race` 下调用方读取 `CallInfo.ResponseHeader()` 与 reader 处理迟到帧的 data race；不改线协议、Go API、选项默认值或指标。
@@ -19,6 +20,7 @@
 - 新增 `transport_opening_grace_test.go`：`TestTransportStopDuringOpeningKeepsGraceAndCancelsServer`（`Close`/`Shutdown` 保留在途 `ready` 并取消服务端）、`TestTransportCloseWaitsForOpeningGraceWithoutReady`（无 `ready` 时等待宽限期并释放路由/池）。
 - 新增 `unary_cancel_pending_test.go`：`TestImmediateUnaryCancelDoesNotLeakHandler`（`Send` 后立即取消循环 200 次，断言 handler 收到 `context.Canceled` 且 `cancelRouteCount()` 归零）、`TestPendingUnaryCancelCancelsLateRegistration`（先到取消在请求注册时生效）、`TestPendingCancelTableIsBoundedAndExpires`（TTL/上限/清理）。
 - 新增 `precancel_test.go`：`TestPrecanceledContextDoesNotPublishFrameOpen`（持有 `clientStream.mu` 控制 `watchContext` 时序，覆盖 `canceled` 与 `deadline exceeded`，断言不发布 `open`、服务端 handler 未启动且路由释放）。
+- 新增 `encoding_validation_test.go`：`TestEncodingOptionNamesAreValidated`（表驱动覆盖非法 codec 名称与保留名 `identity` 压缩器，断言 `newOptions`/`Mount`/`NewTransport` 均在构造期拒绝）。
 
 ## [1.1.0] - 2026-12-25
 
