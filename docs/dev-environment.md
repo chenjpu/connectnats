@@ -39,6 +39,8 @@ go test -count=1 -timeout 10m ./...
 
 `gofmt -w *.go` 在 PowerShell 下不会展开 `*.go`，只会报文件不存在；写文件同样用上面的 `ForEach-Object` 形式。
 
+上述步骤也可以走统一入口 `task check`（go-task v3，`task --list` 查看全部目标）或等价的 `make check`：它依次运行 `fmt-check`、`docs`（文档一致性）、`budgets`（分配预算）、`vet`（含 386 检查）、`lint`、`test`，对应 CI 的 `build` / `test` / `lint` 步骤；`task race`、`task tools`、`task examples`、`task vuln` 单独运行。这些本地目标只是快捷入口，不替代 CI，也不替代下面列出的泄漏检查；CI 仍是权威门禁。
+
 `golangci-lint` 还带两条复杂度棘轮：`gocyclo.min-complexity: 15` 与 `funlen`（100 行 / 60 语句）。阈值刻意低于 `optimization-plan.md` §3.2 里每一处推迟的拆分，所以**新增**函数超限必须拆开，或在声明上带一行 `//nolint:<linter> // 理由`；现有 6 个函数（`gocyclo`，其中 2 个同时命中 `funlen`：`Mount`、`dispatchUnary`）就是这样标注的。`nolintlint` 的 `require-explanation` 与 `require-specific` 已启用，没写理由、没点名 linter 或已经用不上的 `//nolint` 都会让 lint 失败；`godox` 只盯 `FIXME`（`TODO` 是「计划中的事」，合法），全树为 0。顺带把函数拆小了，要同时删掉对应的 `//nolint`，否则棘轮只会越来越松。
 
 `dupl` 的阈值从默认 150 降到 100：唯一的超线处是两端 `metricsEndInfo` 的纯组装，已抽成 `metrics.go` 的 `endSnapshot.apply`，两端各留 5 行快照。不再往 80/60 压——ADR-039 已论证两端是「同一协议步骤 + 各自状态」，压太低会把合法对偶判成重复。
@@ -63,7 +65,7 @@ go test -count=1 -timeout 10m ./...
 
 ## 3. 换行与编码
 
-- 仓库没有 `.gitattributes`，`core.autocrlf=true`：检出为 CRLF，提交时归一化为 LF。`git add` 时看到 `LF will be replaced by CRLF` 的 warning 是正常现象，不需要处理。
+- 仓库没有 `.gitattributes`，`core.autocrlf=true`：检出为 CRLF，提交时归一化为 LF。`git add` 时看到 `LF will be replaced by CRLF` 的 warning 是正常现象，不需要处理。`.editorconfig` 约定 Go/`go.mod`/`go.sum`/`Makefile` 用 tab、默认 LF 行尾、Markdown 保留尾空白；它只影响遵守 EditorConfig 的编辑器，不改变 git 的换行转换。
 - 用 `git checkout` 还原文件会把它变回 CRLF；这不会改变仓库内容，但会让 `gofmt -l` 之外的工具（如 diff 阅读）看着别扭。
 - 控制台默认代码页会把中文显示成乱码。读写文档一律用编辑工具（read/write/edit），不要把中文文档内容经控制台往返；需要看控制台中文时先 `chcp 65001`。
 

@@ -1,0 +1,115 @@
+version: '3'
+
+# connectnats 工程命令统一入口（go-task Taskfile v3）。
+# 与根目录 Makefile 目标等价，`make` 入口保留兼容。
+# 用法：task --list；`task check` 为提交前主门禁（不替代 CI）。
+
+vars:
+  VETTOOL: '{{if eq OS "windows"}}bin/connectnats-vet.exe{{else}}bin/connectnats-vet{{end}}'
+
+tasks:
+  fmt-check:
+    desc: gofmt 检查（有未格式化文件即失败）
+    run: once
+    cmds:
+      - |
+        out=$(gofmt -l .)
+        if [ -n "$out" ]; then
+          echo "$out"
+          echo "gofmt -w needed on the files above" >&2
+          exit 1
+        fi
+
+  docs:
+    desc: 文档一致性（ADR 编号/引用、相对链接、CHANGELOG）
+    run: once
+    cmds:
+      - go test -run '^TestDocumentationConsistency$' -count=1 .
+
+  budgets:
+    desc: 热路径分配预算（linux/amd64 生效，其他平台自跳过）
+    run: once
+    cmds:
+      - go test -run '^TestBenchmarkBudgets$' -count=1 -v .
+
+  vet:
+    desc: go vet（含 32 位 386 编译门禁）
+    run: once
+    cmds:
+      - go vet ./...
+      - CGO_ENABLED=0 GOARCH=386 go vet .
+
+  lint:
+    desc: gofmt 检查 + go vet + golangci-lint（v2.15.0，0 issue）
+    run: once
+    deps: [fmt-check, vet]
+    cmds:
+      - golangci-lint run ./...
+
+  test:
+    desc: 全量测试（含 TestMain 泄漏检查）
+    run: once
+    cmds:
+      - go test -count=1 -timeout=10m ./...
+
+  race:
+    desc: 竞态检测（以 Linux/WSL 为准；Windows 原生仅预检）
+    cmds:
+      - go test -race -count=1 -timeout=20m ./...
+
+  check:
+    desc: 提交前门禁：fmt-check + docs + budgets + vet + lint + test
+    cmds:
+      - task: fmt-check
+      - task: docs
+      - task: budgets
+      - task: vet
+      - task: lint
+      - task: test
+
+  tools:
+    desc: 嵌套模块 tools：build/vet/test/lint，并用 connectnats-vet 反向检查根库
+    cmds:
+      - task: tools-module
+      - |
+        mkdir -p bin
+        (cd tools && go build -o "../{{.VETTOOL}}" ./cmd/connectnats-vet)
+        go vet -vettool="{{.VETTOOL}}" ./...
+        rm -f "{{.VETTOOL}}"
+
+  tools-module:
+    internal: true
+    dir: tools
+    cmds:
+      - go build ./...
+      - go vet ./...
+      - go test -count=1 ./...
+      - golangci-lint run ./...
+
+  examples:
+    desc: 嵌套模块 example：build/vet/test -race/lint，并用 connectnats-vet 反向检查示例
+    cmds:
+      - task: examples-module
+      - |
+        mkdir -p bin
+        (cd tools && go build -o "../{{.VETTOOL}}" ./cmd/connectnats-vet)
+        (cd example && go vet -vettool="../{{.VETTOOL}}" ./...)
+        rm -f "{{.VETTOOL}}"
+
+  examples-module:
+    internal: true
+    dir: example
+    cmds:
+      - go build ./...
+      - go vet ./...
+      - go test -race -count=1 ./...
+      - golangci-lint run ./...
+
+  vuln:
+    desc: 三个模块的 govulncheck（CI 以 Go 1.27.5 为准）
+    cmds:
+      - govulncheck ./...
+      - cmd: govulncheck ./...
+        dir: tools
+      - cmd: govulncheck ./...
+        dir: example
