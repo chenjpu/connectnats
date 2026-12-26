@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-101） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-102） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -3189,3 +3189,29 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **只给一元路径补上 identity+compressed 校验**：仍会保留自定义 `identity` 压缩器能通过构造、帧式路径必失败的不可用配置；正确修复点是拒绝保留名。
 
 **后果与复查条件**：非法 codec/压缩器名称的失败点从首次调用提前到 `Mount`/`NewTransport` 构造期；合法 token 名称（如 `json-v1`）与默认 gzip/proto/json 不受影响。若未来协议允许非 token 的 codec 名称或引入新的保留编码名，需同步 `header.go` 的 token 规则、`docs/protocol.md` §5.4 与本条。
+
+---
+
+## ADR-102 一元服务在 `WithMaxCallDuration` 到期后拒绝迟到响应并主动发布 `deadline_exceeded`
+
+**背景**：`chaoslab` 的 #18 生命周期探针发现，一元服务端只在 `newServerUnaryCall` 把 handler ctx 设为 `min(客户端 Connect-Timeout-Ms, WithMaxCallDuration)`，没有任何 context watcher；`serverUnaryCall.Send` 也不检查 `ctx.Err()`，`finish` 在 handler 返回 `nil` 时只看是否发送过响应。结果：当服务端 `WithMaxCallDuration(50ms)` 短于客户端 deadline（或无客户端 deadline），而 handler 忽略 ctx 睡到 200ms 后再 `Send("late")`，服务端在 200ms 仍发布成功响应，调用方收到成功而不是 `DeadlineExceeded`；handler 在 ctx 到期后返回 `nil` 则被报成 `Unimplemented`（零消息）。帧式路径有 `watchContext` + `timeout()` 主动发布 `end(deadline_exceeded)` 且 `Send` 拒绝过期响应，两条路径行为不一致。
+
+**决策**：
+
+1. **为服务端调用上限安装 context watcher**：`newServerUnaryCall` 创建的 timeout/parent deadline 在 `run` 中通过 `context.AfterFunc` 监听（仅当 `WithMaxCallDuration > 0` 且有 deadline 时注册），到期调用 `onDeadline` → `abortWith(errorf(CodeDeadlineExceeded, "call deadline expired"))`。它复用现有 `abortWith` 对 `sending`/`sent`/`aborted`/`peerCanceled`/`finishing` 的仲裁：即使 handler 仍在运行，客户端也会在服务端上限处收到 `DeadlineExceeded` 状态；若 handler 的 `Send` 已在途并成功，已发布响应仍获胜；若发布失败，`finishSend` 发布 `deadline_exceeded`。`defer stop()` 在 `cleanup` 取消 ctx 前注销 watcher；默认 `WithMaxCallDuration(0)` 不会在 `BenchmarkUnaryDeadline` 热路径上新增分配。
+2. **`Send` 在发布前拒绝已过期的 deadline**：`serverUnaryCall.Send` 在既有 `sent`/`aborted`/`peerCanceled` 检查之后检查 `errors.Is(c.ctx.Err(), context.DeadlineExceeded)`，命中则 `abortWith(unaryDeadlineError())` 并返回 `context.DeadlineExceeded`，不编码、不发布迟到成功响应。客户端声明但未被 watcher 覆盖的 deadline 也由此兜底。
+3. **`finish` 在 handler 返回 nil 但 ctx 已过期时报告 `DeadlineExceeded`**：否则保留既有的 `Unimplemented("unary stream has zero messages")` 语义（仅当 ctx 未过期且 handler 未发送/未转发错误时）。`abortWith` 已抢先终止时 `finish` 保持早退。
+4. **兼容性**：不改线协议、Go API 签名、选项默认值或指标字段；仅影响服务端一元调用在上限/过期 deadline 之后的行为。`docs/design.md` §8.3 同步。
+
+**证据**：新增 `unary_deadline_send_test.go`：
+- `TestUnaryMaxCallDurationRejectsLateSend`：`WithMaxCallDuration(50ms)`、handler 阻塞在 release 后调用 `Send("late")`、客户端 deadline 2s；断言调用方在 500ms 内收到 `DeadlineExceeded`（不等待 handler 返回），释放后 handler 的 `Send` 返回错误。修复前失败：`the unary call did not end when WithMaxCallDuration expired`。
+- `TestUnaryMaxCallDurationSilentHandlerReturn`：handler 等 `<-ctx.Done()` 后返回 nil；断言客户端收到 `DeadlineExceeded`。修复前失败：`got unimplemented (unimplemented: unary stream has zero messages)`。
+- 修复后 `go test -count=3 -race -run '^TestUnaryMaxCallDuration' -v .` 通过；完整门禁见 CHANGELOG/PR。
+
+**已否决**：
+
+- **只在 `Send` 检查 `ctx.Err()`、不安装 watcher**：能阻止迟到成功，但客户端仍要等到慢 handler 返回才拿到 `DeadlineExceeded`，与帧式路径在上限处主动终止不一致。
+- **为所有一元调用无条件安装 `AfterFunc`**：会改变 `BenchmarkUnaryDeadline` 等热路径的分配预算；没有 `WithMaxCallDuration` 时客户端自己的 deadline 会约束调用，服务端仅在 `Send`/`finish` 检查过期即可。
+- **在 `abortWith` 之外新增一元专用的终止状态机**：现有 `abortWith` 已处理发送中、已完成、对端取消、Shutdown 与 `statusPublishDone` 等待，复用它可保持单次状态发布与 `StreamEnded` 配对。
+
+**后果与复查条件**：启用 `WithMaxCallDuration` 的一元调用在到达上限时会立即以 `DeadlineExceeded` 结束（即使 handler 仍阻塞），迟到 `Send` 不再成功，handler 忽略 ctx 时仍占 goroutine/名额直到返回（既有 handler 契约不变）。若未来为一元增加句柄级取消/强制回收语义，或改变 `StreamMetrics`/`PublishFailures` 计数口径，需重新评估 watcher 与 `abortWith` 的仲裁；若 benchmark 预算变化，需同步 `BenchmarkUnaryDeadline` 的分配上界。
