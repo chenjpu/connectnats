@@ -190,21 +190,30 @@ func testStaleClaims(t *testing.T) {
 	}
 }
 
-// testRelativeLinks requires every relative Markdown link in the README and in
-// docs/ to point at a path that exists. External URLs and in-page anchors are
-// out of scope: they cannot be checked without the network, and a network check
-// is a flake.
+// testRelativeLinks requires every relative Markdown link in the repository's
+// non-hidden Markdown files to point at a path that exists. External URLs,
+// in-page anchors, and fenced code blocks are out of scope: they cannot be
+// checked without the network or are examples, and a network check is a flake.
 func testRelativeLinks(t *testing.T) {
 	t.Helper()
-	files := []string{"README.md", filepath.Join("docs", "README.md")}
-	entries, err := os.ReadDir("docs")
-	if err != nil {
-		t.Fatalf("read docs: %v", err)
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() && filepath.Ext(entry.Name()) == ".md" {
-			files = append(files, filepath.Join("docs", entry.Name()))
+	var files []string
+	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
+		if entry.IsDir() {
+			if path != "." && strings.HasPrefix(entry.Name(), ".") {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(path) == ".md" {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk repository: %v", err)
 	}
 
 	for _, file := range files {

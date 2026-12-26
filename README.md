@@ -244,7 +244,11 @@ docs/                                             设计、协议、决策与部
 | [docs/README.md](docs/README.md) | 文档索引：每份文档的类型、状态与入口 |
 | [docs/protocol.md](docs/protocol.md) | 唯一的 v1 线协议：单消息一元、流式帧、header、状态载荷、序号与 credit |
 | [docs/development-plan.md](docs/development-plan.md) | M0–M8 里程碑、任务 ID、验收标准、测试矩阵、CI 门禁 |
-| [docs/decisions.md](docs/decisions.md) | 关键取舍与备选方案 |
+| [docs/decisions.md](docs/decisions.md) | 关键取舍与备选方案（只追加账本） |
+| [docs/decisions/README.md](docs/decisions/README.md) | ADR 条目格式、追加/修订流程、测试守卫与索引 |
+| [docs/architecture/tech-stack.md](docs/architecture/tech-stack.md) | 技术栈与架构约定：Go/NATS/connect-go、目录分层、测试与门禁 |
+| [docs/process/workflow.md](docs/process/workflow.md) | 协作流程：默认 PR + 按需 Issue、S/M/L 风险分级、分支/提交与 CI 门禁映射 |
+| [AGENTS.md](AGENTS.md) | 编码代理与维护者工作指南：开工前必读、质量门禁、硬规则与目录布局 |
 | [docs/v0.2-gap-analysis.md](docs/v0.2-gap-analysis.md) | v0.2 差异分析、协议状态表与 P0 实施计划 |
 | [docs/v1.0-release-checklist.md](docs/v1.0-release-checklist.md) | 发布门禁清单（1.0.x 与 1.1.0 的冻结判据与锚点） |
 | [docs/micro-adapter.md](docs/micro-adapter.md) | `$SRV` 发现适配器（opt-in，默认关闭）的设计与取舍 |
@@ -269,7 +273,7 @@ require (
 
 若要与本地 `connect-go` 联调，可临时追加 `replace connectrpc.com/connect/v2 => ../connect-go`；提交前移除。
 
-提交前门禁（顺序与 Windows 细节见 [`docs/dev-environment.md`](docs/dev-environment.md)）：
+提交前门禁（顺序与 Windows 细节见 [`docs/dev-environment.md`](docs/dev-environment.md)）；统一入口是 `task check`（等价 `make check`：fmt-check、文档一致性、分配预算、vet 含 386、lint、测试）：
 
 ```
 gofmt -l .

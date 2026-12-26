@@ -12,6 +12,9 @@
 | [observability.md](observability.md) | 使用 | 1.0.0 | 用 `otelconnect` 接入 OpenTelemetry |
 | [dev-environment.md](dev-environment.md) | 开发 | 随环境更新 | 工具链、提交前门禁、Windows 坑与 `-race` 的两条路径 |
 | [decisions.md](decisions.md) | 决策 | 只追加 | ADR 与问题裁决；新决策不改写旧记录 |
+| [decisions/README.md](decisions/README.md) | 决策规范 | 只追加账本配套 | ADR 条目格式、追加/修订/Supersedes 流程、测试守卫与 ADR-001 至 ADR-095 索引 |
+| [architecture/tech-stack.md](architecture/tech-stack.md) | 架构 | 随实现更新 | 总体架构、Go/NATS/connect-go 技术栈、目录分层、测试与门禁、未验证边界 |
+| [process/workflow.md](process/workflow.md) | 流程 | 当前 | 默认 PR + 按需 Issue、S/M/L 风险分级与设计说明、分支/提交规范、CI 门禁映射 |
 | [development-plan.md](development-plan.md) | 计划 | 历史 + 当前批次 | M0–M8 里程碑、V2 批次、验收标准与测试矩阵 |
 | [v0.2-gap-analysis.md](v0.2-gap-analysis.md) | 计划 | 历史快照 | v0.2 差异分析；不代表当前实现 |
 | [v1.0-release-checklist.md](v1.0-release-checklist.md) | 计划 | 当前 | 发布门禁、已知问题与回滚 |
@@ -25,6 +28,7 @@
 
 约定：
 
+- 编码代理与维护者入口：[`AGENTS.md`](../AGENTS.md)（规则与门禁）、[`skills/connectnats/SKILL.md`](../skills/connectnats/SKILL.md)（工作技能）、[process/workflow.md](process/workflow.md)（协作流程）与 [architecture/tech-stack.md](architecture/tech-stack.md)（技术栈）；`CLAUDE.md` 只引用 `AGENTS.md`。
 - 使用者文档（README、`design.md`、`protocol.md`、`production-deployment.md`）用中文，代码注释用英文。
 - 基准数字只代表 loopback/单机，不是跨机器承诺；未验证拓扑见 `production-deployment.md` §12。
 - 历史评审与计划保持原文，修复状态写进 [code-review-tracker.md](code-review-tracker.md)，避免两处口径分叉。
