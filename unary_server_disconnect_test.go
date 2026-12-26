@@ -282,15 +282,14 @@ func TestServerUnaryConnectionCloseDoesNotWaitForIgnoringHandler(t *testing.T) {
 func TestServerUnaryPoolClosedRejectsRegistration(t *testing.T) {
 	t.Parallel()
 	service := &Service{cancelRoutes: make(map[string]*serverUnaryCall)}
-	if err := service.registerUnary(&serverUnaryCall{streamID: "first"}); err != nil {
-		t.Fatalf("registerUnary before pool close: %v", err)
+	if pending, err := service.registerUnary(&serverUnaryCall{streamID: "first"}); err != nil || pending {
+		t.Fatalf("registerUnary before pool close: pending=%v err=%v", pending, err)
 	}
 	service.mu.Lock()
 	service.poolClosed = true
 	service.mu.Unlock()
-	err := service.registerUnary(&serverUnaryCall{streamID: "second"})
-	if connect.CodeOf(err) != connect.CodeUnavailable {
-		t.Fatalf("registerUnary after pool close = %v, want unavailable", err)
+	if pending, err := service.registerUnary(&serverUnaryCall{streamID: "second"}); connect.CodeOf(err) != connect.CodeUnavailable || pending {
+		t.Fatalf("registerUnary after pool close: pending=%v err=%v, want unavailable", pending, err)
 	}
 	if got := len(service.cancelRoutes); got != 1 {
 		t.Errorf("cancelRoutes = %d, want 1", got)

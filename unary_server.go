@@ -673,22 +673,64 @@ func (c *serverUnaryCall) cleanup() {
 // began, and when another live call already owns the client-chosen stream ID.
 // Overwriting that key would make the original call's cancellation reach the
 // newer call and its release delete the newer entry, so a collision is rejected
-// instead of resolved in favour of the last writer.
-func (s *Service) registerUnary(call *serverUnaryCall) error {
+// instead of resolved in favour of the last writer. A live pending cancellation
+// for the same service and stream ID is consumed and reported so dispatchUnary
+// can cancel the call before its handler starts.
+func (s *Service) registerUnary(call *serverUnaryCall) (pendingCancel bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed.Load() {
-		return errorf(connect.CodeUnavailable, "server is not accepting calls")
+		return false, errorf(connect.CodeUnavailable, "server is not accepting calls")
 	}
 	if s.poolClosed {
-		return errorf(connect.CodeUnavailable, "request inbox pool closed")
+		return false, errorf(connect.CodeUnavailable, "request inbox pool closed")
 	}
 	if _, exists := s.cancelRoutes[call.streamID]; exists {
-		return errorf(connect.CodeInvalidArgument, "stream ID %q is already active", call.streamID)
+		return false, errorf(connect.CodeInvalidArgument, "stream ID %q is already active", call.streamID)
 	}
+	pendingCancel = s.consumePendingCancelLocked(call.serviceName, call.streamID, time.Now())
 	s.cancelRoutes[call.streamID] = call
 	s.unaryLive++
-	return nil
+	return pendingCancel, nil
+}
+
+// consumePendingCancelLocked removes a pending cancellation for service and
+// streamID and reports whether it is still live. The caller must hold mu.
+func (s *Service) consumePendingCancelLocked(service, streamID string, now time.Time) bool {
+	if len(s.pendingCancels) == 0 {
+		return false
+	}
+	key := pendingCancelKey{service: service, streamID: streamID}
+	expires, ok := s.pendingCancels[key]
+	if !ok {
+		return false
+	}
+	delete(s.pendingCancels, key)
+	return now.Before(expires)
+}
+
+// rememberPendingCancelLocked records a cancellation for an unregistered call.
+// The table is bounded: when full, expired entries are pruned and a new entry
+// is dropped if the table is still full. The caller must hold mu.
+func (s *Service) rememberPendingCancelLocked(service, streamID string, now time.Time) {
+	if service == "" || streamID == "" {
+		return
+	}
+	key := pendingCancelKey{service: service, streamID: streamID}
+	if s.pendingCancels == nil {
+		s.pendingCancels = make(map[pendingCancelKey]time.Time)
+	}
+	if _, exists := s.pendingCancels[key]; !exists && len(s.pendingCancels) >= pendingCancelLimit {
+		for candidate, expires := range s.pendingCancels {
+			if !now.Before(expires) {
+				delete(s.pendingCancels, candidate)
+			}
+		}
+		if len(s.pendingCancels) >= pendingCancelLimit {
+			return
+		}
+	}
+	s.pendingCancels[key] = now.Add(pendingCancelTTL)
 }
 
 // unregisterUnary removes the call and wakes Shutdown when it was the last one.
@@ -854,11 +896,17 @@ func (s *Service) dispatchUnary(service string, msg *nats.Msg) {
 		s.rejectUnaryRequest(msg, procedure, err)
 		return
 	}
-	if err := s.registerUnary(call); err != nil {
+	pendingCancel, err := s.registerUnary(call)
+	if err != nil {
 		call.cancel()
 		s.release()
 		s.rejectUnary(msg.Reply, "", procedure, err)
 		return
+	}
+	if pendingCancel {
+		// The cancel broadcast was delivered before this request registered on
+		// its separate subscription goroutine; apply it before the handler runs.
+		call.cancelFromPeer()
 	}
 	if s.opts.wantsStreamStarted() {
 		s.opts.streamStarted(call.metricsInfo())
@@ -934,12 +982,13 @@ func (s *Service) rejectUnaryRequest(msg *nats.Msg, procedure string, err error)
 }
 
 // dispatchCancel routes one cancellation broadcast to the call that holds it.
-// The subject is <prefix>.<service>._cancel.<streamID>; a replica that does not
-// hold the call finds no route and drops the message. The service token is part
-// of the scope, not a credential: a cancel written to another service's subtree
-// must not reach this call just because it guessed the streamID, and a
+// The subject is <prefix>.<service>._cancel.<streamID>; the service token is
+// part of the scope, not a credential: a cancel written to another service's
+// subtree must not reach this call just because it guessed the streamID, and a
 // prefix-wide ACL still lets any publisher forge the owning service's token.
-// The handler is O(1) and allocates nothing.
+// The route path is O(1) and allocates nothing. A cancel for an unregistered
+// stream ID is remembered briefly so a request whose dispatch raced this
+// callback on another subscription goroutine still observes it.
 func (s *Service) dispatchCancel(msg *nats.Msg) {
 	rest, ok := strings.CutPrefix(msg.Subject, s.opts.subjectPrefix+".")
 	if !ok {
@@ -960,12 +1009,13 @@ func (s *Service) dispatchCancel(msg *nats.Msg) {
 	}
 	s.mu.Lock()
 	call, ok := s.cancelRoutes[streamID]
+	if ok {
+		s.mu.Unlock()
+		if call.serviceName == serviceName {
+			call.cancelFromPeer()
+		}
+		return
+	}
+	s.rememberPendingCancelLocked(serviceName, streamID, time.Now())
 	s.mu.Unlock()
-	if !ok {
-		return
-	}
-	if call.serviceName != serviceName {
-		return
-	}
-	call.cancelFromPeer()
 }

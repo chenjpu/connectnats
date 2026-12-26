@@ -12,7 +12,7 @@
 |---|---|---|
 | 应用 | `connect.ClientStream` / `ServerStream` | `Receive` 返回终止错误，或 `Send` 返回 `io.EOF` |
 | 传输 | `clientStream` / `serverStream` / `unaryCall` / `serverUnaryCall` | `terminal`（客户端）或 `endSent`/`aborted`（服务端）置位，之后不再发布数据帧 |
-| 注册表 | `Service.unaryLive`、`Service.streams`、`cancelRoutes`、`poolRoutes`、`Transport.streams`、`Transport.routes` | 条目移除，`Shutdown`/`Close` 的等待条件满足 |
+| 注册表 | `Service.unaryLive`、`Service.streams`、`cancelRoutes`、`poolRoutes`、`Service.pendingCancels`（有界短期取消缓存）、`Transport.streams`、`Transport.routes` | 条目移除，`Shutdown`/`Close` 的等待条件满足；`pendingCancels` 在 `Shutdown`/`closePool` 清空 |
 | 订阅 | `Service.poolSub`、每个服务的方法订阅与 `_cancel.>`、`Transport.poolSub` | 池不再接收消息；`SubscriptionCount()` 归零 |
 
 客户端的终止原因是**本地优先**的：自己的 ctx 到期、传输关闭、池丢失，都会直接决定调用者看到的 code；之后到达的对端帧只被丢弃，不覆盖已记录的原因。服务端的终止原因是**先到先得**的：`endSent`/`aborted` 之后，重复的 end、cancel、deadline 都只保留第一次（`finalize` 的 `finishOnce`、`serverUnaryCall.abortWith` 的 `aborted`）。
@@ -26,7 +26,7 @@
 | 原因 | 谁触发 | client code | 对端是否被通知 | 服务端 code | handler 何时退出 |
 |---|---|---|---|---|---|
 | `deadline` | 调用方 ctx | `DeadlineExceeded` | 是（服务端自己也有同一个 deadline，客户端再补一条 best-effort cancel） | `DeadlineExceeded` 或 `Canceled` | 服务端 deadline 到期，或取消先到 |
-| `cancel` | 调用方 `cancel()` | `Canceled` | 是（`_cancel` / `cancel` 帧） | `Canceled` | 立即 |
+| `cancel` | 调用方 `cancel()` | `Canceled` | 是（`_cancel` / `cancel` 帧；一元取消先于请求注册时由 `pendingCancels` 保留至注册，ADR-099） | `Canceled` | 立即 |
 | `connection_close` | 调用方 `*nats.Conn` 关闭 | `Unavailable` | **否**（连接已断，没有通道） | `Unavailable`（`closePool` 自动中止；`Shutdown` 同样收尾） | 永久关闭时 `closePool` 取消 handler ctx；handler 需返回；短时断连仍看 deadline 或 `Service.Shutdown` |
 | `service_shutdown` | `Service.Shutdown` | `Unavailable` | 是（每条在飞调用收到 end/状态） | `Unavailable` | 立即 |
 | `transport_close` | `Transport.Close`/`Shutdown` | `Canceled` | 帧形态与一元形态都发布 cancel | `Canceled` | 立即（连接仍可用时） |
@@ -41,7 +41,7 @@
 
 一次调用结束必须让下列计数回到基线；矩阵在每个格子结束时（`Shutdown` + `Close` 之后）轮询到全零：
 
-- 服务端：`unaryLive` 与 `cancelRoutes`（受 `mu` 保护的普通 map，ADR-068）、`len(streams)`、`poolRoutes`（`sync.Map`，测试内 `syncMapLen` 计数）。
+- 服务端：`unaryLive` 与 `cancelRoutes`（受 `mu` 保护的普通 map，ADR-068）、`len(streams)`、`poolRoutes`（`sync.Map`，测试内 `syncMapLen` 计数）；`pendingCancels` 是 TTL 5s、上限 1024 的有界短期取消缓存（ADR-099），按 `(service, streamID)` 记录未注册取消，命中后消费，`Shutdown`/`closePool` 清空。
 - 客户端：`len(streams)`、`pending`（预留了并发槽但尚未 attach 的调用）、`routes`（受 `routesMu` 保护的普通 map，ADR-068）。
 - 订阅：`Service.SubscriptionCount()` 与 `Transport.SubscriptionCount()` 为 0。
 

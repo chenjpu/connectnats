@@ -793,6 +793,8 @@ server: ← end
 
 同一 `streamID` 在同一个服务实例内只允许一个活跃的一元调用：后到的请求在安装路由前被拒绝（`InvalidArgument`），不会覆盖先到的路由，因此上面「未知与已完成一律静默丢弃」的规则不会被撞键变成串话（`TestUnaryStreamIDCollisionIsRejected`）。这条拒绝只覆盖本实例的活跃调用；不同副本之间不共享 `cancelRoutes`，同一 `streamID` 落在不同副本上仍然各自独立。
 
+方法订阅与 `_cancel.>` 订阅在服务端是两条普通 NATS 订阅，nats.go 用不同的分发 goroutine 处理；客户端在请求发出后立刻取消时，取消可能先于请求的 `registerUnary` 被处理。为消除这个竞态，服务端把未命中路由的取消按 `(service, streamID)` 短暂保留（TTL 5s、最多 1024 条，`Shutdown`/`closePool` 清空；满时先清理过期条目，仍满则丢弃新条目），该请求随后注册时消费该条目并在 handler 启动前取消（handler ctx 为 `context.Canceled`，`StreamEnded` 记 `Canceled`，不发送响应）。跨服务取消与路由已存在但服务名不匹配的取消仍然忽略；已完成调用的重放要影响后续调用，必须命中同一随机 `streamID` 且落在 TTL 内——新调用的随机 streamID 不受影响（`TestCancelReplayAfterCompletionIsIgnored`、`TestPendingUnaryCancelCancelsLateRegistration`）。
+
 客户端在本地中止调用时（`Transport.Close`/`Shutdown`、响应池丢失）也会发布同一条取消：帧形态在 `ready` 之后、单消息形态在请求发出之后尽力而为，连接已断时发布失败。服务端因此能在 `Shutdown` 之前停止 handler，而不是等自己的 deadline；连接已断时没有通道，只能等 deadline 或 `Service.Shutdown`（`docs/stream-lifecycle.md` §2、§4）。
 
 **`_cancel` 是保留 token**：它占据方法名的位置，后接 `streamID`。取消 subject 比同服务的方法 subject 多一个 token，且 `._cancel.>` 至少要求 `_cancel` 后还有一段，因此名字恰好为 `_cancel` 的方法与取消 subject 不会互相投递——这一点由 NATS 的精确匹配加通配语义保证，由 `TestCancelSubjectDoesNotOverlapMethodSubjects` 覆盖（§14 条目 26）。具体约束有三条：
