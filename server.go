@@ -38,6 +38,24 @@ const ProtocolName = "nats"
 // created subscription is known to the NATS server before Mount returns.
 const mountFlushTimeout = 10 * time.Second
 
+const (
+	// pendingCancelTTL bounds how long a cancellation broadcast for an
+	// unregistered unary stream ID is retained so it can still cancel a request
+	// whose dispatch raced the cancel on another subscription goroutine.
+	pendingCancelTTL = 5 * time.Second
+	// pendingCancelLimit bounds the pending cancellation table under a flood of
+	// unknown stream IDs. New entries are dropped once the limit is reached and
+	// no expired entry can be evicted.
+	pendingCancelLimit = 1024
+)
+
+// pendingCancelKey scopes a cancellation broadcast to one service and stream
+// ID, matching the routing rule in dispatchCancel.
+type pendingCancelKey struct {
+	service  string
+	streamID string
+}
+
 // Service is a running set of NATS subscriptions that dispatch RPCs to a
 // connect.Server.
 //
@@ -101,6 +119,13 @@ type Service struct {
 	// callback goroutines. mu guards it together with unaryLive, so a call is
 	// counted and routed under one lock and Shutdown can read both at once.
 	cancelRoutes map[string]*serverUnaryCall
+	// pendingCancels remembers cancellation broadcasts whose unary request has
+	// not registered yet. NATS delivers the method and _cancel subjects on
+	// separate subscription goroutines, so an immediate cancel published after
+	// a request can run before dispatchUnary registers its route. Entries are
+	// bounded by pendingCancelLimit and expire after pendingCancelTTL; mu guards
+	// the table together with cancelRoutes.
+	pendingCancels map[pendingCancelKey]time.Time
 	// unaryLive counts single-message unary calls. It is guarded by mu because
 	// Shutdown waits for it.
 	unaryLive int
@@ -439,6 +464,7 @@ func (s *Service) abortStreams(err *connect.Error) {
 func (s *Service) closePool(err *connect.Error) {
 	s.mu.Lock()
 	s.poolClosed = true
+	s.pendingCancels = nil
 	if s.closed.Load() {
 		// Shutdown set closed before unsubscribing the pool, so it owns
 		// aborting every call with its own Unavailable message. Returning here
@@ -505,6 +531,9 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	first := !s.closed.Load()
 	s.closed.Store(true)
+	if first {
+		s.pendingCancels = nil
+	}
 	s.closeDrainedLocked()
 	s.mu.Unlock()
 

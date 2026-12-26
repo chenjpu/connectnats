@@ -476,7 +476,7 @@ for:
 - `Send` 只发布一条请求消息：header 携带 `Connect-Protocol-Version`、`Connect-Procedure`、`Connect-Codec`、`Connect-Stream-Type`、`Connect-Timeout-Ms` 与用户元数据，正文是 codec 编码后的请求。请求发到 `<prefix>.<service>.<method>`（queue group），`Reply` 是 `<inboxPrefix>.<transportToken>.<streamToken>.resp`；
 - `Receive` 等待响应池 demux 投递的那一条消息：成功响应解析消息与响应 header/trailer，错误响应从 header 取 code、从正文取 end-stream JSON。第二次 `Receive` 返回 `io.EOF`；第一条之后到达的响应仍被丢弃，但会计入内部 `duplicateResponses`，不改变对端可见行为（设计上由服务端保证恰好一条，计数只是防御性诊断）；
 - `SendHeaders` 与 `CloseSend` 都是一元的 no-op：没有独立的 header 帧，请求方向在请求消息发布时已经结束；
-- 取消与清理：`Close`/ctx 取消时尽力发布一条 `<prefix>.<service>._cancel.<streamToken>`（`protocol.md` §13.3），然后释放路由与名额。仍不派生 context；构造后由 `context.AfterFunc` 观察带 `Done()` 的 ctx（ADR-091）：ctx 结束且响应尚未交付时置终态、唤醒 `Receive`、按需发布取消并清理；已交付响应（`received`）优先，回调不清理，仍由 `Receive`/`Close` 收尾；`ctx.Done()==nil` 不注册 watcher；`Send` 在途时取消令牌留到发布后由 `Send` 复查补发；
+- 取消与清理：`Close`/ctx 取消时尽力发布一条 `<prefix>.<service>._cancel.<streamToken>`（`protocol.md` §13.3），然后释放路由与名额。服务端对被取消但尚未注册的 `(service, streamID)` 在 `pendingCancels` 中短暂保留（TTL 5s、上限 1024，`Shutdown`/`closePool` 清空），`registerUnary` 消费该条目并在 handler 启动前 `cancelFromPeer()`，避免方法订阅与 `_cancel.>` 订阅的并发分发竞态丢掉取消（ADR-099）。仍不派生 context；构造后由 `context.AfterFunc` 观察带 `Done()` 的 ctx（ADR-091）：ctx 结束且响应尚未交付时置终态、唤醒 `Receive`、按需发布取消并清理；已交付响应（`received`）优先，回调不清理，仍由 `Receive`/`Close` 收尾；`ctx.Done()==nil` 不注册 watcher；`Send` 在途时取消令牌留到发布后由 `Send` 复查补发；
 - 指标：`StreamStarted`/`StreamEnded`，`UnaryStage` 记录 `Created`/`Sent`/`Responded`；服务端回调的 `UnaryStage` 恒为 `None`（§11）。
 
 ---
@@ -516,7 +516,7 @@ NATS 异步回调跑在订阅自己的协程里，**不要**在回调里做重�
 
 > `Server.Call` 的签名是 `Call(ctx, procedure string, info *CallInfo, stream ServerStream) error`（`connect.go:348`）——不接收 `Spec`，`CallInfo` 由传输层构造。`Procedure` 必须与 `CallInfo.Spec.Procedure` 一致。
 
-**单消息一元**不进入上述步骤：`dispatchUnary` 直接在方法 subject 的 queue group 回调里校验请求 header（版本、`Connect-Procedure`、`Connect-Stream-Type`、codec/编码与 `Reply` 合法性）、占用并发名额、构造 `CallInfo` 并调用 `server.Call`；handler 的 `Send` 或错误被写成那条唯一响应，然后释放名额与 `cancelRoutes` 条目。它没有 `ready`、`routeToken`、`reqInbox`、credit 或 keepalive。这条唯一响应没有 end 帧通道；首次发布若报 `ErrMaxPayload`，先去 metadata/trailer 重试一次（状态保留 code 与 message，成功响应保留正文），重试仍失败才写一条 `msgPublishFailure` WARN 并计入该调用的发布失败数，`StreamEnded` 仍报 handler 的终态。响应元数据里无法表示为 header 的条目（名字非法，或值含 CR/LF/NUL）逐条丢弃并记 WARN，响应照发。
+**单消息一元**不进入上述步骤：`dispatchUnary` 直接在方法 subject 的 queue group 回调里校验请求 header（版本、`Connect-Procedure`、`Connect-Stream-Type`、codec/编码与 `Reply` 合法性）、占用并发名额、构造 `CallInfo` 并调用 `server.Call`；handler 的 `Send` 或错误被写成那条唯一响应，然后释放名额与 `cancelRoutes` 条目。`registerUnary` 在同一临界区消费 `pendingCancels` 中同 `(service, streamID)` 的取消并在启动 handler 前调用 `cancelFromPeer()`（TTL 5s、上限 1024，`Shutdown`/`closePool` 清空，ADR-099），避免请求与取消在两条订阅 goroutine 上乱序丢失。它没有 `ready`、`routeToken`、`reqInbox`、credit 或 keepalive。这条唯一响应没有 end 帧通道；首次发布若报 `ErrMaxPayload`，先去 metadata/trailer 重试一次（状态保留 code 与 message，成功响应保留正文），重试仍失败才写一条 `msgPublishFailure` WARN 并计入该调用的发布失败数，`StreamEnded` 仍报 handler 的终态。响应元数据里无法表示为 header 的条目（名字非法，或值含 CR/LF/NUL）逐条丢弃并记 WARN，响应照发。
 
 ### 6.3 ServerStream
 

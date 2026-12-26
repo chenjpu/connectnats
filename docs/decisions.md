@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-098） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-099） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -3119,3 +3119,31 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **给 `Transport.Close` 增加新的 ctx/超时 API**：改变 1.x 公开 API；`Close` 无界等待、`Shutdown(ctx)` 有界等待的既有契约保持不变。
 
 **后果与复查条件**：显式关闭 Transport 或 `Shutdown` 时，opening 调用不会再遗留服务端流到 keepalive 超时；代价是 `Transport.Close` 对“已发 open 但永远等不到 ready”的调用最多等待一个宽限期（默认 5s），`Shutdown(ctx)` 可能以 `ctx.Err` 提前返回而宽限期仍在后台完成。若未来改变 §10.5 宽限期公式或池订阅释放顺序，需同步 `docs/design.md`、`docs/stream-lifecycle.md`、`transport.go` 注释与本条；若需要消除连接丢失后的 keepalive 等待，只能通过协议 v2 的连接级终止/重连语义解决。
+
+---
+
+## ADR-099 一元取消广播在请求注册前短暂保留
+
+**背景**：`chaoslab` 的一元取消压力探针发现，客户端在 `Send` 返回后立即取消（例如 `ctx` 取消，或 `Transport.Close`/`Shutdown` 发布 best-effort 取消）时，请求与 `<prefix>.<service>._cancel.<streamID>` 广播几乎同时上线。服务端方法 subject 使用队列组订阅，`_cancel.>` 使用每服务一条普通订阅；nats.go 为不同订阅分配独立的分发 goroutine，两条消息在服务端连接上虽然按发布顺序到达，进入两个订阅后被并发处理。`dispatchCancel` 若先于 `dispatchUnary` 的 `registerUnary` 执行，会在 `cancelRoutes` 找不到路由并按“未知 streamID 静默丢弃”；随后请求才注册并启动 handler。调用方已经返回 `Canceled`，服务端 handler 却从未收到取消，在默认配置（一元无 keepalive、无 `WithMaxCallDuration`）下若 handler 等待 ctx，会永久占用并发名额与 `cancelRoutes`/`unaryLive`，直到 `Service.Shutdown`；有 deadline 时则一直占用到 deadline。既有 `cancel_negative_test.go` 只覆盖已完成调用的重放与未知 streamID，没有覆盖“取消先于注册到达”的分发竞态。
+
+**决策**：
+
+1. **按 `(service, streamID)` 短暂保留未命中的取消**：`Service` 新增 `pendingCancels map[pendingCancelKey]time.Time`（`mu` 保护，`pendingCancelKey{service, streamID}`）。`dispatchCancel` 在 `cancelRoutes` 未找到路由时调用 `rememberPendingCancelLocked`，记录 `now + pendingCancelTTL`；路由存在但 `call.serviceName` 不匹配时仍直接忽略，跨服务取消不会落到其他服务。
+2. **注册时消费**：`registerUnary` 在已持有 `s.mu` 的同一临界区内检查并删除同键条目，返回 `pendingCancel`；`dispatchUnary` 在 `StreamStarted`/启动 handler 前调用 `call.cancelFromPeer()`，使 handler 启动时 ctx 已取消、`peerCanceled` 与 `StreamEnded` 记 `Canceled`，随后正常走 `go call.run()` 与清理路径。已存在的“注册后收到取消”`cancelRoutes` 路径保持不变，两条路径的重复触发由 `cancelFromPeer` 与终态幂等性吸收。
+3. **有界与失效**：`pendingCancelTTL = 5s`、`pendingCancelLimit = 1024`；达到上限时先清理过期条目，仍然满则丢弃新条目，保证内存上界且热路径（路由命中）不分配。条目按服务作用域校验，`Service.Shutdown`（首次调用）与 `closePool` 清空表；已完成调用的重放使用新的随机 streamID，不会命中后续调用；同一 `(service, streamID)` 在 TTL 内被重放且随后被新请求复用时仍会取消该请求，这是取消不绑定调用者身份这一既有 ACL 边界的延续（`docs/protocol.md` §13.3）。
+4. **兼容性**：不改线协议格式、Go API、选项默认值或指标字段；`dispatchCancel` 的已知路由路径保持 O(1) 无分配；仅未知取消路径新增有界状态。`docs/protocol.md` §13.3、`docs/design.md` §5.7/§6.2 与 `docs/stream-lifecycle.md` 同步更新语义与缓存边界。
+
+**证据**：新增 `unary_cancel_pending_test.go`：
+- `TestImmediateUnaryCancelDoesNotLeakHandler`：独立服务端/客户端连接，一元 handler 阻塞在 `<-ctx.Done()`；客户端 `Send` 后立即 `cancel()` 并 `Flush`，循环 200 次，每次等待服务端 `StreamStarted` 后断言 `cancelRouteCount()==0` 且 handler 观察到 `context.Canceled`。修复前同一探针在 3–9 次内失败（`iteration 3: 4 unary call(s) survived an immediate cancel`），修复后通过。
+- `TestPendingUnaryCancelCancelsLateRegistration`：先向 NATS 发布固定 streamID 的取消并确认进入 `pendingCancels`，再发送对应一元请求；断言 handler 收到 `context.Canceled`、调用无响应、表条目被消费且路由归零。
+- `TestPendingCancelTableIsBoundedAndExpires`：验证表不超过 `pendingCancelLimit`、过期条目被清理、命中时消费并删除；`TestServerUnaryPoolClosedRejectsRegistration` 适配 `registerUnary` 的新返回值。
+- 回归：`go test -count=1 ./...` 通过（见 CHANGELOG/PR 验证记录）；本地 Go 1.27.5 下按 `AGENTS.md` 运行格式、文档一致性、vet、lint、test 与 race 门禁。
+
+**已否决**：
+
+- **只让客户端延迟重发取消或 flush**：NATS 连接内发布顺序已保持，竞态来自服务端不同订阅 goroutine 的处理顺序；延迟无法给出确定性上界，且 `Transport.Close` 也不能等待。
+- **让服务端方法分发与取消分发共享同一把全局串行锁/单订阅**：会改变队列组订阅语义与吞吐，并需要把 `_cancel.>` 改成队列组之外的合并订阅；对现有架构代价过高。
+- **把未知 streamID 的取消做成永久 tombstone**：会无界增长内存并在 streamID 被复用（恶意或测试）时改变重放语义；有界 TTL 足够覆盖请求与取消的短窗口，过期条目丢弃。
+- **忽略该竞态并要求一元调用必须带 deadline / `WithMaxCallDuration`**：这只能是残余兜底；正常取消不应依赖服务端等到 deadline 才释放 handler，尤其默认配置没有服务端时长上界。
+
+**后果与复查条件**：请求与取消几乎同时上线时，handler 会在启动前收到取消，并发槽与注册表及时释放；未注册取消的短暂保留最多占 1024 条、每条 5s。若未来把 `pendingCancelTTL` 缩短到低于订阅调度延迟，或引入未知取消更严格的限流语义，需重新评估 `protocol.md` §13.3 与跨副本取消边界；若 streamID 改为可预测/可复用标识，必须同时调整 pending cancel 的作用域或引入调用者绑定。
