@@ -77,3 +77,5 @@
 2026-12-26：ADR-096 修复 `opening` 阶段本地取消时阻塞 `Receive` 提前 `cleanup` 的问题。修复只调整 `receiveOne` 观察终态后的尾部路由（交给 `stopInOpening` 保留宽限期），没有新增或改名状态字段与等式，CI-1…CI-11 与断言保持不变。
 
 2026-12-26：ADR-097 在 `handleReady`/`handleHeaders` 增加终态检查，防止迟到帧在调用返回后写入 `CallInfo` 响应元数据。没有新增或改名状态字段与等式，CI-1…CI-11 与断言保持不变。
+
+2026-12-26：ADR-098 让显式 `Transport.Close`/`Shutdown` 对 opening 流保留 §10.5 宽限期，并把池订阅保留到 `drained` 后释放；新增的是 Transport 内部 watcher，不改 `clientStream`/`serverStream` 的状态字段与等式，CI-1…CI-11 与断言保持不变。

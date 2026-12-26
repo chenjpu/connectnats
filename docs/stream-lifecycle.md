@@ -35,7 +35,7 @@
 
 1. **`deadline` 的服务端 code 有两个合法值。** 客户端在本地 deadline 到期时发一条 best-effort cancel（服务端的 deadline 从收到请求才开始，略晚于客户端），因此服务端可能在自己的 deadline 到期时结束（`DeadlineExceeded`），也可能先收到取消（`Canceled`）。两者都不是错误，矩阵按集合断言，而不是把其中一个当 flake 掩盖。
 2. **`transport_close` 的一元形态曾经不通知对端。** 帧形态在 `abort` 里发布 cancel；一元形态此前只在本地清理，handler 会一直跑到 deadline 或 `Shutdown`。现在 `unaryCall.abort` 与服务端 `abort` 一样发布同一条 best-effort cancel（`_cancel.<streamID>`），两端的终止行为因此一致。连接已断时这条发布会失败，属于 `connection_close` 一行。
-3. **`opening` 阶段取消的宽限期。** `Close`/ctx 在 `ready` 之前终止调用时，`stopInOpening` 立即释放并发槽，但后台保留响应池路由 `min(keepaliveInterval, 5s)`；阻塞中的 `Receive` 被唤醒后只返回本地终止错误，并委托同一入口，不能提前 `cleanup`（ADR-096）。宽限内到达的 `ready` 会触发 `cancel` 后清理，先收到 `end` 或到期也会清理。`abort`（传输关闭、池/队列失败、协议违规、keepalive 到期）与 codec/compressor panic 仍立即清理，因此 `Transport.Close` 不等待宽限期。
+3. **`opening` 阶段取消的宽限期。** `Close`/ctx/`Transport.Close`/`Shutdown` 在 `ready` 之前终止调用时，`stopInOpening` 立即释放并发槽，但后台保留响应池路由 `min(keepaliveInterval, 5s)`；阻塞中的 `Receive` 被唤醒后只返回本地终止错误，并委托同一入口，不能提前 `cleanup`（ADR-096）。宽限内到达的 `ready` 会触发 `cancel` 后清理，先收到 `end` 或到期也会清理。`Transport.Close`/成功的 `Shutdown` 在流排空后才释放池订阅并 flush，`Close` 最多等待一个宽限期，`Shutdown(ctx)` 受 ctx 约束（ADR-098）；连接/池丢失、池/队列失败、协议违规、keepalive 到期与 codec/compressor panic 仍立即清理。
 
 ## 3. 清理与注册表
 
@@ -75,6 +75,7 @@
 | 连接关闭 / 池关闭 / `Transport.Close` 的在飞调用 | `client_test.go`、`pool_test.go`、`transport_close_test.go` |
 | `opening` 阶段取消：阻塞 `Receive`、延迟 `ready`、并发槽、宽限期到期与立即 abort | `TestOpeningCancelWithBlockedReceiveKeepsGracePeriod`、`TestOpeningCloseWithBlockedReceiveKeepsRouteUntilGraceExpires`、`TestOpeningAbortReleasesRouteImmediately`（`opening_grace_test.go`）、`TestOpeningCancelReleasesSlot`（`opening_slot_test.go`） |
 | 终态后迟到 `ready`/`headers` 不写 `CallInfo` 元数据 | `TestClientLateMetadataAfterTerminalIsInvisible`（`terminal_metadata_test.go`） |
+| `Transport.Close`/`Shutdown` 在 opening 阶段保留宽限期并在排空后释放池 | `TestTransportStopDuringOpeningKeepsGraceAndCancelsServer`、`TestTransportCloseWaitsForOpeningGraceWithoutReady`（`transport_opening_grace_test.go`） |
 | 共享池丢弃的多调用/多流爆炸半径、新调用继续服务与跨 Transport/Service 隔离 | `TestTransportPoolDropEndsEveryInflightCall`、`TestTransportPoolDropIsIsolatedToTransport`、`TestServicePoolDropEndsEveryInflightFrameStream`、`TestServicePoolDropIsIsolatedToService`、`TestServiceRunPoolAbortsCallsOnNewDrop`（`runPool` 读取 `Dropped` 的接线） |
 | 服务端一元随连接关闭取消、与 `Shutdown` 竞态、忽略 ctx 的残留 | `unary_server_disconnect_test.go`（ADR-092） |
 | 服务端 `Shutdown` 的等待与并发调用者 | `shutdown_test.go` |

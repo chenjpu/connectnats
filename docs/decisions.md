@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-097） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-098） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -3039,6 +3039,8 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 ## ADR-096 `opening` 阶段本地取消时阻塞 `Receive` 保留宽限期路由
 
+> **状态（2026-12-26）**：决策 3 中「`abort`/`abortPanic` 仍立即清理」对连接/池丢失、keepalive、协议违规与 codec panic 继续有效；显式 `Transport.Close`/`Shutdown` 对 opening 调用的行为已由 ADR-098 修订（改走 `closeByTransport` 保留 §10.5 宽限期，并在所有流释放后停止池订阅）。
+
 **背景**：F-001（GitHub issue #11）在 `chaoslab` 的 `client-cancel` 实跑与最小复现中确认：调用在 `opening` 阶段（`open` 已发、`ready` 未到）被 `context` 取消或 `Close()` 终止时，若调用方正阻塞在 `Receive`，`receiveOne` 的终态分支会无条件调用 `s.cleanup()`，立即 `stopReader()` 并 `detach()` 响应池路由。这绕过了 `protocol.md` §10.5 要求的宽限期（`min(keepaliveInterval, 5s)`，默认 5s）：已在途的 `ready` 到达 `Transport.dispatch` 时因路由已删而被静默丢弃，`handleReady` 不执行，`StreamReady` 不上报，`cancel` 不会发布到 `ready.reqInbox`；服务端流一直存活到 keepalive 超时（默认 90s），handler 与并发名额被占用，压力下可击穿 `maxConcurrent` 导致后续健康调用 `ResourceExhausted`。`onContextDone` 与 `Close` 本身都已调用 `stopInOpening`，缺陷只在 `Receive` 观察终态后的提前清理。
 
 **决策**：
@@ -3089,3 +3091,31 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **丢弃 `ready` 不做握手/不发布 `cancel`**：会退化为 F-001；迟到 `ready` 仍必须完成取消流程，只是不能改 `CallInfo`。
 
 **后果与复查条件**：取消后调用方读取 `CallInfo` 不再与 reader 竞争；迟到 `headers` 仍被丢弃且实际调用早于 F-001 修复时可能触发的终态后协议错误日志也不再出现。若未来在 `CallInfo` 上增加调用方可读字段，所有写入点都必须位于终态发布之前并遵守同一锁时序。
+
+---
+
+## ADR-098 `opening` 阶段的 `Transport.Close`/`Shutdown` 保留宽限期并在排空后释放池订阅
+
+**背景**：ADR-096 修复后，扩展混沌回归仍间歇发现 `streams-not-drained`（issue #13）。`chaoslab` 全 11 故障 heavy 一次运行出现 `server:primary#g2 /svc02/Collect live=1`；`go run -race` 的 `client-cancel,client-restart,client-shutdown` 组合出现 `/svc05/Collect` 与 `/svc04/Collect` 各 1 条服务端流滞留（服务端 `started = ended + 1`，维持到默认 90s keepalive 超时）。原因是 `Transport.beginClose` 对 opening 流调用 `stream.abort(err)`，按 ADR-096 的 `abort` 立即清理语义立刻 `detach` 路由；随后 `beginClose` 又立即 `stopPool()` 退订响应池。此时客户端尚未收到 `ready`、没有 `reqInbox` 可发布 `cancel`，在途 `ready` 即使到达也因路由/池已释放而丢弃，服务端只能等待 keepalive 回收。显式 `Transport.Close`/`Shutdown` 与连接丢失不同：前者仍持有可用的 NATS 连接与池订阅，只要把池保留到流排空，就能在 §10.5 宽限期内完成取消。
+
+**决策**：
+
+1. **新增内部 `clientCallCloser` 能力**：`clientStream` 实现 `closeByTransport(error)`，与 `abort(error)` 共用 `stopStream(err, openingGrace bool)`。`openingGrace=true` 时，新终止或已终端的 `opened && !ready && !peerEnded` 流都交给 `stopInOpening()`：立即释放并发槽，由后台 goroutine 保留响应池路由直至 `settled`（收到 `ready`/`end`）或 `min(keepaliveInterval, 5s)` 到期。已 ready 的流仍立即 `publishCancel()` + `cleanup()`；未 opened 的流立即清理。`unaryCall` 与连接/池失败继续走 `abort()` 的立即清理语义。
+2. **延迟释放池订阅**：`Transport.beginClose` 对实现 `clientCallCloser` 的流调用 `closeByTransport`，不再在循环后立即 `stopPool()`；新增 `stopPoolAfterDrain()`（`poolStopWatchOnce`）在 `drained` 关闭后释放池订阅，已排空时内联执行。`drained` 仍要求 `closed && pending == 0 && len(streams) == 0`。`Close` 调用 `beginClose` 后等待 `drained` 与 `poolDone` 再 flush；`Shutdown` 在 `beginClose` 后先 flush 一次，成功排空后再 flush 一次，使宽限期里由 `handleReady` 发布的 `cancel` 在返回前可见。`Shutdown(ctx)` 的 ctx 先到期时仍返回 `ctx.Err`，宽限期在后台完成并释放池订阅。
+3. **边界与不变性**：连接/池丢失（`poolGone` 触发的 `abortAll`）、池丢帧（`abortStreams`）、keepalive 到期、协议违规、codec/compressor panic 与 `abortPanic` 继续立即清理——这些路径没有可用响应池可等迟到 `ready`，服务端由 keepalive 超时兜底，属于已声明的连接丢失边界。显式 `Transport.Close`/`Shutdown` 对无 `ready` 的 opening 流最多等待一个宽限期（默认 5s，`Shutdown` 受自身 ctx 约束）；有 `ready` 时通常在一个 RTT 内完成取消并返回。不改线协议、Go API、选项默认值、宽限期公式或指标；不新增状态字段，CI 不变量不变。
+
+**证据**：新增 `transport_opening_grace_test.go`：
+- `TestTransportStopDuringOpeningKeepsGraceAndCancelsServer`：代理延迟 300ms 的在途 `ready`；分别以 `Close()` 与 2s 超时的 `Shutdown(ctx)` 终止 opening 调用，断言 stop 返回 nil、`Receive` 返回 `Canceled`、客户端 `StreamReady=1`、服务端 `StreamEnded=1` 且 code 为 `Canceled`、路由/live/池订阅归零；修复前两个子用例均超时失败。
+- `TestTransportCloseWaitsForOpeningGraceWithoutReady`：`WithKeepalive(1s, 2s)` 与永不回 `ready` 的裸订阅；断言 `Transport.Close` 期间路由与池订阅仍保留、未提前返回，宽限期到期后释放路由/live/池并触发一次 `StreamEnded`；修复前 `routeCount during opening grace = 0, want 1`。
+- `opening_grace_test.go` 的 `TestOpeningAbortReleasesRouteImmediately` 改为直接验证内部 `abort()` 仍立即释放路由并保留池（连接/池失败路径）。
+- `chaoslab` 重跑 `go run -race` `heavy --seed 3 --duration 16s --workers 16 --services 5 --faults client-cancel,client-restart,client-shutdown`：oracle strict/lenient 均 PASS 且无 data race（修复前 lenient 2 项 `streams-not-drained` 并伴随 ADR-097 的 4 处 data race）；`client-cancel` alone 的 `go run -race` 也无 race 并 PASS。普通 `heavy --seed 1 --duration 35s --workers 24 --services 5` 与 `heavy --seed 2 --duration 25s --workers 24 --services 5` 全 11 故障重跑均 strict/lenient PASS（此前 seed 1 首次运行 lenient 1 项 `/svc02/Collect`）。`go run -race` 全 11 故障仍可能出现个别 `streams-not-drained`（来自 `nats-kill`/`nats-stop`/`max-payload` 等连接丢失窗口，而非显式 `Transport.Close`/`Shutdown`），符合决策 3 的边界。
+- 本地 Go 1.27.5 下 `task check`（`fmt-check`、`docs`、`budgets`、`vet`、`lint`、`test`）、`task race`、`task tools`、`task examples` 通过；`budgets` 在 windows/amd64 按设计自跳过，`task vuln` 未运行（本地 govulncheck 与 Go 版本不匹配，由 CI 把关）。
+
+**已否决**：
+
+- **仅把 `abort()` 改成 `stopInOpening()`**：`beginClose` 仍会立刻 `stopPool()`，`ready` 到达时已无订阅可收；无 `ready` 时还会让 `Close`/`Shutdown` 白等宽限期。必须同时把池订阅保留到流排空。
+- **`Transport.Close` 仍然立即清理 opening 流**：保留 ADR-096 的旧取舍会把服务端 handler 与并发槽滞留到 keepalive 超时，正是 issue #13 的 `streams-not-drained`。
+- **让连接丢失路径也保留宽限期**：`poolGone` 后没有响应池可接收迟到 `ready`，等待只会延迟本地资源释放；服务端只能靠 keepalive 超时，这是协议 v1 的既有边界。
+- **给 `Transport.Close` 增加新的 ctx/超时 API**：改变 1.x 公开 API；`Close` 无界等待、`Shutdown(ctx)` 有界等待的既有契约保持不变。
+
+**后果与复查条件**：显式关闭 Transport 或 `Shutdown` 时，opening 调用不会再遗留服务端流到 keepalive 超时；代价是 `Transport.Close` 对“已发 open 但永远等不到 ready”的调用最多等待一个宽限期（默认 5s），`Shutdown(ctx)` 可能以 `ctx.Err` 提前返回而宽限期仍在后台完成。若未来改变 §10.5 宽限期公式或池订阅释放顺序，需同步 `docs/design.md`、`docs/stream-lifecycle.md`、`transport.go` 注释与本条；若需要消除连接丢失后的 keepalive 等待，只能通过协议 v2 的连接级终止/重连语义解决。

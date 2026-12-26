@@ -1107,32 +1107,60 @@ func (s *clientStream) handleEnd(frame *frame) bool {
 	return false
 }
 
+// closeByTransport ends the stream because its Transport is closing. The pool
+// subscription stays alive until every stream releases its route, so an
+// opening call can still receive an in-flight ready and cancel the server
+// within the protocol.md §10.5 grace period. Calls already past the opening
+// handshake publish cancel and release immediately.
+func (s *clientStream) closeByTransport(err error) {
+	s.stopStream(err, true)
+}
+
 // abort stops the stream because of a local failure and discards messages that
-// have not been delivered yet. It is reserved for transport shutdown, pool or
-// queue failures, keepalive expiry, and protocol violations, not caller
-// cancellation; abort therefore releases local resources immediately and does
-// not enter the opening grace period of protocol.md §10.5.
+// have not been delivered yet. It is reserved for connection or pool/queue
+// failures, keepalive expiry, and protocol violations, not caller cancellation
+// or an explicit Transport stop; abort therefore releases local resources
+// immediately and does not enter the opening grace period of protocol.md
+// §10.5.
 func (s *clientStream) abort(err error) {
+	s.stopStream(err, false)
+}
+
+// stopStream is the shared termination path for abort and closeByTransport.
+// openingGrace lets a locally canceled opening stream keep its route and
+// cleanup ownership with stopInOpening. The caller must not hold mu.
+func (s *clientStream) stopStream(err error, openingGrace bool) {
 	final := contextError(err)
 	s.mu.Lock()
 	if !s.terminateLocked(final) {
+		opened, ready, peerEnded := s.opened, s.ready, s.peerEnded
 		s.mu.Unlock()
+		if openingGrace && opened && !ready && !peerEnded {
+			// The stream is already terminal, possibly inside an earlier
+			// opening grace period. Keep that window alive for a late ready
+			// instead of releasing the route early.
+			s.stopInOpening()
+			return
+		}
 		// A stream can already be terminal while it is still releasing, for
 		// example a cancel during the opening grace window. Release it now so
-		// Close and Shutdown do not wait out the grace period; an abort
-		// intentionally ends that grace.
+		// abort callers such as Shutdown do not wait out the grace period; an
+		// abort intentionally ends that grace.
 		s.cleanup()
 		return
 	}
 	if isProtocolViolation(final) {
 		s.protocolErrors++
 	}
-	ready := s.ready
-	opened := s.opened
+	opened, ready, peerEnded := s.opened, s.ready, s.peerEnded
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	if isProtocolFailure(final) {
 		s.opts.logProtocolError(s.streamID, s.spec.Procedure, s.subject, final)
+	}
+	if openingGrace && opened && !ready && !peerEnded {
+		s.stopInOpening()
+		return
 	}
 	if opened && ready {
 		s.publishCancel()
