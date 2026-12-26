@@ -863,13 +863,17 @@ func (s *clientStream) handleReady(frame *frame) bool {
 		s.abort(errorf(connect.CodeInternal, "duplicate ready frame"))
 		return false
 	}
+	canceled := s.terminal
 	s.ready = true
 	s.openLatency = time.Since(s.startedAt)
 	s.reqInbox = ready.requestInbox
 	s.responseCoding = ready.contentCoding
 	s.decompressor = s.opts.compressor(ready.contentCoding)
 	s.send.setLimitLocked(ready.window)
-	if s.info != nil {
+	// A locally terminated call may still accept ready during the opening
+	// grace period to publish cancel, but it must not mutate CallInfo fields
+	// the caller may already be reading after Receive or Close returned.
+	if s.info != nil && !canceled {
 		s.info.Codec = ready.codec
 		s.info.ResponseEncoding = ready.contentCoding
 		if clientInfo, ok := s.info.TransportInfo.(*ClientInfo); ok && clientInfo != nil {
@@ -898,7 +902,6 @@ func (s *clientStream) handleReady(frame *frame) bool {
 			s.info.ResponseHeader().SetValues(key, append([]string(nil), values...))
 		}
 	}
-	canceled := s.terminal
 	var flushErr error
 	if !canceled {
 		flushErr = s.flushOutboxLocked()
@@ -974,6 +977,10 @@ func (s *clientStream) mergeResponseMetadataLocked(frame *frame) error {
 // ResponseHeader, so a late merge would race that read.
 func (s *clientStream) handleHeaders(frame *frame) bool {
 	s.mu.Lock()
+	if s.terminal {
+		s.mu.Unlock()
+		return false
+	}
 	if !s.ready {
 		s.mu.Unlock()
 		s.abort(errorf(connect.CodeInternal, "frame headers before ready"))

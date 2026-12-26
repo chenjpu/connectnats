@@ -405,6 +405,8 @@ type clientStream struct {
 
 **`opening` 取消与阻塞中的 `Receive`**：`Close` 或 ctx 在 `ready` 之前终止调用时，`stopInOpening` 立即释放并发槽，并在后台保留响应池路由至 `min(keepaliveInterval, 5s)` 宽限期结束或 `settled` 关闭（先收到 `end` 或 `ready`）；阻塞在 `Receive` 的调用方被唤醒后立即返回本地终止错误，必须委托同一入口而不能直接 `cleanup` 掉路由（ADR-096）。宽限期内到达的 `ready` 由 `handleReady` 正常处理：上报 `StreamReady`、向 `reqInbox` 发布 `cancel`，再清理；没有 `ready` 则宽限期到期后移除路由。`abort`（`Transport.Close`/`Shutdown`、池/队列失败、keepalive 到期、协议违规）与 codec/compressor panic 仍立即清理，不进入宽限期，`Transport.Close` 因此不会等待宽限。
 
+**终态后的 `CallInfo` 写入**：本地终止后 `Receive`/`Close` 可立即返回，reader 可能仍在处理已入队的帧；`handleReady` 对已取消调用仍完成握手与 `cancel`，但不写 `ResponseHeader`/`Codec`/`ResponseEncoding`/`ClientInfo.RequestSubject`；`handleHeaders` 在 `terminal` 后直接丢弃帧，保证调用方无锁读取的 `ResponseHeader` 等字段不再变化（ADR-097）。`end` 与首个 `msg` 的元数据仍在锁内先写、再唤醒 `Receive`。
+
 **客户端流的响应基数校验**（对齐 connecthttp）：
 
 - 第一条 `Receive` 拿到消息后，再 `Receive`：

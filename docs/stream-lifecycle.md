@@ -74,6 +74,7 @@
 | 取消的负向边界与跨服务作用域 | `cancel_negative_test.go` |
 | 连接关闭 / 池关闭 / `Transport.Close` 的在飞调用 | `client_test.go`、`pool_test.go`、`transport_close_test.go` |
 | `opening` 阶段取消：阻塞 `Receive`、延迟 `ready`、并发槽、宽限期到期与立即 abort | `TestOpeningCancelWithBlockedReceiveKeepsGracePeriod`、`TestOpeningCloseWithBlockedReceiveKeepsRouteUntilGraceExpires`、`TestOpeningAbortReleasesRouteImmediately`（`opening_grace_test.go`）、`TestOpeningCancelReleasesSlot`（`opening_slot_test.go`） |
+| 终态后迟到 `ready`/`headers` 不写 `CallInfo` 元数据 | `TestClientLateMetadataAfterTerminalIsInvisible`（`terminal_metadata_test.go`） |
 | 共享池丢弃的多调用/多流爆炸半径、新调用继续服务与跨 Transport/Service 隔离 | `TestTransportPoolDropEndsEveryInflightCall`、`TestTransportPoolDropIsIsolatedToTransport`、`TestServicePoolDropEndsEveryInflightFrameStream`、`TestServicePoolDropIsIsolatedToService`、`TestServiceRunPoolAbortsCallsOnNewDrop`（`runPool` 读取 `Dropped` 的接线） |
 | 服务端一元随连接关闭取消、与 `Shutdown` 竞态、忽略 ctx 的残留 | `unary_server_disconnect_test.go`（ADR-092） |
 | 服务端 `Shutdown` 的等待与并发调用者 | `shutdown_test.go` |

@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-096） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-097） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -3063,3 +3063,29 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **只改 `Close` 路径或只修 `context` 路径**：两条路径都会经 `receiveOne` 的终态分支唤醒，必须同时覆盖并保留 `peerEnded` 与 `ready` 之后的分支。
 
 **后果与复查条件**：阻塞在 `Receive` 的 opening 取消现在与 `Close` 路径一致，迟到 `ready` 会被正常取消，服务端 handler 不必等到 keepalive 超时；并发槽仍在宽限期开始前释放，`StreamEnded` 仍由 `cleanupOnce` 保证一次。若未来新增本地终止入口，必须区分「调用方取消（宽限期保留路由）」与「中止/失败（立即清理）」；改动宽限期公式或取消路由保留语义时需同步 `docs/protocol.md` §10.5、`docs/design.md`、`docs/stream-lifecycle.md` 与本条。
+
+---
+
+## ADR-097 终态后迟到帧不得改写 `CallInfo` 响应元数据
+
+**背景**：`chaoslab` 的 `go run -race` 压测（`heavy --seed 3 --duration 16s --workers 16 --services 5 --faults client-cancel`）在 oracle strict/lenient 均 PASS 时报告 4 处 data race：调用返回后读取 `CallInfo.ResponseHeader().Get("Connect-Req-..."/echo)` 与 `clientStream.readLoop` 的 `handleHeaders` → `mergeResponseMetadataLocked` → `decodeMetadata` → `Header.Add` 写同一 `connect.Header` map 竞争。`protocol.md` §12.4 已规定本地终止后的迟到帧不可见；但 `handleHeaders()` 未检查 `s.terminal`，而 `cleanup()` 的 `stopReader()` 只关闭 `finished`/`settled`、不等待 reader 退出，已入队的迟到 `headers` 帧仍可能写入调用方可见的 map。另 `handleReady()` 在 opening 宽限期收到迟到 `ready`（`s.terminal` 已为 true）时，会在检查 `canceled` 之前写 `ResponseHeader`、`Codec`、`ResponseEncoding` 与 `ClientInfo.RequestSubject`。ADR-096 保留宽限期路由使该窗口更容易到达，但缺陷本身在终态帧处理路径。
+
+**决策**：
+
+1. **`handleReady()` 在锁内先记录 `canceled := s.terminal`**：已取消的调用仍完成 `ready` 状态、延迟统计、`StreamReady` 回调、`settle()`、发布 `cancel` 与 `cleanup()`，但不写任何调用方可见的 `CallInfo` 字段（含 `ready.responseHeader`），也不累加该调用的元数据预算。
+2. **`handleHeaders()` 在持锁后先检查 `s.terminal`**：本地终态后到达的 `headers` 帧直接丢弃并返回 `false`（由 `readLoop` 清理），不再 `abort` 或写入 `CallInfo`；`handleMsg()`/`handleEnd()` 既有的终态检查与锁内写入顺序保持不变。
+3. **终态写入的时序原则**：`ResponseHeader`/`ResponseTrailer` 等调用方可能无锁读取的字段，只能在 `s.mu` 内写入且写入后通过同一把锁发布终态/唤醒 `Receive`；`cleanup()` 不等待 reader 退出，因此 reader 绝不能依赖 `stopReader()` 之后再抢锁检查来保证不可见。不改线协议、Go API、选项默认值或指标；不新增状态字段，CI 不变量不变。
+
+**证据**：新增 `terminal_metadata_test.go` 的 `TestClientLateMetadataAfterTerminalIsInvisible`：
+- `late ready`：`Close()` 后向 opening 宽限期路由发布带 `Connect-Res-Late` 的 `ready`，断言 `ready` 被处理（用于取消）但 `ResponseHeader().Get("Late")` 为空。
+- `headers after terminal`：`ready` 后 `Close()`，直接让 `handleHeaders` 处理一个带 `Connect-Res-Late` 的合法 `headers` 帧，断言返回 `false` 且元数据未写入。
+- 修复前两个子用例均失败（`late ready metadata reached CallInfo` / `handleHeaders accepted a frame after terminal`），修复后通过；`chaoslab` 同命令 `go run -race` 在修复后 oracle strict/lenient PASS 且无 data race。完整本地门禁在提交前按 `AGENTS.md` 复核。
+
+**已否决**：
+
+- **只在 chaoslab 侧避免读取 `ResponseHeader`**：调用方/interceptor 在 `Receive` 或 `Close` 返回后读取 `CallInfo` 是合法契约；库必须保证迟到帧不可见。
+- **让 `cleanup()` 同步等待 `readLoop` 退出**：会引入等待/退出协议与潜在自等待（reader 可能正调用 `cleanup`），且在打开宽限期仍需保留 reader 处理 `ready`；应先在帧处理边界拒绝终态写入。
+- **在 `mergeResponseMetadataLocked` 里统一检查 `terminal`**：`handleReady` 的 `Codec`/`ClientInfo` 写入与预算计算发生在该 helper 之外，且 `handleEnd` 对 peer end 的 trailer 写入必须在锁内完成；按入口显式检查更清晰。
+- **丢弃 `ready` 不做握手/不发布 `cancel`**：会退化为 F-001；迟到 `ready` 仍必须完成取消流程，只是不能改 `CallInfo`。
+
+**后果与复查条件**：取消后调用方读取 `CallInfo` 不再与 reader 竞争；迟到 `headers` 仍被丢弃且实际调用早于 F-001 修复时可能触发的终态后协议错误日志也不再出现。若未来在 `CallInfo` 上增加调用方可读字段，所有写入点都必须位于终态发布之前并遵守同一锁时序。
