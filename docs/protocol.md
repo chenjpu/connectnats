@@ -521,7 +521,7 @@ client: Receive → res ；Receive → io.EOF
 ```
 
 - 请求消息的 header 携带 `Connect-Protocol-Version`、`Connect-Procedure`、`Connect-Codec`、`Connect-Stream-Type`、超时与元数据；成功响应的 header 携带 `Connect-Res-*` 与 `Connect-Trailer-*`，正文是 codec 编码的消息。
-- 错误响应没有消息正文：`Connect-Error-Code` / `Connect-Error-Message` 在 header 上，正文是 §7 的 end-stream JSON，因此 `details` 与 `debug` 不丢失（§13.1）。错误响应同样可以携带 `Connect-Res-*` 响应头与 `Connect-Trailer-*` trailer，客户端 MUST 像成功响应一样把 `Connect-Res-*` 解码到 `CallInfo.ResponseHeader()`、把 `Connect-Trailer-*` 解码到 `CallInfo.ResponseTrailer()`（ADR-103）。header 里的 message 只是正文 message 的前 1 KiB（UTF-8 边界内），完整 message MUST 以正文为准；这样长错误不会先撞上 header 预算而变成 `ResourceExhausted`。
+- 错误响应没有消息正文：`Connect-Error-Code` / `Connect-Error-Message` 在 header 上，正文是 §7 的 end-stream JSON，因此 `details`、`debug` 与正文 `metadata` trailer 都不丢失（§13.1）。正文 `metadata` 按 §7.3 写入 `CallInfo.ResponseTrailer()`，损坏或值非法的正文 MUST 报协议错误（不被 header 状态掩盖）；错误响应同样可以携带 `Connect-Res-*` 响应头与 `Connect-Trailer-*` trailer，客户端 MUST 像成功响应一样把 `Connect-Res-*` 解码到 `CallInfo.ResponseHeader()`、把 `Connect-Trailer-*` 解码到 `CallInfo.ResponseTrailer()`（ADR-103、ADR-105）。header 里的 message 只是正文 message 的前 1 KiB（UTF-8 边界内），完整 message MUST 以正文为准；这样长错误不会先撞上 header 预算而变成 `ResourceExhausted`。
 - 服务端 MUST 恰好发布 1 条响应。handler 正常返回但未 `Send` 时，服务端发布 `Unimplemented`（`"unary stream has zero messages"`），与 connecthttp 客户端对零条响应消息的判定一致；单消息形态没有第二条消息可以承载这个信号，只能由服务端报告。handler 第二次 `Send` 是编程错误，返回 `io.EOF` 且不再发布；首条响应已经上线，单消息形态无法再把它改写成错误。
 - 客户端 MUST 恰好 `Receive` 1 条消息；第二次 `Receive` 返回 `io.EOF`，与帧形态 `end` 之后的行为一致。
 - 服务端 MUST 恰好 `Receive` 1 条请求；第二次返回 `io.EOF`。请求已随该条消息完整到达，不需要 `close-send`。

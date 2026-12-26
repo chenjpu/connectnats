@@ -578,11 +578,20 @@ func (c *unaryCall) decodeResponse(raw *nats.Msg, msg any) error {
 		}
 		remote := connect.NewError(parseConnectCode(codeName), message)
 		// The body carries the end-stream payload, so a server that attached
-		// error details or debug info is not reduced to code and message here.
+		// error details, debug info, or trailer metadata in the §7 shape is not
+		// reduced to code and message here. A malformed body (including
+		// invalid trailer values) is a protocol error, not something to hide
+		// behind the header status.
+		var bodyTrailer *connect.Header
 		if len(raw.Data) > 0 {
-			if decoded, _, decodeErr := decodeEndStream(raw.Data); decodeErr == nil && decoded != nil {
+			decoded, trailer, decodeErr := decodeEndStream(raw.Data)
+			if decodeErr != nil {
+				return decodeErr
+			}
+			if decoded != nil {
 				remote = decoded
 			}
+			bodyTrailer = trailer
 		}
 		// The single response message carries response metadata and trailers
 		// together; an error status must deliver its Connect-Res-* headers just
@@ -593,6 +602,11 @@ func (c *unaryCall) decodeResponse(raw *nats.Msg, msg any) error {
 			}
 		}
 		c.applyTrailers(header)
+		if c.info != nil && bodyTrailer != nil {
+			for key, values := range bodyTrailer.All() {
+				c.info.ResponseTrailer().SetValues(key, append([]string(nil), values...))
+			}
+		}
 		return remote
 	}
 	// The frame path counts message payloads against the stream budget; one

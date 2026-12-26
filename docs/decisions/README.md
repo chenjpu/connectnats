@@ -156,3 +156,4 @@
 | ADR-102 | 一元服务在 `WithMaxCallDuration` 到期后拒绝迟到响应并主动发布 `deadline_exceeded` |
 | ADR-103 | 一元错误响应也解码 `Connect-Res-*` 到 `CallInfo.ResponseHeader` |
 | ADR-104 | 服务端请求解码不得跳过零长度载荷的 codec 校验 |
+| ADR-105 | 一元错误响应正文的 end-stream 元数据与校验必须交付 |
