@@ -6,6 +6,7 @@
 
 ### 修复
 
+- **已结束 context 的帧式调用不再发布 `open`（ADR-100）**：`clientStream.publishOpenLocked` 在发布前检查 `s.ctx.Err()`，使已取消或已过期的 `Send`/`SendHeaders`/`CloseSend`/`Receive` 直接返回 `Canceled`/`DeadlineExceeded`，不再因 `watchContext` 异步竞态把 `open` 发到 NATS、启动服务端 handler 或产生远程副作用。一元路径原有的 `sendBlockerLocked` 检查不变；不改线协议、Go API、选项默认值或指标。
 - **`opening` 阶段取消时阻塞 `Receive` 保留宽限期路由（ADR-096）**：`receiveOne` 看到本地终止态时不再无条件 `cleanup`；`opened && !ready && !peerEnded` 时委托 `stopInOpening` 保留响应池路由至 `min(keepaliveInterval, 5s)` 宽限期结束，同时立即释放并发槽并让 `Receive` 返回本地终止错误。延迟到达的 `ready` 会正常处理：上报 `StreamReady`、向 `reqInbox` 发布 `cancel` 并结束服务端 handler，不再等默认 90s keepalive 超时占用并发名额；`peerEnded`、`ready` 之后、`abort`/`abortPanic`（传输关闭、池/队列失败、协议违规、codec panic）仍立即清理，`Transport.Close` 不等待宽限期。不改线协议、Go API、选项默认值或指标。
 - **终态后迟到帧不再改写 `CallInfo` 响应元数据（ADR-097）**：`handleReady` 在锁内先记录 `canceled := s.terminal`，已取消调用仍完成握手、发布 `cancel` 与清理，但不再写 `ResponseHeader`/`Codec`/`ResponseEncoding`/`ClientInfo.RequestSubject`；`handleHeaders` 在持锁后先检查 `s.terminal`，终态后的 `headers` 帧直接丢弃，不再合并元数据或 `abort`。修复 `go run -race` 下调用方读取 `CallInfo.ResponseHeader()` 与 reader 处理迟到帧的 data race；不改线协议、Go API、选项默认值或指标。
 - **`opening` 阶段 `Transport.Close`/`Shutdown` 保留宽限期并在排空后释放池（ADR-098）**：新增可选内部接口 `clientCallCloser`，`clientStream.closeByTransport` 与 `abort` 共用终止实现；opening 流走 `stopInOpening` 保留 §10.5 宽限期，已 ready/未 open 流仍立即取消清理。`Transport.beginClose` 不再立即 `stopPool()`，而由 `stopPoolAfterDrain` 在 `drained` 后释放池订阅；`Close` 等待 `drained` + `poolDone` 后 flush，`Shutdown` 成功排空后再 flush 一次。连接/池丢失、池丢帧、keepalive、协议违规与 codec panic 仍立即清理，属于连接丢失边界；不改线协议、Go API、选项默认值或指标。
@@ -17,6 +18,7 @@
 - 新增 `terminal_metadata_test.go`：`TestClientLateMetadataAfterTerminalIsInvisible`（终态后迟到 `ready`/`headers` 不写 `ResponseHeader`）。
 - 新增 `transport_opening_grace_test.go`：`TestTransportStopDuringOpeningKeepsGraceAndCancelsServer`（`Close`/`Shutdown` 保留在途 `ready` 并取消服务端）、`TestTransportCloseWaitsForOpeningGraceWithoutReady`（无 `ready` 时等待宽限期并释放路由/池）。
 - 新增 `unary_cancel_pending_test.go`：`TestImmediateUnaryCancelDoesNotLeakHandler`（`Send` 后立即取消循环 200 次，断言 handler 收到 `context.Canceled` 且 `cancelRouteCount()` 归零）、`TestPendingUnaryCancelCancelsLateRegistration`（先到取消在请求注册时生效）、`TestPendingCancelTableIsBoundedAndExpires`（TTL/上限/清理）。
+- 新增 `precancel_test.go`：`TestPrecanceledContextDoesNotPublishFrameOpen`（持有 `clientStream.mu` 控制 `watchContext` 时序，覆盖 `canceled` 与 `deadline exceeded`，断言不发布 `open`、服务端 handler 未启动且路由释放）。
 
 ## [1.1.0] - 2026-12-25
 

@@ -403,6 +403,8 @@ type clientStream struct {
 
 > `end` 之后 `Close` 不发 `cancel`：`end` 已经是服务端的终止帧，再发 `cancel` 只会打到已经消失的 `reqInbox`。
 
+> 若调用方 ctx 在 `open` 发布前已经结束，`Send`/`SendHeaders`/`Receive` 触发的首次 `open` 会直接返回对应的 `Canceled`/`DeadlineExceeded`，不发布 `open`，服务端 handler 不会启动（ADR-100）。
+
 **`opening` 取消与阻塞中的 `Receive`**：`Close`、ctx、`Transport.Close`/`Shutdown` 在 `ready` 之前终止调用时，`stopInOpening` 立即释放并发槽，并在后台保留响应池路由至 `min(keepaliveInterval, 5s)` 宽限期结束或 `settled` 关闭（先收到 `end` 或 `ready`）；阻塞在 `Receive` 的调用方被唤醒后立即返回本地终止错误，必须委托同一入口而不能直接 `cleanup` 掉路由（ADR-096）。宽限期内到达的 `ready` 由 `handleReady` 正常处理：上报 `StreamReady`、向 `reqInbox` 发布 `cancel`，再清理；没有 `ready` 则宽限期到期后移除路由。显式 Transport 停止通过 `closeByTransport` 进入这条路径，并在 `drained` 后释放池订阅与 flush，因此 `Close` 最多等待一个宽限期、`Shutdown(ctx)` 仍受自身 ctx 约束（ADR-098）。`abort`（连接/池丢失、池/队列失败、keepalive 到期、协议违规）与 codec/compressor panic 仍立即清理，不进入宽限期，避免延迟没有可用响应池的失败路径。
 
 **终态后的 `CallInfo` 写入**：本地终止后 `Receive`/`Close` 可立即返回，reader 可能仍在处理已入队的帧；`handleReady` 对已取消调用仍完成握手与 `cancel`，但不写 `ResponseHeader`/`Codec`/`ResponseEncoding`/`ClientInfo.RequestSubject`；`handleHeaders` 在 `terminal` 后直接丢弃帧，保证调用方无锁读取的 `ResponseHeader` 等字段不再变化（ADR-097）。`end` 与首个 `msg` 的元数据仍在锁内先写、再唤醒 `Receive`。

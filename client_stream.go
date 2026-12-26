@@ -618,7 +618,15 @@ func (s *clientStream) terminalIOErrorLocked() error {
 
 // publishOpenLocked publishes the session's first frame. The caller must hold
 // mu and have checked that open has not been published yet.
+//
+// A context that ended before open reached the wire has no call to start:
+// watchContext runs asynchronously, so the first Send can reach this point
+// before it marks the stream terminal. Refuse here so an already-canceled or
+// expired call never runs the server handler (ADR-100).
 func (s *clientStream) publishOpenLocked(hasMessage bool, payload []byte, compressed bool) error {
+	if err := s.ctx.Err(); err != nil {
+		return contextError(err)
+	}
 	frame := newFrame(frameOpen)
 	setHeaderValue(frame.header, headerProtocolVersion, protocolVersionValue)
 	setHeader(frame.header, headerStream, s.streamID)
