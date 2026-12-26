@@ -42,7 +42,7 @@ Issue（任务或 Bug 模板，写清验收标准与复现）
 - 何时建：跨多天/跨会话的路线图任务、多人并行或需要分工、高风险改动、需要长期跟踪的 Bug、上游/依赖评估。
 - 标题：`[<路线图ID>] <一句话目标>`，Bug 用 `[BUG] ...`。
 - 模板：`.github/ISSUE_TEMPLATE/task.md` 与 `.github/ISSUE_TEMPLATE/bug_report.md`；安全漏洞不要开公开 Issue，按 [`SECURITY.md`](../../SECURITY.md) 走私密渠道。
-- 标签约定：`type/feature`、`type/bug`、`type/docs`、`type/chore`、`type/security`；`area/protocol`、`area/client`、`area/server`、`area/observability`、`area/tooling`、`area/docs`；`priority/P0`–`priority/P4`；`status/in-progress`（按仓库实际创建）。
+- 标签约定：使用仓库现有标签 `bug`、`enhancement`、`documentation`、`go`、`dependencies`、`question`、`help wanted`、`good first issue`；状态跟踪用 GitHub 原生 assignee/milestone，或在需要时新增标签（并同步模板）。
 - 粒度：1 个 Issue 对应 1 个可独立验收的交付（约 0.5–3 人日）。
 - Bug Issue 必含：受影响提交/版本、Go 版本、`nats-server -v`、最小复现步骤（优先能落到 `example/` 或独立测试）、期望/实际、影响范围与是否可公开细节。
 

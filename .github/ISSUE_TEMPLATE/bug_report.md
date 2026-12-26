@@ -2,7 +2,7 @@
 name: Bug 报告
 about: 报告可复现的缺陷、调用挂起、数据损坏、泄漏或兼容性问题
 title: "[BUG] "
-labels: type/bug
+labels: bug
 assignees: ""
 ---
 

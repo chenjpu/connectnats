@@ -2,7 +2,7 @@
 name: 任务 / 需求
 about: 路线图任务、功能需求或跨多天协作项
 title: "[FEAT] "
-labels: type/feature
+labels: enhancement
 assignees: ""
 ---
 
