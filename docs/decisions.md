@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-103） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-104） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -3242,3 +3242,32 @@ ResponseHeader X-RateLimit = "", want "7"
 - **只在服务端错误路径去掉 `Connect-Res-*`**：会让 handler 设置的响应头在错误时静默消失，与 connecthttp 及其他传输不一致，也违背协议对唯一响应消息的描述。
 
 **后果与复查条件**：handler 在错误响应上设置的 `ResponseHeader` 对调用方可见；依赖响应头做限流、追踪或错误上下文的拦截器在失败调用上不再丢数据。若未来一元引入多条响应或累计响应元数据预算，需同步本决策与 `docs/protocol.md` §13.1。
+
+---
+
+## ADR-104 服务端请求解码不得跳过零长度载荷的 codec 校验
+
+**背景**：服务端两条请求解码路径——`serverUnaryCall.Receive` 与 `serverStream.unmarshalMessage`——此前只在 `len(data) > 0` 时调用 `codec.UnmarshalRead`。对 protobuf 零值消息，编码结果确实可以是 0 字节，跳过看似只是省一次调用；但这条规则被套用到了所有 codec。`connectproto.JSONCodec.UnmarshalRead` 明确拒绝零长度输入（`zero-length payload is not a valid JSON object`，connecthttp 的 `TestJSONCodec` 同样要求报错），自定义 codec 也可以赋予空输入自己的语义或错误。结果：异常对端发送 `Connect-Codec: json` 加零长度正文时，服务端跳过解码，handler 的 `Receive` 返回 `nil` 与零值消息，甚至返回成功响应；帧式 `msg` 空载荷同样。协议 §5.2 已说明 0 字节既可能是合法 proto 消息，也可能不是合法 JSON，所以必须由协商出的 codec 判断，传输层不能按长度代替。
+
+`chaoslab` 探针最小复现（默认配置，原始 NATS 请求带 `Connect-Codec: json`、零长度正文）修复前实际输出：
+
+```text
+handler invoked with zero-length JSON payload; response code="" data="\"pong:\""
+Connect-Error-Code = "", want "invalid_argument" (response data "\"pong:\"")
+```
+
+帧式复现（`client` 流 `msg` 帧空载荷、JSON codec）修复前 handler 的 `Receive` 返回 `<nil>`，服务端发出 `msg` 成功响应而不是 `end(invalid_argument)`。
+
+**决策**：
+
+1. **零长度载荷仍调用 codec**：`serverUnaryCall.Receive` 与 `serverStream.unmarshalMessage` 去掉 `len(data) > 0` 守卫，始终用（可能为空的）payload 构造 reader 并调用 `codec.UnmarshalRead`；错误仍按既有口径映射为 `InvalidArgument`。`connectproto.BinaryCodec` 对空输入解码出零值 proto 消息，`connect` 的零值请求（`unary_empty_message`）行为不变；JSON 空载荷被 codec 拒绝；自定义 codec 的 `UnmarshalRead` 不再被跳过。
+2. **兼容性**：客户端一元/流式解码本来就始终调用 codec，无需改动；`ReceiveStats` 的 Size/CompressedSize 仍来自解压后的字节数（零长度时为 0）。不改线协议、Go API 签名、选项默认值或指标字段。
+
+**证据**：`connectnats-go/empty_payload_test.go` 新增 `TestUnaryEmptyJSONRequestIsInvalidArgument` 与 `TestStreamEmptyJSONMessageIsInvalidArgument`（修复前分别失败于 `want an error response, got a message with 7 bytes` 与 `want end frame, got msg`，修复后通过）；`TestConformance/unary_empty_message` 继续验证空 proto 请求成功。`chaoslab/repro/emptyjson` 修复后输出 `handler not invoked; response code="invalid_argument"`。
+
+**已否决**：
+
+- **按 codec 名特判，只对 proto 跳过**：硬编码 codec 名称，且会继续跳过用户自定义 codec 对空输入的校验；codec 目录是可扩展的（ADR-101）。
+- **把零长度载荷当成没有消息**：协议用 `Connect-Has-Message` 区分有无消息（§5.2），零长度是合法的 proto 消息，不能凭长度丢弃。
+
+**后果与复查条件**：格式不合法或不被 codec 接受的空请求正文在进入 handler 前以 `InvalidArgument` 拒绝；合法空 proto 请求不受影响。若未来引入新的内置 codec，需明确其零长度语义并由本路径的 `UnmarshalRead` 校验；`docs/protocol.md` §5.2/§13.1 已补说明。

@@ -6,6 +6,7 @@
 
 ### 修复
 
+- **服务端请求解码不再跳过零长度 payload 的 codec 校验（ADR-104）**：`serverUnaryCall.Receive` 与 `serverStream.unmarshalMessage` 此前只在 `len(data) > 0` 时调用 `codec.UnmarshalRead`，导致 `Connect-Codec: json` 加空正文的异常请求跳过 JSON codec 校验，handler 收到零值消息甚至成功响应（帧式空 `msg` 载荷同样）。两条服务端路径现在始终调用 codec；proto 零值空消息继续成功，JSON 空载荷与拒绝空输入的自定义 codec 返回 `InvalidArgument`。不改线协议、Go API、选项默认值或指标。新增 `TestUnaryEmptyJSONRequestIsInvalidArgument`、`TestStreamEmptyJSONMessageIsInvalidArgument`。
 - **一元错误响应也解码 `Connect-Res-*` 到 `CallInfo.ResponseHeader`（ADR-103）**：服务端错误状态的唯一响应消息原本已携带 handler 的 `Connect-Res-*`，客户端 `decodeResponse` 的错误分支却只解码 `Connect-Trailer-*`，调用方在 handler 返回错误时读到空的 `ResponseHeader`。错误分支现在与成功路径一样调用 `decodeMetadata`，`ResponseHeader` 与 `ResponseTrailer` 都完整交付；不改线协议、Go API、选项默认值或指标。新增 `TestUnaryErrorResponseMetadata`。
 - **一元 `WithMaxCallDuration` 到期后拒绝迟到响应并主动发布 `deadline_exceeded`（ADR-102）**：`serverUnaryCall.run` 在启用 `WithMaxCallDuration` 时用 `context.AfterFunc` 监听服务端 deadline，到期经既有 `abortWith` 发布 `CodeDeadlineExceeded` 并取消 handler；`Send` 在发布前检查 `ctx.Err()` 的 deadline 并拒绝迟到成功响应；handler 在 ctx 过期后返回 nil 不再被误报为 `Unimplemented`。默认 `WithMaxCallDuration(0)` 热路径不新增分配，不改线协议、Go API、选项默认值或指标。
 - **自定义 codec 名称与压缩器保留名 `identity` 的构造期校验（ADR-101）**：`WithCodecs` 的名称必须是非空 HTTP token，空串/空格/逗号/CR/LF 在 `newOptions` 阶段拒绝，避免 `nats.go` 清洗 header 后服务端看到不同名称导致每次调用 `Unimplemented`；`WithCompressors` 拒绝名为 `identity` 的压缩器，避免默认 identity 编码被自定义压缩器劫持、帧式调用因 `Connect-Compressed: 1` + identity 被 `Internal` 拒绝而一元路径静默工作。错误信息指出具体 codec/compressor 序号与名称；不改线协议、Go API 签名、选项默认值或指标。

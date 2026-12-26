@@ -297,6 +297,8 @@ close-send
 
 `open` 带消息时，`Connect-Has-Message: 1` 与 payload 必须同时出现；只出现其一是协议错误。注意 `Connect-Has-Message` 不能用「payload 是否为空」替代：一个零值 protobuf 消息编码后长度就是 0 字节。connect 用 envelope 的长度前缀区分这两种情况（§4.0），NATS 一条消息就是一帧、没有额外 framing，因此必须用显式布尔位。
 
+零长度 payload 的消息（一元请求或帧式 `msg`/内嵌消息）仍 MUST 交给协商出的 codec 解码，不得因长度为 0 跳过 `UnmarshalRead`：proto 二进制接受空输入并得到零值消息，JSON 与自定义 codec 可拒绝空输入；拒绝时按解码失败返回 `InvalidArgument`（ADR-104）。
+
 ### 5.3 `Connect-Stream-Type` 的权威性
 
 - 服务端 MUST 以自身注册表（`Server.Specs()`）中的 `StreamType` 为权威；`Connect-Stream-Type` 只用于排障与「未知 procedure」这一条路径。
