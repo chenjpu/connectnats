@@ -289,11 +289,35 @@ func (c *serverUnaryCall) outcome() *connect.Error {
 	return nil
 }
 
-// run executes the handler and publishes its result.
+// run executes the handler and publishes its result. When the service caps
+// call duration, a context watcher publishes the deadline verdict even while a
+// slow handler is still running (ADR-102); client-declared deadlines keep the
+// same behaviour through Send/finish checks without adding a watcher to the
+// default hot path.
 func (c *serverUnaryCall) run() {
 	defer c.cleanup()
+	if c.opts.maxCallDuration > 0 {
+		if _, ok := c.ctx.Deadline(); ok {
+			stop := context.AfterFunc(c.ctx, c.onDeadline)
+			defer stop()
+		}
+	}
 	handlerErr := c.callServer()
 	c.finish(handlerErr)
+}
+
+// onDeadline reports DeadlineExceeded when a server-capped call's deadline
+// expires before the handler returned or sent. It runs on the context's timer
+// goroutine; abortWith arbitrates against a concurrent Send/finish.
+func (c *serverUnaryCall) onDeadline() {
+	if !errors.Is(c.ctx.Err(), context.DeadlineExceeded) {
+		return
+	}
+	c.abortWith(unaryDeadlineError())
+}
+
+func unaryDeadlineError() *connect.Error {
+	return errorf(connect.CodeDeadlineExceeded, "call deadline expired")
 }
 
 // callServer invokes the registered handler and converts a panic into an
@@ -323,11 +347,17 @@ func (c *serverUnaryCall) finish(handlerErr error) {
 	c.mu.Unlock()
 	final := scrubHandlerError(handlerErr)
 	if final == nil {
-		// A unary handler must send exactly one message. The frame path reports
-		// the missing response on the client side; a single-message response has
-		// no room for that signal, so the server reports the same Unimplemented
-		// verdict connecthttp's client would produce.
-		final = errorf(connect.CodeUnimplemented, "unary stream has zero messages")
+		if errors.Is(c.ctx.Err(), context.DeadlineExceeded) {
+			// The handler returned nil after its deadline instead of sending or
+			// forwarding ctx.Err. The server cap still owns the verdict.
+			final = unaryDeadlineError()
+		} else {
+			// A unary handler must send exactly one message. The frame path reports
+			// the missing response on the client side; a single-message response has
+			// no room for that signal, so the server reports the same Unimplemented
+			// verdict connecthttp's client would produce.
+			final = errorf(connect.CodeUnimplemented, "unary stream has zero messages")
+		}
 	}
 	// Record the verdict before publishing. StreamEnded reports what the handler
 	// decided; a publish failure is logged and counted by publishStatus instead
@@ -463,6 +493,13 @@ func (c *serverUnaryCall) Send(msg any) error {
 		err := c.err
 		c.mu.Unlock()
 		return err
+	}
+	if errors.Is(c.ctx.Err(), context.DeadlineExceeded) {
+		// The deadline callback may not have run yet. Refuse a late response
+		// and publish the deadline verdict through the same arbiter as abortWith.
+		c.mu.Unlock()
+		c.abortWith(unaryDeadlineError())
+		return context.DeadlineExceeded
 	}
 	// Claim the single publish before encoding. abortWith checks this flag
 	// under the same lock and defers its status instead of racing this write.
