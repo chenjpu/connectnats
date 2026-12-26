@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-099） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-100） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -3147,3 +3147,23 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 - **忽略该竞态并要求一元调用必须带 deadline / `WithMaxCallDuration`**：这只能是残余兜底；正常取消不应依赖服务端等到 deadline 才释放 handler，尤其默认配置没有服务端时长上界。
 
 **后果与复查条件**：请求与取消几乎同时上线时，handler 会在启动前收到取消，并发槽与注册表及时释放；未注册取消的短暂保留最多占 1024 条、每条 5s。若未来把 `pendingCancelTTL` 缩短到低于订阅调度延迟，或引入未知取消更严格的限流语义，需重新评估 `protocol.md` §13.3 与跨副本取消边界；若 streamID 改为可预测/可复用标识，必须同时调整 pending cancel 的作用域或引入调用者绑定。
+
+---
+
+## ADR-100 已结束的调用 context 不得发布帧式 `open`
+
+**背景**：`chaoslab` 的 #18 选项/生命周期探针发现，帧式客户端流在 context 已取消或已过期后仍可能把 `open` 发到 NATS 并启动服务端 handler。`clientStream.sendLocked` 在 `!opened` 分支只检查 `s.terminal`，而 `watchContext` 是异步 goroutine：`CallClientStream`/`CallServerStream` 返回后立即调用 `Send` 时，`Send` 可能先于 watcher 取得 `s.mu`，于是已结束的 context 仍发布 `open`、触发远端 handler 的业务副作用，调用方却随后得到 `Canceled`/`DeadlineExceeded`。`SendHeaders`/`CloseSend`/`Receive` 的首次 `open` 也共用 `publishOpenLocked`，存在同一窗口；一元路径在 `Send` 前检查 `ctx.Err()`，不受影响。
+
+**决策**：
+
+1. **在 `publishOpenLocked` 入口检查 `s.ctx.Err()`**：该函数在持有 `s.mu` 时调用，是 `Send`/`SendHeaders`/`CloseSend`/`Receive` 发布首个 `open` 的唯一出口。若 context 已结束，直接返回 `contextError(err)`，不构造/发布 `open`，不推进 `opened` 或发送序号；由既有的 `watchContext`/调用方 `Close` 完成本地清理。若取消发生在检查之后、发布之前，仍按在途请求处理并由 `ready` 后发布的 `cancel` 终止。
+2. **保持一元与回调边界不变**：一元 `unaryCall.Send` 已在 `sendBlockerLocked` 检查 `ctx.Err()`，不改；不修改线协议、Go API、选项默认值、指标字段或 `Send`/`Receive` 的锁外回调规则。`docs/design.md` §5.4 补充上述语义。
+3. **测试**：新增 `TestPrecanceledContextDoesNotPublishFrameOpen`，在持有 `clientStream.mu` 时取消/让 deadline 过期并直接调用 `sendLocked`，使 `watchContext` 无法抢先置终态；断言返回 `Canceled`/`DeadlineExceeded`、`opened` 仍为 false、服务端 handler 未启动且路由已释放。修复前该测试因 `sendLocked` 返回 nil 并发布 `open` 而失败；公开探针在 20 次中约 7 次复现 handler 被启动。
+
+**已否决**：
+
+- **只在公开 `Send` 入口检查一次 `ctx.Err()`**：`SendHeaders`/`CloseSend`/`Receive` 也会触发 `open`，且检查与 `publishOpenLocked` 之间的调度窗口仍会漏掉；放在唯一发布出口可覆盖所有入口并在持锁状态下判定。
+- **让 `watchContext` 同步先于首次 `Send` 执行**：`NewClientStream` 返回时无法保证任意调度下 watcher 先运行；同步等待会引入额外握手/锁顺序并改变构造延迟。
+- **在 `publishOpenLocked` 内直接调用 `onContextDone`/`cleanup`**：调用方已持有 `s.mu`，重入会把局部清理与终止发布复杂化；返回 context 错误后既有的 watcher/Close 路径会完成同样的终止与清理。
+
+**后果与复查条件**：已取消或已过期的帧式调用不会再让远端 handler 启动，也不消耗服务端并发槽；代价是每次首次 `open` 增加一次 `ctx.Err()` 检查。若未来新增绕过 `publishOpenLocked` 的首帧出口，或把 context watcher 改为同步语义，需重新评估本条并同步 `docs/design.md` §5.4 与 `precancel_test.go`。
