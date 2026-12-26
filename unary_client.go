@@ -584,6 +584,14 @@ func (c *unaryCall) decodeResponse(raw *nats.Msg, msg any) error {
 				remote = decoded
 			}
 		}
+		// The single response message carries response metadata and trailers
+		// together; an error status must deliver its Connect-Res-* headers just
+		// like a success response does.
+		if c.info != nil {
+			if err := decodeMetadata(header, headerResponsePrefix, headerRequestPrefix, c.info.ResponseHeader()); err != nil {
+				return err
+			}
+		}
 		c.applyTrailers(header)
 		return remote
 	}
