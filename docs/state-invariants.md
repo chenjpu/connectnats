@@ -73,3 +73,5 @@
 2026-12-08：ADR-047 `#4` 已落地（`client_stream.go` 的 `terminateLocked` 统一 `Close`/`abort`/ctx 三条本地入口）。本表的等式与断言一条未改，四条用例全绿；`handleEnd` 的 peer 路径仍保留 pending 供 `Receive` 排空，因此「`terminal ∧ ¬peerEnded ⇒ pending 空`」的适用范围不变。
 
 2026-12-09：ADR-048 把队列、字节预算与窗口记账收进 `recvFlow`（`sendFlow` 收序号与 credit 等待）。本表的等式文字不变，只是维护点从两处变成一处：`pending`/`pendingBytes` 现在是 `recv.pending`/`recv.bytes`，`received`/`dequeued` 的提升访问不变。断言仍逐字未改，只跟了 8 行字段路径；`clearLocked` 的签名里没有回滚窗口的入口，D-1 从「约定」变成「类型不提供」。
+
+2026-12-26：ADR-096 修复 `opening` 阶段本地取消时阻塞 `Receive` 提前 `cleanup` 的问题。修复只调整 `receiveOne` 观察终态后的尾部路由（交给 `stopInOpening` 保留宽限期），没有新增或改名状态字段与等式，CI-1…CI-11 与断言保持不变。

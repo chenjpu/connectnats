@@ -2,6 +2,16 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- **`opening` 阶段取消时阻塞 `Receive` 保留宽限期路由（ADR-096）**：`receiveOne` 看到本地终止态时不再无条件 `cleanup`；`opened && !ready && !peerEnded` 时委托 `stopInOpening` 保留响应池路由至 `min(keepaliveInterval, 5s)` 宽限期结束，同时立即释放并发槽并让 `Receive` 返回本地终止错误。延迟到达的 `ready` 会正常处理：上报 `StreamReady`、向 `reqInbox` 发布 `cancel` 并结束服务端 handler，不再等默认 90s keepalive 超时占用并发名额；`peerEnded`、`ready` 之后、`abort`/`abortPanic`（传输关闭、池/队列失败、协议违规、codec panic）仍立即清理，`Transport.Close` 不等待宽限期。不改线协议、Go API、选项默认值或指标。
+
+### 证据
+
+- 新增 `opening_grace_test.go`：`TestOpeningCancelWithBlockedReceiveKeepsGracePeriod`（代理延迟在途 `ready`，覆盖 ctx 取消与 `Close()`）、`TestOpeningCloseWithBlockedReceiveKeepsRouteUntilGraceExpires`（单并发槽、宽限期到期清理）、`TestOpeningAbortReleasesRouteImmediately`（`Transport.Close` 立即结束 opening 宽限期）。
+
 ## [1.1.0] - 2026-12-25
 
 > **1.1.0（已发布，2026-12-25）**：兼容次版本，线协议 v1、既有 Go API 与选项默认值不变，唯一公开 API 变化是新增 `StreamMetrics.PublishFailures`，按 SemVer 为次版本。升级前请先读「兼容性说明」：两处使用方可观察的语义变化（ADR-091 一元调用在调用方 ctx 结束时自动清理本地资源；ADR-092 连接永久关闭时服务端取消仍在运行的一元 handler ctx）与 Go 版本安全建议都在该节最前面。`tools/v1.0.0` 保持不变，不新增 tools tag。

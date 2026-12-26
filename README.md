@@ -21,7 +21,7 @@ CI 与 nightly 的运行记录见 [Actions](https://github.com/chenjpu/connectna
 
 - **四种 RPC 形状**：一元、服务端流、客户端流、双向流；一元是单消息，流式在帧之上实现 connect 的 `ClientStream` / `ServerStream` 契约，生成代码与拦截器无需感知 NATS。
 - **单消息一元**：happy path 2 条消息、1 个 RTT。
-- **显式 `ready` 握手（流式）**：服务端先注册请求路由再返回 `reqInbox`，消除「无订阅即丢弃」竞态。
+- **显式 `ready` 握手（流式）**：服务端先注册请求路由再返回 `reqInbox`，消除「无订阅即丢弃」竞态；`opening` 阶段取消会保留 `min(keepaliveInterval, 5s)` 宽限期，迟到 `ready` 仍触发 `cancel`（`protocol.md` §10.5、ADR-096）。
 - **端到端背压（流式）**：双向 credit 窗口；慢消费者暴露为 `DataLoss`；credit 帧发布失败或被网络丢弃后，由下一个出站帧或 `ping` 重新携带累计值，发送方不会停在窗口边界。
 - **池化订阅**：两侧各一条池，订阅足迹与并发数无关。
 - **可观测性 opt-in**：`WithLogger` / `WithMetrics`，或经 `otelconnect` 接入 OpenTelemetry。

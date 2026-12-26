@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-095） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-096） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -3034,3 +3034,32 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 **证据**：新增 `server_panic_test.go`：`TestServerHandlerPanicCleansUpAllStreamTypes` 覆盖 Unary/Client/Server/Bidi 四类 handler panic，断言调用方得到 `Internal`/`panic in server`，且 `streams`/`unaryLive`/`cancelRoutes`/`poolRoutes`/keepalive/并发名额/`SubscriptionCount` 均释放；`TestLoggerHandlerPanicDoesNotSkipServerCleanup` 用每次 `Handle` 都 panic 的 `slog.Handler` 覆盖四类流；`TestLogHelpersContainHandlerPanic` 覆盖 Warn/Error 两级。验证见 `docs/code-review-tracker.md` §25。
 
 **后果与复查条件**：正常路径不增加日志或分配；不改变线协议、Go API、选项默认值与指标。若将来引入异步日志或更换日志抽象，仍须满足两条：每条流退出前无条件幂等清理；任何用户实现的日志 sink panic 不得逃逸到 NATS 回调或流 goroutine。
+
+---
+
+## ADR-096 `opening` 阶段本地取消时阻塞 `Receive` 保留宽限期路由
+
+**背景**：F-001（GitHub issue #11）在 `chaoslab` 的 `client-cancel` 实跑与最小复现中确认：调用在 `opening` 阶段（`open` 已发、`ready` 未到）被 `context` 取消或 `Close()` 终止时，若调用方正阻塞在 `Receive`，`receiveOne` 的终态分支会无条件调用 `s.cleanup()`，立即 `stopReader()` 并 `detach()` 响应池路由。这绕过了 `protocol.md` §10.5 要求的宽限期（`min(keepaliveInterval, 5s)`，默认 5s）：已在途的 `ready` 到达 `Transport.dispatch` 时因路由已删而被静默丢弃，`handleReady` 不执行，`StreamReady` 不上报，`cancel` 不会发布到 `ready.reqInbox`；服务端流一直存活到 keepalive 超时（默认 90s），handler 与并发名额被占用，压力下可击穿 `maxConcurrent` 导致后续健康调用 `ResourceExhausted`。`onContextDone` 与 `Close` 本身都已调用 `stopInOpening`，缺陷只在 `Receive` 观察终态后的提前清理。
+
+**决策**：
+
+1. **`receiveOne` 的终态分支不再提前 `cleanup`**：持锁快照 `opened`/`ready`/`peerEnded` 后，若 `opened && !ready && !peerEnded`，解锁后调用 `stopInOpening()`（`openingStopOnce` 幂等），再照旧返回 `terminalErr` 或 `io.EOF`。`stopInOpening` 立即释放并发槽，并由后台 goroutine 保留池路由直到 `settled` 关闭（收到 `ready` 或 `end`）或宽限期到期，随后 `publishCancel()` + `cleanup()`。`Receive` 自身立即返回本地终止错误，不等待宽限期。
+2. **保留其他分支语义**：`peerEnded`（服务端在 `ready` 前发了 `end`）没有可等待的 `ready`，仍可直接 `cleanup`；`ready` 之后的本地终止继续由原路径发布 `cancel` 并清理；`handleEnd`、`readLoop` 的 defer `cleanup` 不变。`handleReady` 在 `terminal` 已置位时照旧接受 `ready`、上报 `StreamReady`、调用 `settle()`、向 `reqInbox` 发布 `cancel` 并清理。
+3. **`abort` / `abortPanic` 仍立即清理，并明确不进入 §10.5 宽限期**：`abort` 用于 `Transport.Close`/`Shutdown`、连接或池关闭、池/队列丢帧或溢出、keepalive 到期与协议违规，`abortPanic` 用于用户 codec/compressor panic；这些不是调用方取消，宽限会拖住 `Transport.Close`/`Shutdown` 的排空并保留已失败调用的路由。`abort` 在 `terminateLocked` 返回 false 时继续直接 `cleanup()`，使已处于 opening 宽限期的流在 `Transport.Close` 时立即结束宽限；相关注释写明该取舍。
+4. **不改线协议、Go API、选项默认值、宽限期公式、并发槽释放时机或指标口径**；不新增状态字段，因此 `docs/state-invariants.md` 的 CI-1…CI-11 不需要新增等式。该决策细化 ADR-047 的终止尾部策略与 `Receive` 观察终态的交互，不取代任何既有 ADR。
+
+**证据**：新增 `opening_grace_test.go`：
+- `TestOpeningCancelWithBlockedReceiveKeepsGracePeriod`：通过 `internal/natstest.Proxy` 延迟在途 `ready`；阻塞 `Receive` 后分别以 `context` 取消和 `Close()` 终止，断言 `Receive` 立即返回 `Canceled`、延迟 `ready` 仍使客户端 `StreamReady=1`、`cancel` 使服务端 `StreamEnded=1` 且 code 为 `Canceled`、客户端 `StreamEnded=1`、池路由与双方 live 归零（默认 keepalive 宽限期 5s 下约 2s 内完成）。
+- `TestOpeningCloseWithBlockedReceiveKeepsRouteUntilGraceExpires`：单个并发槽 + `WithKeepalive(time.Second, 2*time.Second)`，`Close()` 后 `Receive` 读终态；断言宽限期内 `routeCount=1` 且 `StreamEnded` 尚未触发、第二个调用可立即取得名额，宽限期到期后路由/live 归零且两条流各触发一次 `StreamEnded`。
+- `TestOpeningAbortReleasesRouteImmediately`：`Transport.Close` 在 opening 中以及已进入 opening 宽限期后都在 2s 内返回（默认 5s 宽限期不会阻塞关闭），池路由、streams 与订阅归零。
+- 回归前先运行上述用例确认失败（集成用例等待延迟 `ready` 取消服务端超时；单测 `routeCount=0, want 1`），修复后通过；`-race` 下三组用例通过。`chaoslab/repro/openingcancel`（`CHAOSLAB_REPRO=1`）的 `receive-blocked` 与 `close-control` 均通过，`-race` 同样通过。既有 `TestOpeningCancelReleasesSlot`、`TestClientStreamCancelDuringOpening`、`TestClientInvariantsAcrossTerminationPaths`、`TestClientInvariantsUnderConcurrentTermination`、`TestCommittedButCanceled` 继续通过。本地 Go 1.27.5 下 `task check`（`fmt-check`、`docs`、`budgets`、`vet`、`lint`、`test`）、`task race`、`task tools`、`task examples` 通过；`budgets` 在 windows/amd64 按设计自跳过（linux/amd64 由 CI 把关），`task vuln` 未运行（本地 `govulncheck` 与 Go 版本不匹配，由 CI `vuln` job 把关）。
+- `chaoslab` 修复后实跑：`heavy --seed 1 --duration 16s --workers 24 --services 5 --faults client-cancel` strict/lenient 均 PASS（84,673 调用，此前 `dev-linger-cancelonly` strict 40,894 / lenient 5,317 违规）；`heavy --seed 1 --duration 25s --workers 24 --services 5 --faults nats-kill,client-restart,client-cancel,client-shutdown` strict/lenient 均 PASS（51,953 调用，此前 `dev-linger-heavy1` lenient 21 项 `streams-not-drained`）；`smoke --seed 1`、`smoke --seed 2` 与 `light --seed 1` 默认故障 strict/lenient 均 PASS（23,261 / 37,145 / 97,618 调用；`light` 仅记录 Windows `nats-stop` 回退 Kill 的预期 warning）。
+
+**已否决**：
+
+- **在 `receiveOne` 里等待 `settled`/宽限期后再 `cleanup`**：会把调用方的 `Receive` 阻塞到宽限结束，违反 `protocol.md` §10.5 第 3 条「立即返回本地 `context.Canceled`」的要求。
+- **让 `cleanup()` 在 opening 宽限期内统一延迟 `detach`/`stopReader`**：会同时拖住 `Transport.Close`/`Shutdown`、协议违规与池/队列失败路径，破坏立即中止与排空语义，并让失败流的路由滞留；把取舍藏在单一清理函数里也更难审计。
+- **让 `abort`/`abortPanic` 也走 `stopInOpening`**：`Transport.Close` 将等待最长 5s 宽限期，`Shutdown(ctx)` 容易因此超时；panic 或协议故障的调用也没有等待迟到 `ready` 的理由。
+- **只改 `Close` 路径或只修 `context` 路径**：两条路径都会经 `receiveOne` 的终态分支唤醒，必须同时覆盖并保留 `peerEnded` 与 `ready` 之后的分支。
+
+**后果与复查条件**：阻塞在 `Receive` 的 opening 取消现在与 `Close` 路径一致，迟到 `ready` 会被正常取消，服务端 handler 不必等到 keepalive 超时；并发槽仍在宽限期开始前释放，`StreamEnded` 仍由 `cleanupOnce` 保证一次。若未来新增本地终止入口，必须区分「调用方取消（宽限期保留路由）」与「中止/失败（立即清理）」；改动宽限期公式或取消路由保留语义时需同步 `docs/protocol.md` §10.5、`docs/design.md`、`docs/stream-lifecycle.md` 与本条。

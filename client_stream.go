@@ -557,8 +557,19 @@ func (s *clientStream) receiveOne(msg any) error {
 		}
 		if s.terminal {
 			err := s.terminalErr
+			opened, ready, peerEnded := s.opened, s.ready, s.peerEnded
 			s.mu.Unlock()
-			s.cleanup()
+			// A local termination during the opening handshake must keep its
+			// response route for the protocol.md §10.5 grace period so an
+			// in-flight ready can still be canceled. stopInOpening owns that
+			// window; calling cleanup here would detach the route and drop the
+			// ready. A peer end has nothing left to route, and after ready
+			// there is no opening grace to preserve.
+			if opened && !ready && !peerEnded {
+				s.stopInOpening()
+			} else {
+				s.cleanup()
+			}
 			if err == nil {
 				return io.EOF
 			}
@@ -1090,7 +1101,10 @@ func (s *clientStream) handleEnd(frame *frame) bool {
 }
 
 // abort stops the stream because of a local failure and discards messages that
-// have not been delivered yet.
+// have not been delivered yet. It is reserved for transport shutdown, pool or
+// queue failures, keepalive expiry, and protocol violations, not caller
+// cancellation; abort therefore releases local resources immediately and does
+// not enter the opening grace period of protocol.md §10.5.
 func (s *clientStream) abort(err error) {
 	final := contextError(err)
 	s.mu.Lock()
@@ -1098,7 +1112,8 @@ func (s *clientStream) abort(err error) {
 		s.mu.Unlock()
 		// A stream can already be terminal while it is still releasing, for
 		// example a cancel during the opening grace window. Release it now so
-		// Close and Shutdown do not wait out the grace period.
+		// Close and Shutdown do not wait out the grace period; an abort
+		// intentionally ends that grace.
 		s.cleanup()
 		return
 	}
@@ -1120,8 +1135,9 @@ func (s *clientStream) abort(err error) {
 
 // abortPanic ends the stream after a panic in user-supplied codec or
 // compressor code. The panic still propagates; this only moves the stream to a
-// terminal state and releases its local resources. It deliberately skips
-// abort: a user hook panic is not a protocol violation, so it neither counts in
+// terminal state and releases its local resources at once, like abort rather
+// than the opening-phase cancellation grace path. It deliberately skips abort:
+// a user hook panic is not a protocol violation, so it neither counts in
 // ProtocolErrors nor logs.
 func (s *clientStream) abortPanic() {
 	final := errorf(connect.CodeInternal, "panic in client codec")
@@ -1192,7 +1208,8 @@ func (s *clientStream) onContextDone() {
 // The concurrency slot is returned at once, before the grace starts. The route
 // is what the grace period protects, and holding a slot for it would let a
 // caller that immediately opens another call be rejected as
-// ResourceExhausted even though nothing is in flight.
+// ResourceExhausted even though nothing is in flight. A blocked Receive that
+// observes the terminal state delegates here instead of calling cleanup.
 func (s *clientStream) stopInOpening() {
 	s.openingStopOnce.Do(func() {
 		s.releaseSlot()
