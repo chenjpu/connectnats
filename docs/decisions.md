@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-104） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-105） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -3271,3 +3271,21 @@ Connect-Error-Code = "", want "invalid_argument" (response data "\"pong:\"")
 - **把零长度载荷当成没有消息**：协议用 `Connect-Has-Message` 区分有无消息（§5.2），零长度是合法的 proto 消息，不能凭长度丢弃。
 
 **后果与复查条件**：格式不合法或不被 codec 接受的空请求正文在进入 handler 前以 `InvalidArgument` 拒绝；合法空 proto 请求不受影响。若未来引入新的内置 codec，需明确其零长度语义并由本路径的 `UnmarshalRead` 校验；`docs/protocol.md` §5.2/§13.1 已补说明。
+
+---
+
+## ADR-105 一元错误响应正文的 end-stream 元数据与校验必须交付
+
+**背景**：单消息一元的错误响应正文是 §7 的 end-stream JSON（`{"error":...,"metadata":...}`），`decodeEndStream` 已经返回 `(error, trailer, err)`。但 `unaryCall.decodeResponse` 的错误分支此前写成 `if decoded, _, decodeErr := decodeEndStream(raw.Data); decodeErr == nil && decoded != nil { remote = decoded }`：既丢弃了正文的 `metadata`（协议 §7.3 规定它映射到 `CallInfo.ResponseTrailer`），也忽略了 `decodeErr`（§7.3 要求非法值 MUST 判为 `InvalidArgument`，且写明「帧式与一元路径使用同一条规则」）。结果：按 §7 在错误正文里携带 trailer 的合法对端，调用方读到空 trailer；在正文 metadata 里放 CR/LF/NUL 的异常对端，调用方拿到 header 的原始错误而不是协议错误。`chaoslab` 探针最小复现修复前输出：`call err=internal: boom (code=internal) trailer=""`、`ResponseTrailer X-Body = "", want "v"`。
+
+**决策**：
+
+1. **解码错误正文时保留 trailer**：`decodeResponse` 的 `hasCode` 分支保存 `decodeEndStream` 返回的 trailer，并在 header trailer（`Connect-Trailer-*`）之后写入 `CallInfo.ResponseTrailer()`；正文 metadata 是 §7 的规范 trailer 来源，若同名键同时出现则以正文为准。
+2. **不吞正文解码错误**：`decodeEndStream` 返回错误时直接返回该错误（非法 trailer 值 `InvalidArgument`、坏 JSON/非法 detail 等沿用 `decodeEndStream` 的 code），与帧式 `handleEnd` 在 `end` 损坏时的处理一致；不再用 header 状态掩盖协议违规。
+3. **兼容性**：空正文仍走 header 状态；本库服务端错误正文目前不带 metadata（trailer 走 `Connect-Trailer-*` header），行为不变；只有提供 §7 正文 metadata 或损坏正文的对端受影响。不改线协议、Go API、选项默认值或指标。
+
+**证据**：新增 `connectnats-go/unary_error_body_test.go`：`TestUnaryErrorBodyMetadataIsDecoded`（修复前 `ResponseTrailer X-Body = "", want "v"`）与 `TestUnaryErrorBodyBadMetadataIsInvalidArgument`（修复前得到 `internal: boom` 而非 `InvalidArgument`），修复后均通过；`chaoslab/repro/unaryerrorbody` 修复后输出 `trailer="v"`。
+
+**已否决**：只在正文里解码 error 而继续忽略 trailer/校验错误（原状，违反 §7.3）；把正文 metadata 合并进 `ResponseHeader`（§7.3 明确是 trailer）。
+
+**后果与复查条件**：一元错误响应的 trailer 与校验与帧式路径一致；第三方或未来服务端若把 trailer 放入 end-stream 正文，调用方能看到。若协议未来修改一元错误正文的 metadata 语义，需同步本条与 `docs/protocol.md` §13.1。
