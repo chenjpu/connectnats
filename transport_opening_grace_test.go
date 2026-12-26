@@ -16,6 +16,7 @@ package connectnats
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -193,5 +194,57 @@ func TestTransportCloseWaitsForOpeningGraceWithoutReady(t *testing.T) {
 				t.Fatalf("StreamEnded count after Transport.Close = %d, want 1", got)
 			}
 		})
+	}
+}
+
+// TestTransportShutdownExpiredContextLeavesOpeningGraceRunning pins the
+// bounded-wait branch: Shutdown returns ctx.Err while the opening grace keeps
+// the route and pool alive, then the background drain releases both. A later
+// Close must observe the completed drain and return nil.
+func TestTransportShutdownExpiredContextLeavesOpeningGraceRunning(t *testing.T) {
+	conn, _ := natstest.RunServer(t)
+	swallowProcedureOpen(t, conn, bidiSpec())
+
+	var ended atomic.Int32
+	transport, err := NewTransport(conn,
+		WithKeepalive(time.Second, 2*time.Second),
+		WithMetrics(Metrics{
+			StreamEnded: func(StreamMetrics, *connect.Error) { ended.Add(1) },
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+
+	stream, err := transport.NewClientStream(context.Background(), bidiSpec())
+	if err != nil {
+		t.Fatalf("NewClientStream: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+	if err := stream.SendHeaders(); err != nil {
+		t.Fatalf("SendHeaders: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := transport.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown = %v, want context.DeadlineExceeded before the grace expires", err)
+	}
+	if got := transport.routeCount(); got != 1 {
+		t.Fatalf("routeCount after early Shutdown return = %d, want the grace route", got)
+	}
+	if got := transport.SubscriptionCount(); got != 1 {
+		t.Fatalf("SubscriptionCount after early Shutdown return = %d, want the grace pool", got)
+	}
+
+	eventually(t, 5*time.Second, "the background opening grace to release route and pool", func() bool {
+		transport.mu.Lock()
+		live := len(transport.streams)
+		transport.mu.Unlock()
+		return transport.routeCount() == 0 && live == 0 && transport.SubscriptionCount() == 0 && ended.Load() == 1
+	})
+	if err := transport.Close(); err != nil {
+		t.Fatalf("Close after the background grace completed: %v", err)
 	}
 }
