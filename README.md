@@ -9,9 +9,9 @@
 
 ## 状态
 
-> **1.1.0（已发布，2026-12-25）。**
+> **1.1.1（已发布，2026-12-31）。**
 >
-> 线协议只有 `Connect-Protocol-Version: 1` 一个版本，帧格式与 header 已冻结；1.0.0 是第一份公开规范，1.0.1–1.0.3 是它的兼容补丁，1.1.0 是兼容次版本（唯一公开 API 变化是新增 `StreamMetrics.PublishFailures`，热路径分配收敛，一元 80→50 allocs、双向流 46→33 allocs）。不兼容变更留到 v2.x；1.x 不维护双版本、不做能力协商。**1.0.0 冻结 Go API 与选项默认值：1.x 内只做兼容变更，升级前看 [CHANGELOG.md](CHANGELOG.md) 的「兼容性说明」。** 1.1.0 有两处使用方可观察的语义变化：一元调用在调用方 ctx 结束时自动清理本地资源（ADR-091，带 deadline/可取消 ctx 的调用承担固定分配成本）；连接永久关闭时服务端取消仍在运行的一元 handler ctx（ADR-092）。根与 `example/` 的 `go` 行声明最低 Go 1.27.0，但 1.27.0–1.27.4 带标准库漏洞，**强烈建议下游使用 Go 1.27.5+**。升级细节与未验证项（route/leaf 拓扑、跨机器 WAN、网络分区）见 CHANGELOG。
+> 线协议只有 `Connect-Protocol-Version: 1` 一个版本，帧格式与 header 已冻结；1.0.0 是第一份公开规范，1.0.1–1.0.3 是它的兼容补丁，1.1.0 是兼容次版本（唯一公开 API 变化是新增 `StreamMetrics.PublishFailures`，热路径分配收敛，一元 80→50 allocs、双向流 46→33 allocs）。不兼容变更留到 v2.x；1.x 不维护双版本、不做能力协商。**1.0.0 冻结 Go API 与选项默认值：1.x 内只做兼容变更，升级前看 [CHANGELOG.md](CHANGELOG.md) 的「兼容性说明」。** 1.1.0 有两处使用方可观察的语义变化：一元调用在调用方 ctx 结束时自动清理本地资源（ADR-091，带 deadline/可取消 ctx 的调用承担固定分配成本）；连接永久关闭时服务端取消仍在运行的一元 handler ctx（ADR-092）。根与 `example/` 的 `go` 行声明最低 Go 1.27.0，但 1.27.0–1.27.4 带标准库漏洞，**强烈建议下游使用 Go 1.27.5+**。**1.1.1 是兼容补丁**：未改线协议 v1、Go API 签名、选项默认值与指标定义，修复 F-001–F-009 及 opening/transport 相关边界共 10 项问题（详见 CHANGELOG 的 `[1.1.1]`）。升级细节与未验证项（route/leaf 拓扑、跨机器 WAN、网络分区）见 CHANGELOG。
 
 CI 与 nightly 的运行记录见 [Actions](https://github.com/chenjpu/connectnats/actions)；发版门禁见 [`docs/v1.0-release-checklist.md`](docs/v1.0-release-checklist.md)。未验证：route/leaf 跨主机、网络分区、跨机器 WAN RTT，以及网关对 `_cancel.>` 的限流。
 
@@ -29,10 +29,10 @@ CI 与 nightly 的运行记录见 [Actions](https://github.com/chenjpu/connectna
 ## 快速开始
 
 ```bash
-go get github.com/chenjpu/connectnats@v1.1.0
+go get github.com/chenjpu/connectnats@v1.1.1
 ```
 
-1.0.0 是第一份冻结版本，1.0.1–1.0.3 是兼容补丁，1.1.0 是兼容次版本；1.x 只发布兼容变更，不兼容留到 v2.x。升级前先读 [CHANGELOG.md](CHANGELOG.md) 的 `[1.1.0]` 兼容性说明，尤其是 ADR-091/ADR-092 的行为变化与 Go 1.27.5+ 建议。
+1.0.0 是第一份冻结版本，1.0.1–1.0.3 与 1.1.1 是兼容补丁，1.1.0 是兼容次版本；1.x 只发布兼容变更，不兼容留到 v2.x。升级前先读 [CHANGELOG.md](CHANGELOG.md) 的 `[1.1.1]` 修复列表以及 `[1.1.0]` 兼容性说明，尤其是 ADR-091/ADR-092 的行为变化与 Go 1.27.5+ 建议。
 
 客户端与服务端（完整可运行示例见 [`example/`](example/README.md)）。先 `Register`、再 `Mount`：
 
@@ -250,7 +250,7 @@ docs/                                             设计、协议、决策与部
 | [docs/process/workflow.md](docs/process/workflow.md) | 协作流程：默认 PR + 按需 Issue、S/M/L 风险分级、分支/提交与 CI 门禁映射 |
 | [AGENTS.md](AGENTS.md) | 编码代理与维护者工作指南：开工前必读、质量门禁、硬规则与目录布局 |
 | [docs/v0.2-gap-analysis.md](docs/v0.2-gap-analysis.md) | v0.2 差异分析、协议状态表与 P0 实施计划 |
-| [docs/v1.0-release-checklist.md](docs/v1.0-release-checklist.md) | 发布门禁清单（1.0.x 与 1.1.0 的冻结判据与锚点） |
+| [docs/v1.0-release-checklist.md](docs/v1.0-release-checklist.md) | 发布门禁清单（1.0.x、1.1.0 与 1.1.1 的冻结判据与锚点） |
 | [docs/micro-adapter.md](docs/micro-adapter.md) | `$SRV` 发现适配器（opt-in，默认关闭）的设计与取舍 |
 | [docs/observability.md](docs/observability.md) | 用 `otelconnect` 接入 OpenTelemetry：接线、默认行为、NATS 专有属性与开销 |
 | [docs/stream-lifecycle.md](docs/stream-lifecycle.md) | 四种流型的终止原因、对端通知、清理与注册表不变量，以及已声明缺口 |
