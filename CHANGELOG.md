@@ -2,7 +2,9 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [1.1.1] - 2026-12-31
+
+> **1.1.1（已发布，2026-12-31）**：兼容补丁，线协议 v1、Go API 签名、选项默认值与指标定义不变；修复 F-001～F-009 及 opening/transport 相关边界共 10 项问题，并补齐对应回归测试。`tools/v1.0.0` 保持不变，不新增 tools tag。
 
 ### 修复
 
