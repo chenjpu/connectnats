@@ -253,3 +253,46 @@ func TestPendingCancelTableIsBoundedAndExpires(t *testing.T) {
 		t.Fatalf("pending table after pruning expired entries = %d (fresh present %t), want 1 fresh entry", pruned, freshPresent)
 	}
 }
+
+// TestPendingCancelFullTableThrottlesPruneScans pins N16: once a full table has
+// scanned, another miss inside pendingCancelPruneInterval must not walk the
+// whole table again under mu. The next scan after the interval prunes expired
+// entries and admits the new key.
+func TestPendingCancelFullTableThrottlesPruneScans(t *testing.T) {
+	t.Parallel()
+	service := &Service{}
+	now := time.Now()
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	for i := 0; i < pendingCancelLimit; i++ {
+		service.rememberPendingCancelLocked(cancelPingService, fmt.Sprintf("fill-%d", i), now)
+	}
+	service.rememberPendingCancelLocked(cancelPingService, "scan-trigger", now)
+	if service.pendingCancelPruneAt.IsZero() {
+		t.Fatal("the first full-table miss did not record a prune scan")
+	}
+	// Expire every entry without moving the prune timestamp, then make a miss
+	// inside the throttle window: no scan may run and the new key is dropped.
+	for key := range service.pendingCancels {
+		service.pendingCancels[key] = now
+	}
+	within := now.Add(pendingCancelPruneInterval / 2)
+	service.rememberPendingCancelLocked(cancelPingService, "within-window", within)
+	if got := len(service.pendingCancels); got != pendingCancelLimit {
+		t.Fatalf("table size inside throttle window = %d, want %d: a scan pruned entries too early", got, pendingCancelLimit)
+	}
+	withinKey := pendingCancelKey{service: cancelPingService, streamID: "within-window"}
+	if _, ok := service.pendingCancels[withinKey]; ok {
+		t.Fatal("a new pending cancel was admitted inside the throttle window")
+	}
+
+	after := now.Add(pendingCancelPruneInterval)
+	service.rememberPendingCancelLocked(cancelPingService, "after-window", after)
+	if got := len(service.pendingCancels); got != 1 {
+		t.Fatalf("table size after throttle window = %d, want 1 pruned entry", got)
+	}
+	afterKey := pendingCancelKey{service: cancelPingService, streamID: "after-window"}
+	if _, ok := service.pendingCancels[afterKey]; !ok {
+		t.Fatal("the new pending cancel was not admitted after the throttle window")
+	}
+}

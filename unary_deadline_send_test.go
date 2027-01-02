@@ -83,6 +83,23 @@ func TestUnaryMaxCallDurationRejectsLateSend(t *testing.T) {
 	}
 }
 
+// TestUnaryOnDeadlineIgnoresNonDeadlineCancel covers the branch where the
+// server-capped call context ends for a reason other than its deadline (peer
+// cancel or Shutdown). onDeadline must not publish a deadline verdict.
+func TestUnaryOnDeadlineIgnoresNonDeadlineCancel(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	call := &serverUnaryCall{ctx: ctx, cancel: cancel}
+	cancel()
+	call.onDeadline()
+	call.mu.Lock()
+	aborted, published := call.aborted, call.publishedErr
+	call.mu.Unlock()
+	if aborted || published != nil {
+		t.Fatalf("onDeadline aborted a non-deadline cancellation: aborted=%v published=%v", aborted, published)
+	}
+}
+
 // TestUnaryMaxCallDurationSilentHandlerReturn pins the other half of F-006: a
 // handler that waits for ctx.Done and returns nil (without ctx.Err) must still
 // yield DeadlineExceeded through the server cap, not Unimplemented.

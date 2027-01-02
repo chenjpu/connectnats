@@ -41,7 +41,7 @@
 
 一次调用结束必须让下列计数回到基线；矩阵在每个格子结束时（`Shutdown` + `Close` 之后）轮询到全零：
 
-- 服务端：`unaryLive` 与 `cancelRoutes`（受 `mu` 保护的普通 map，ADR-068）、`len(streams)`、`poolRoutes`（`sync.Map`，测试内 `syncMapLen` 计数）；`pendingCancels` 是 TTL 5s、上限 1024 的有界短期取消缓存（ADR-099），按 `(service, streamID)` 记录未注册取消，命中后消费，`Shutdown`/`closePool` 清空。
+- 服务端：`unaryLive` 与 `cancelRoutes`（受 `mu` 保护的普通 map，ADR-068）、`len(streams)`、`poolRoutes`（`sync.Map`，测试内 `syncMapLen` 计数）；`pendingCancels` 是 TTL 5s、上限 1024 的有界短期取消缓存（ADR-099），按 `(service, streamID)` 记录未注册取消，命中后消费，`Shutdown`/`closePool` 清空；满表清理扫描每 `pendingCancelPruneInterval`（100ms）至多一次，窗口内新条目直接丢弃（ADR-106）。
 - 客户端：`len(streams)`、`pending`（预留了并发槽但尚未 attach 的调用）、`routes`（受 `routesMu` 保护的普通 map，ADR-068）。
 - 订阅：`Service.SubscriptionCount()` 与 `Transport.SubscriptionCount()` 为 0。
 
