@@ -2,6 +2,21 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 兼容性说明
+
+- **JSON 零长度请求体改为 `InvalidArgument`（ADR-104，使用方可观察）**：服务端一元 `Receive` 与帧式 `unmarshalMessage` 现在始终调用 `codec.UnmarshalRead`，不再因 `len(data) == 0` 跳过 codec。使用 `Connect-Codec: json` 且正文为零长度的请求此前可能被交给 handler 当作零值消息处理，现在 JSON codec 拒绝空输入并返回 `InvalidArgument`；自定义拒绝空输入的 codec 同样会失败。proto 零值空消息继续成功；需要发送 JSON 请求时应在正文提供该消息类型的合法 JSON 载荷。不改线协议、Go API、选项默认值或指标。
+
+### 修复
+
+- **满表 `pendingCancels` 的清理扫描限频（N16）**：一元取消的待处理表达到 1024 条后，原实现每次未匹配取消都在持有 `s.mu` 时遍历整表清理过期项，并发的注册/注销/完成也被同一把锁拖住。现在满表扫描每 `pendingCancelPruneInterval`（100ms）至多执行一次；窗口内新到的未匹配取消直接丢弃（与真实满表时的既有退化一致），首次满表仍立即扫描过期项。TTL 5s、上限 1024、`Shutdown`/`closePool` 清空与路由命中路径不变；不改线协议、Go API、默认值或指标。
+
+### 证据
+
+- 新增 `TestPendingCancelFullTableThrottlesPruneScans`（`unary_cancel_pending_test.go`）：满表首次未命中后 100ms 窗口内不再扫描整表、窗口内新取消被丢弃，窗口结束后扫描过期项并接纳新条目。
+- 新增 `TestUnaryOnDeadlineIgnoresNonDeadlineCancel`（`unary_deadline_send_test.go`）：`WithMaxCallDuration` 的 `onDeadline` 在 ctx 因 peer cancel 而非 deadline 结束时直接返回，不发布 deadline 终态；补齐该分支覆盖。
+
 ## [1.1.1] - 2026-12-31
 
 > **1.1.1（已发布，2026-12-31）**：兼容补丁，线协议 v1、Go API 签名、选项默认值与指标定义不变；修复 F-001～F-009 及 opening/transport 相关边界共 10 项问题，并补齐对应回归测试。`tools/v1.0.0` 保持不变，不新增 tools tag。

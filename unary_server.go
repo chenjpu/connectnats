@@ -746,7 +746,10 @@ func (s *Service) consumePendingCancelLocked(service, streamID string, now time.
 
 // rememberPendingCancelLocked records a cancellation for an unregistered call.
 // The table is bounded: when full, expired entries are pruned and a new entry
-// is dropped if the table is still full. The caller must hold mu.
+// is dropped if the table is still full. A full-table prune scan runs at most
+// once per pendingCancelPruneInterval so a flood of unmatched cancellations
+// cannot turn every message into an O(pendingCancelLimit) walk under mu; new
+// entries arriving inside that window are dropped. The caller must hold mu.
 func (s *Service) rememberPendingCancelLocked(service, streamID string, now time.Time) {
 	if service == "" || streamID == "" {
 		return
@@ -756,9 +759,12 @@ func (s *Service) rememberPendingCancelLocked(service, streamID string, now time
 		s.pendingCancels = make(map[pendingCancelKey]time.Time)
 	}
 	if _, exists := s.pendingCancels[key]; !exists && len(s.pendingCancels) >= pendingCancelLimit {
-		for candidate, expires := range s.pendingCancels {
-			if !now.Before(expires) {
-				delete(s.pendingCancels, candidate)
+		if s.pendingCancelPruneAt.IsZero() || now.Sub(s.pendingCancelPruneAt) >= pendingCancelPruneInterval {
+			s.pendingCancelPruneAt = now
+			for candidate, expires := range s.pendingCancels {
+				if !now.Before(expires) {
+					delete(s.pendingCancels, candidate)
+				}
 			}
 		}
 		if len(s.pendingCancels) >= pendingCancelLimit {

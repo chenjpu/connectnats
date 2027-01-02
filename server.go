@@ -47,6 +47,12 @@ const (
 	// unknown stream IDs. New entries are dropped once the limit is reached and
 	// no expired entry can be evicted.
 	pendingCancelLimit = 1024
+	// pendingCancelPruneInterval bounds how often a full table scans for
+	// expired entries while holding mu. Each scan walks up to pendingCancelLimit
+	// entries; without the bound every unmatched cancellation during a flood
+	// would pay that walk under mu. Between scans a new entry is dropped, the
+	// same bounded fallback as a genuinely full table.
+	pendingCancelPruneInterval = 100 * time.Millisecond
 )
 
 // pendingCancelKey scopes a cancellation broadcast to one service and stream
@@ -126,6 +132,10 @@ type Service struct {
 	// bounded by pendingCancelLimit and expire after pendingCancelTTL; mu guards
 	// the table together with cancelRoutes.
 	pendingCancels map[pendingCancelKey]time.Time
+	// pendingCancelPruneAt records when a full pendingCancels table last scanned
+	// for expired entries. It throttles that scan so an unmatched-cancel flood
+	// cannot hold mu for a full-table walk on every message. Guarded by mu.
+	pendingCancelPruneAt time.Time
 	// unaryLive counts single-message unary calls. It is guarded by mu because
 	// Shutdown waits for it.
 	unaryLive int
@@ -465,6 +475,7 @@ func (s *Service) closePool(err *connect.Error) {
 	s.mu.Lock()
 	s.poolClosed = true
 	s.pendingCancels = nil
+	s.pendingCancelPruneAt = time.Time{}
 	if s.closed.Load() {
 		// Shutdown set closed before unsubscribing the pool, so it owns
 		// aborting every call with its own Unavailable message. Returning here
@@ -533,6 +544,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	s.closed.Store(true)
 	if first {
 		s.pendingCancels = nil
+		s.pendingCancelPruneAt = time.Time{}
 	}
 	s.closeDrainedLocked()
 	s.mu.Unlock()

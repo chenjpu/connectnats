@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-105） |
+| 状态 | v1.0.3 已发布（ADR-001 ~ ADR-106） |
 | 格式 | 每条记录包含：背景、决策、后果、已否决的备选 |
 | 关联文档 | [design.md](design.md)、[protocol.md](protocol.md)、[development-plan.md](development-plan.md) |
 
@@ -3124,6 +3124,8 @@ go test -run '^$' -bench 'BenchmarkCancelPublish|BenchmarkCancelDispatchMiss' -c
 
 ## ADR-099 一元取消广播在请求注册前短暂保留
 
+> **状态**：满表清理扫描频率由 ADR-106 收紧（`pendingCancelPruneInterval` 内每实例至多扫描一次）；其余决策不变。
+
 **背景**：`chaoslab` 的一元取消压力探针发现，客户端在 `Send` 返回后立即取消（例如 `ctx` 取消，或 `Transport.Close`/`Shutdown` 发布 best-effort 取消）时，请求与 `<prefix>.<service>._cancel.<streamID>` 广播几乎同时上线。服务端方法 subject 使用队列组订阅，`_cancel.>` 使用每服务一条普通订阅；nats.go 为不同订阅分配独立的分发 goroutine，两条消息在服务端连接上虽然按发布顺序到达，进入两个订阅后被并发处理。`dispatchCancel` 若先于 `dispatchUnary` 的 `registerUnary` 执行，会在 `cancelRoutes` 找不到路由并按“未知 streamID 静默丢弃”；随后请求才注册并启动 handler。调用方已经返回 `Canceled`，服务端 handler 却从未收到取消，在默认配置（一元无 keepalive、无 `WithMaxCallDuration`）下若 handler 等待 ctx，会永久占用并发名额与 `cancelRoutes`/`unaryLive`，直到 `Service.Shutdown`；有 deadline 时则一直占用到 deadline。既有 `cancel_negative_test.go` 只覆盖已完成调用的重放与未知 streamID，没有覆盖“取消先于注册到达”的分发竞态。
 
 **决策**：
@@ -3289,3 +3291,25 @@ Connect-Error-Code = "", want "invalid_argument" (response data "\"pong:\"")
 **已否决**：只在正文里解码 error 而继续忽略 trailer/校验错误（原状，违反 §7.3）；把正文 metadata 合并进 `ResponseHeader`（§7.3 明确是 trailer）。
 
 **后果与复查条件**：一元错误响应的 trailer 与校验与帧式路径一致；第三方或未来服务端若把 trailer 放入 end-stream 正文，调用方能看到。若协议未来修改一元错误正文的 metadata 语义，需同步本条与 `docs/protocol.md` §13.1。
+
+---
+
+## ADR-106 满表 `pendingCancels` 的清理扫描限频（N16）
+
+**背景**：ADR-099 的 `pendingCancels` 在满表（1024 条）且新 `(service, streamID)` 未命中时，会在持有 `s.mu` 的情况下遍历整张 map 删除过期条目，仍满则丢弃新条目。评审微基准（N16）测得：空表一次未匹配取消约 246 ns，饱和（1024 条未过期）约 8,900 ns，慢约 36 倍；每次取消广播都会到达每个服务实例，未命中部分进入该表，超过约 205 条/秒即可饱和。饱和后每条未匹配取消都可能触发一次约 9 µs 的持锁整表遍历，而 `_cancel.>` 订阅是单 goroutine，约 11 万条/秒就能占满 `s.mu`，同时拖慢调用注册、注销和完成。攻击者无法猜中 128 位 streamID，不影响正确性，但这是认证的调用方即可触发的锁占用放大。
+
+**决策**：
+
+1. **满表清理扫描按固定间隔限频**：`Service` 新增 `pendingCancelPruneAt time.Time`（与 `pendingCancels` 同受 `s.mu` 保护）；`rememberPendingCancelLocked` 在表满且新键未命中时，仅在 `pendingCancelPruneAt.IsZero()` 或 `now.Sub(pendingCancelPruneAt) >= pendingCancelPruneInterval`（100ms）时扫描整表清理过期项，并记录本次时间。窗口内的新未匹配取消直接丢弃，与真实满表时的既有有界退化一致；首次满表仍立即扫描。
+2. **重置与既有语义不变**：`Shutdown` 首次调用与 `closePool` 清空 `pendingCancels` 时同时把 `pendingCancelPruneAt` 归零；TTL 5s、上限 1024、已存在键的更新、`consumePendingCancelLocked`、路由命中 O(1) 路径均不变。
+3. **不新增 API/协议/指标**：只改变满表时的清理频率与窗口内的接纳时机；条目仍最多保留 1024 条，过期条目在下次允许的扫描（至多 TTL + 100ms 的突发下）被删除。
+
+**证据**：新增 `TestPendingCancelFullTableThrottlesPruneScans`（`unary_cancel_pending_test.go`）：满表首次未命中记录扫描时间；把所有条目改成已过期后，在 50ms 窗口内再发新键不会扫描、表仍 1024 条且新键被丢弃；到 100ms 窗口结束后再次发送，过期项被清理、表剩 1 条且新键被接纳。既有 `TestPendingCancelTableIsBoundedAndExpires`、`TestPendingUnaryCancelCancelsLateRegistration` 与 `TestImmediateUnaryCancelDoesNotLeakHandler` 回归通过。
+
+**已否决**：
+
+- **环形缓冲/FIFO 队列按插入顺序 O(1) 淘汰**：TTL 固定时可行，但需要额外维护顺序结构、删除/重放/刷新条目的失效处理与更多状态；限频只需一个时间戳字段，风险更小。
+- **单独一把锁**：不减少每次 1024 条遍历的 CPU/持锁时长，只是把争用从 `s.mu` 移走；在单 goroutine 取消订阅上仍会放大处理成本。
+- **不做处理**：只占锁时间、不影响正确性，但认证调用方可用低成本取消洪水拖慢正常调用注册与完成，属于 reviewer 已测量的锁占用放大。
+
+**后果与复查条件**：无 Go API、线协议、选项默认值或指标变化。饱和后每个 100ms 窗口内到达的新未匹配取消会被丢弃，可能延迟至多一个窗口才被后续扫描接纳；ADR-099 的 TTL 5s 竞态保护仍成立（该窗口仅影响表已满的异常场景）。若未来出现大量合法的高频未匹配取消，或需要更强的最坏延迟保证，再评估 FIFO/环形缓冲方案。
