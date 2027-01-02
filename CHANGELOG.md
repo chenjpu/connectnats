@@ -2,7 +2,9 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [1.1.2] - 2027-01-02
+
+> **1.1.2（已发布，2027-01-02）**：兼容补丁，线协议 v1、Go API 签名、选项默认值与指标定义不变；修复满表 `pendingCancels` 的清理扫描锁占用放大（N16，ADR-106），补齐 `onDeadline` 非 deadline 取消覆盖，并在兼容性说明中点名 ADR-104 的 JSON 零长度请求体行为。`tools/v1.0.0` 保持不变，不新增 tools tag。
 
 ### 兼容性说明
 
